@@ -67,12 +67,13 @@ def _resolve_session_and_repo(
     session_id: str | None,
     repo_path: str | None,
     tail_bytes: int = 6_000_000,
+    workspace_paths: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]], str, dict[str, Any]]:
     sessions = list_sessions(limit=25)
     active_sid = (
         (session_id or "").strip()
-        or (STORE.get_pref("last_session_id") or "").strip()
         or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        or (STORE.get_pref("last_session_id") or "").strip()
     )
     session_ids = {s["id"] for s in sessions}
     if active_sid and active_sid not in session_ids:
@@ -88,19 +89,33 @@ def _resolve_session_and_repo(
     )
 
     inferred_repos = transcript_data.get("inferred_repos") or []
-    repos = discover_repos(extra_paths=inferred_repos)
+    ws_paths = [p for p in (workspace_paths or []) if p and os.path.isdir(p)]
+    extra_discovery = [*inferred_repos, *ws_paths]
+    repos = discover_repos(extra_paths=extra_discovery)
     repo_paths = {r["path"] for r in repos}
 
-    active_repo = (repo_path or "").strip() or (STORE.get_pref("last_repo_path") or "").strip()
+    # Resolve repo strictly scoped to this session:
+    # 1) explicit selection -> 2) per-session saved pref -> 3) session's inferred_repos -> 4) host workspace repo -> 5) first repo
+    per_session_repo = (STORE.get_pref(f"repo:{active_sid}") or "").strip() if active_sid else ""
+    active_repo = (repo_path or "").strip() or per_session_repo
     if active_repo and not os.path.isdir(active_repo):
         active_repo = ""
     if not active_repo:
         if inferred_repos:
             active_repo = inferred_repos[0]
-        elif repos:
-            active_repo = repos[0]["path"]
+        else:
+            for wp in ws_paths:
+                try:
+                    resolved_wp = str(Path(wp).resolve())
+                except OSError:
+                    continue
+                if resolved_wp in repo_paths:
+                    active_repo = resolved_wp
+                    break
+            if not active_repo and repos:
+                active_repo = repos[0]["path"]
     if active_repo and active_repo not in repo_paths and os.path.isdir(active_repo):
-        repos = discover_repos(extra_paths=[active_repo, *inferred_repos])
+        repos = discover_repos(extra_paths=[active_repo, *extra_discovery])
 
     return sessions, active_sid, repos, active_repo, transcript_data
 
@@ -110,10 +125,14 @@ def build_local_snapshot(
     repo_path: str | None = None,
     tail_mb: int = 6,
     fast_cold_bytes: int | None = None,
+    workspace_paths: list[str] | None = None,
 ) -> dict[str, Any]:
     tail_bytes = fast_cold_bytes if fast_cold_bytes else max(1, min(int(tail_mb), 16)) * 1_000_000
     sessions, active_sid, repos, active_repo, transcript_data = _resolve_session_and_repo(
-        session_id, repo_path, tail_bytes=tail_bytes
+        session_id,
+        repo_path,
+        tail_bytes=tail_bytes,
+        workspace_paths=workspace_paths,
     )
 
     session_meta = get_session_meta(active_sid) if active_sid else {}
@@ -500,13 +519,15 @@ def _action_clear_watermark(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _action_save_prefs(args: dict[str, Any]) -> dict[str, Any]:
-    if "session_id" in args and args["session_id"] is not None:
-        STORE.set_pref("last_session_id", str(args["session_id"]))
-    if "repo_path" in args and args["repo_path"] is not None:
-        STORE.set_pref("last_repo_path", str(args["repo_path"]))
+    sid = str(args.get("session_id") or "").strip()
+    repo = args.get("repo_path")
+    if sid and repo is not None:
+        STORE.set_pref(f"repo:{sid}", str(repo).strip())
+    elif sid and args.get("persist_global_session"):
+        STORE.set_pref("last_session_id", sid)
     ENGINE.trigger_refresh(
-        session_id=args.get("session_id"),
-        repo_path=args.get("repo_path"),
+        session_id=sid or None,
+        repo_path=str(repo).strip() if repo is not None else None,
     )
     return {"ok": True}
 

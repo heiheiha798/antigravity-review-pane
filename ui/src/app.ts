@@ -1,8 +1,14 @@
 declare global {
   interface Window {
+    __ANTIGRAVITY_SIDECAR_CONFIG__?: {
+      conversationId?: string | null;
+      token?: string | null;
+    };
     sidecar?: {
       conversationId?: string | null;
       fetch: (url: string, options?: RequestInit) => Promise<Response>;
+      getWorkspaceUris?: () => Promise<string[]>;
+      onWorkspaceChange?: (listener: (uris: string[]) => void) => () => void;
       ui?: {
         toggleAuxPane: (req: { tabType: string; uri: string }) => void;
       };
@@ -24,6 +30,8 @@ interface AppState {
   ghSection: 'prs' | 'issues' | 'runs';
   ghShowAll: boolean;
   selectedSessionId: string;
+  hostSessionId: string;
+  manualSessionPinned: boolean;
   selectedRepoPath: string;
   tailMb: number;
   expandedIds: Set<string>;
@@ -53,6 +61,8 @@ const state: AppState = {
   ghSection: 'prs',
   ghShowAll: false,
   selectedSessionId: '',
+  hostSessionId: '',
+  manualSessionPinned: false,
   selectedRepoPath: '',
   tailMb: 6,
   expandedIds: new Set(),
@@ -273,6 +283,38 @@ function showToast(msg: string, isError = false): void {
   toastTimer = window.setTimeout(() => el.classList.add('hidden'), 3200);
 }
 
+function getHostConversationId(): string {
+  const fromSdk = window.sidecar?.conversationId;
+  if (typeof fromSdk === 'string' && fromSdk.trim()) return fromSdk.trim();
+  const fromCfg = window.__ANTIGRAVITY_SIDECAR_CONFIG__?.conversationId;
+  if (typeof fromCfg === 'string' && fromCfg.trim()) return fromCfg.trim();
+  try {
+    const fromQuery = new URLSearchParams(window.location.search).get('conversationId');
+    if (fromQuery && fromQuery.trim()) return fromQuery.trim();
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function syncHostConversation(forceFollow = false): boolean {
+  const hostId = getHostConversationId();
+  if (!hostId) return false;
+  state.hostSessionId = hostId;
+  if (forceFollow) {
+    state.manualSessionPinned = false;
+  }
+  if (!state.manualSessionPinned && state.selectedSessionId !== hostId) {
+    state.selectedSessionId = hostId;
+    state.selectedRepoPath = '';
+    state.lastRevision = null;
+    state.github = null;
+    state.githubRepoLoaded = '';
+    return true;
+  }
+  return false;
+}
+
 // --- Server Calls ---
 async function callTool(name: string, args: Record<string, unknown> = {}): Promise<any> {
   const fetcher = window.sidecar?.fetch
@@ -294,6 +336,9 @@ async function callTool(name: string, args: Record<string, unknown> = {}): Promi
 
 async function pollLocal(force = false): Promise<void> {
   if (state.pollInFlight) return;
+  if (syncHostConversation(false)) {
+    force = false;
+  }
   state.pollInFlight = true;
   try {
     const data = await callTool('poll_local_state', {
@@ -352,6 +397,7 @@ function applySnapshot(snap: any, source = 'poll'): void {
   if (!state.selectedSessionId && snap.active_session_id) {
     state.selectedSessionId = snap.active_session_id;
   }
+  // Always align repo to the snapshot's resolved repo when none explicitly chosen for this session
   if (!state.selectedRepoPath && snap.active_repo_path) {
     state.selectedRepoPath = snap.active_repo_path;
   }
@@ -438,10 +484,20 @@ function renderSelectors(): void {
   const selSession = document.getElementById('sel-session') as HTMLSelectElement | null;
   if (selSession) {
     const curVal = state.selectedSessionId || snap.active_session_id || '';
-    const opts = (snap.sessions || [])
+    const sessionsList: any[] = [...(snap.sessions || [])];
+    // Ensure the active host session is always present in the dropdown even if newly created
+    if (curVal && !sessionsList.some((s) => s.id === curVal)) {
+      sessionsList.unshift({
+        id: curVal,
+        title: snap.session_meta?.title || `会话 ${curVal.slice(0, 8)}`,
+        run_state: snap.session_meta?.run_state || 'RUN_STATE_IDLE',
+      });
+    }
+    const opts = sessionsList
       .map((s: any) => {
         const running = s.run_state === 'RUN_STATE_RUNNING' ? '● ' : '';
-        const label = `${running}${s.title || `会话 ${s.id.slice(0, 8)}`}`;
+        const hostTag = state.hostSessionId && s.id === state.hostSessionId ? '[当前] ' : '';
+        const label = `${running}${hostTag}${s.title || `会话 ${s.id.slice(0, 8)}`}`;
         return `<option value="${esc(s.id)}" ${s.id === curVal ? 'selected' : ''}>${esc(label)}</option>`;
       })
       .join('');
@@ -1671,11 +1727,14 @@ function setupListeners(): void {
   document.getElementById('sel-session')?.addEventListener('change', async (ev) => {
     const val = (ev.target as HTMLSelectElement).value;
     state.selectedSessionId = val;
+    state.manualSessionPinned = Boolean(state.hostSessionId && val !== state.hostSessionId);
     state.selectedRepoPath = '';
     state.lastRevision = null;
     state.github = null;
     state.githubRepoLoaded = '';
-    void callTool('save_preferences', { session_id: val, repo_path: '' });
+    if (!state.hostSessionId) {
+      void callTool('save_preferences', { session_id: val, persist_global_session: true });
+    }
     await pollLocal(false);
   });
 
@@ -1685,7 +1744,8 @@ function setupListeners(): void {
     state.lastRevision = null;
     state.github = null;
     state.githubRepoLoaded = '';
-    void callTool('save_preferences', { repo_path: val });
+    const sid = state.selectedSessionId || state.snapshot?.active_session_id || '';
+    void callTool('save_preferences', { session_id: sid, repo_path: val });
     await pollLocal(false);
     await loadGitHub(false);
   });
@@ -1968,16 +2028,35 @@ function scheduleNextPoll(): void {
 // --- Bootstrap ---
 async function boot(): Promise<void> {
   setupListeners();
+  syncHostConversation(true);
   perfConnectEnd = performance.now();
+
+  // If the host ever pushes a conversation/workspace change into an existing frame, follow immediately.
+  window.addEventListener('message', (ev) => {
+    const nextCid = ev.data?.payload?.conversationId || ev.data?.conversationId;
+    if (typeof nextCid === 'string' && nextCid.trim()) {
+      if (window.sidecar) window.sidecar.conversationId = nextCid.trim();
+      if (syncHostConversation(false)) {
+        void pollLocal(false);
+      }
+    }
+  });
 
   await pollLocal(false);
   scheduleNextPoll();
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && !state.paused) {
+      syncHostConversation(false);
       void pollLocal(false);
     }
     scheduleNextPoll();
+  });
+
+  window.addEventListener('focus', () => {
+    if (!state.paused && syncHostConversation(false)) {
+      void pollLocal(false);
+    }
   });
 
   window.setInterval(() => {
