@@ -601,13 +601,26 @@ def _read_subagent_tail(tpath: Path, max_bytes: int = 80_000) -> dict[str, Any]:
     return out
 
 
-def _get_dsh_telemetry_dir(telemetry_dir: Path | None = None) -> Path:
+def _get_dsh_telemetry_dirs(telemetry_dir: Path | None = None) -> list[Path]:
     if telemetry_dir is not None:
-        return Path(telemetry_dir)
+        return [Path(telemetry_dir)]
     override = os.environ.get("DSH_TELEMETRY_DIR", "").strip()
     if override:
-        return Path(override).expanduser()
-    return APP_DATA_DIR / "review-pane-data"
+        return [Path(override).expanduser()]
+    dirs: list[Path] = []
+    data_dir = os.environ.get("REVIEW_PANE_DATA_DIR", "").strip()
+    if data_dir:
+        dirs.append(Path(data_dir).expanduser() / "dsh-telemetry")
+    else:
+        dirs.append(APP_DATA_DIR / "plugin_data" / "review-pane" / "dsh-telemetry")
+    legacy_dir = APP_DATA_DIR / "review-pane-data"
+    if legacy_dir not in dirs:
+        dirs.append(legacy_dir)
+    return dirs
+
+
+def _get_dsh_telemetry_dir(telemetry_dir: Path | None = None) -> Path:
+    return _get_dsh_telemetry_dirs(telemetry_dir)[0]
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -639,21 +652,21 @@ def _parse_iso_epoch(ts: str) -> float | None:
 
 
 def dsh_telemetry_fingerprint(telemetry_dir: Path | None = None) -> tuple[tuple[str, int, int], ...]:
-    tdir = _get_dsh_telemetry_dir(telemetry_dir)
-    try:
-        if not tdir.is_dir():
-            return ()
-        entries: list[tuple[str, int, int]] = []
-        for fpath in tdir.glob("dsh_subagents_*.json"):
-            try:
-                st = fpath.stat()
-                entries.append((fpath.name, st.st_mtime_ns, st.st_size))
-            except OSError:
+    entries: list[tuple[str, int, int]] = []
+    for tdir in _get_dsh_telemetry_dirs(telemetry_dir):
+        try:
+            if not tdir.is_dir():
                 continue
-        entries.sort()
-        return tuple(entries)
-    except OSError:
-        return ()
+            for fpath in tdir.glob("dsh_subagents_*.json"):
+                try:
+                    st = fpath.stat()
+                    entries.append((str(fpath), st.st_mtime_ns, st.st_size))
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    entries.sort()
+    return tuple(entries)
 
 
 def _iter_live_dsh_payloads(
@@ -661,34 +674,39 @@ def _iter_live_dsh_payloads(
     *,
     prune_dead: bool = True,
 ) -> list[dict[str, Any]]:
-    tdir = _get_dsh_telemetry_dir(telemetry_dir)
-    if not tdir.is_dir():
-        return []
     now = time.time()
     payloads: list[dict[str, Any]] = []
-    for fpath in sorted(tdir.glob("dsh_subagents_*.json")):
-        try:
-            raw = fpath.read_text(encoding="utf-8", errors="ignore")
-            payload = json.loads(raw)
-        except Exception:
+    seen_files: set[str] = set()
+    for tdir in _get_dsh_telemetry_dirs(telemetry_dir):
+        if not tdir.is_dir():
             continue
-        if not isinstance(payload, dict):
-            continue
-        try:
-            pid = int(payload.get("pid") or 0)
-        except (TypeError, ValueError):
-            pid = 0
-        if not _is_pid_alive(pid):
-            if prune_dead:
-                try:
-                    fpath.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            continue
-        updated_epoch = _parse_iso_epoch(str(payload.get("updated_at") or ""))
-        if updated_epoch is not None and (now - updated_epoch) > _DSH_MAX_STALE_SEC:
-            continue
-        payloads.append(payload)
+        for fpath in sorted(tdir.glob("dsh_subagents_*.json")):
+            fkey = str(fpath.resolve()) if fpath.exists() else str(fpath)
+            if fkey in seen_files:
+                continue
+            seen_files.add(fkey)
+            try:
+                raw = fpath.read_text(encoding="utf-8", errors="ignore")
+                payload = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            try:
+                pid = int(payload.get("pid") or 0)
+            except (TypeError, ValueError):
+                pid = 0
+            if not _is_pid_alive(pid):
+                if prune_dead:
+                    try:
+                        fpath.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                continue
+            updated_epoch = _parse_iso_epoch(str(payload.get("updated_at") or ""))
+            if updated_epoch is not None and (now - updated_epoch) > _DSH_MAX_STALE_SEC:
+                continue
+            payloads.append(payload)
     return payloads
 
 

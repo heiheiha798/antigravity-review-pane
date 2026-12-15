@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Bare DeepSeek Harness (dsh) idempotent installer for Antigravity Review Pane.
+# Installs a compatible Node.js (>=24.22.3) if missing, installs @deepseek-ai/dsh,
+# and applies generic non-interactive subagent settings (approval: never) to
+# ~/.dsh/cordis.patch.yml without injecting any private provider or API keys.
+
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ $SOURCE != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+ROOT_DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+
+FORCE=0
+CONFIG_ONLY=0
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=1 ;;
+    --config-only) CONFIG_ONLY=1 ;;
+    -h|--help)
+      echo "Usage: $(basename "$0") [--force] [--config-only]"
+      exit 0
+      ;;
+  esac
+done
+
+if [ -x "/usr/bin/python3" ]; then
+  PYTHON_BIN="/usr/bin/python3"
+else
+  PYTHON_BIN="$(command -v python3)"
+fi
+
+APP_DATA_DIR="${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity}"
+REVIEW_PANE_DATA_DIR="${REVIEW_PANE_DATA_DIR:-$APP_DATA_DIR/plugin_data/review-pane}"
+DSH_RUNTIME_DIR="${DSH_RUNTIME_DIR:-$REVIEW_PANE_DATA_DIR/dsh-runtime}"
+DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
+DSH_NODE_VERSION="${DSH_NODE_VERSION:-24.24.0}"
+DSH_NPM_PKG="${DSH_NPM_PKG:-@deepseek-ai/dsh}"
+
+step() {
+  echo "[step] $*"
+}
+
+node_is_supported() {
+  local nbin="$1"
+  [ -x "$nbin" ] || return 1
+  local ver
+  ver="$("$nbin" -v 2>/dev/null || true)"
+  [ -n "$ver" ] || return 1
+  "$PYTHON_BIN" - "$ver" <<'PY'
+import re, sys
+m = re.search(r"v?(\d+)\.(\d+)\.(\d+)", sys.argv[1])
+if not m:
+    sys.exit(1)
+v = tuple(int(x) for x in m.groups())
+ok = (v[0] == 24 and v >= (24, 22, 3)) or (v[0] >= 26 and v >= (26, 13, 1))
+sys.exit(0 if ok else 1)
+PY
+}
+
+find_supported_node() {
+  local cand
+  for cand in \
+    "${DSH_NODE_BIN:-}" \
+    "$DSH_RUNTIME_DIR/node/bin/node" \
+    "$HOME/.local/bin/node" \
+    "$HOME"/.local/node-v2*/bin/node \
+    "$(command -v node 2>/dev/null || true)"; do
+    [ -n "$cand" ] || continue
+    if node_is_supported "$cand"; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+download_file() {
+  local url="$1"
+  local dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 --connect-timeout 15 "$url" -o "$dest"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$dest" "$url"
+  else
+    echo "Error: neither curl nor wget is available to download $url" >&2
+    return 1
+  fi
+}
+
+install_portable_node() {
+  local os_name arch_name os_tag arch_tag ext url tmp_dir archive extracted
+  os_name="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  arch_name="$(uname -m)"
+
+  case "$os_name" in
+    linux) os_tag="linux"; ext="tar.xz" ;;
+    darwin) os_tag="darwin"; ext="tar.gz" ;;
+    *)
+      echo "Unsupported OS for portable Node.js install: $os_name" >&2
+      return 1
+      ;;
+  esac
+
+  case "$arch_name" in
+    x86_64|amd64) arch_tag="x64" ;;
+    aarch64|arm64) arch_tag="arm64" ;;
+    *)
+      echo "Unsupported CPU architecture for portable Node.js install: $arch_name" >&2
+      return 1
+      ;;
+  esac
+
+  if [ "$ext" = "tar.xz" ] && ! command -v xz >/dev/null 2>&1; then
+    ext="tar.gz"
+  fi
+
+  local base_url="${DSH_NODE_MIRROR:-https://nodejs.org/dist}"
+  local tarball="node-v${DSH_NODE_VERSION}-${os_tag}-${arch_tag}.${ext}"
+  url="${base_url}/v${DSH_NODE_VERSION}/${tarball}"
+
+  mkdir -p "$DSH_RUNTIME_DIR"
+  tmp_dir="$(mktemp -d "${DSH_RUNTIME_DIR}/.node-dl.XXXXXX")"
+  trap 'rm -rf "$tmp_dir"' RETURN
+  archive="${tmp_dir}/${tarball}"
+
+  step "下载便携版 Node v${DSH_NODE_VERSION} (${os_tag}-${arch_tag})"
+  echo "Downloading ${url} ..."
+  download_file "$url" "$archive"
+
+  step "解压 Node v${DSH_NODE_VERSION}"
+  if [ "$ext" = "tar.xz" ]; then
+    tar -xJf "$archive" -C "$tmp_dir"
+  else
+    tar -xzf "$archive" -C "$tmp_dir"
+  fi
+
+  extracted="${tmp_dir}/node-v${DSH_NODE_VERSION}-${os_tag}-${arch_tag}"
+  if [ ! -x "${extracted}/bin/node" ]; then
+    echo "Failed to extract Node binary from ${tarball}" >&2
+    return 1
+  fi
+
+  rm -rf "${DSH_RUNTIME_DIR}/node.prev"
+  if [ -d "${DSH_RUNTIME_DIR}/node" ]; then
+    mv "${DSH_RUNTIME_DIR}/node" "${DSH_RUNTIME_DIR}/node.prev"
+  fi
+  mv "$extracted" "${DSH_RUNTIME_DIR}/node"
+  rm -rf "${DSH_RUNTIME_DIR}/node.prev"
+  echo "Installed portable Node $( "${DSH_RUNTIME_DIR}/node/bin/node" -v ) to ${DSH_RUNTIME_DIR}/node"
+}
+
+apply_generic_config() {
+  step "写入通用配置 (~/.dsh/cordis.patch.yml)"
+  PYTHONPATH="${ROOT_DIR}:${PYTHONPATH:-}" DSH_HOME="$DSH_HOME" \
+    "$PYTHON_BIN" -S -B -m server.dsh_setup --apply-config
+}
+
+if [ "$CONFIG_ONLY" -eq 1 ]; then
+  apply_generic_config
+  step "配置完成"
+  exit 0
+fi
+
+step "检测 Node.js 运行时 (>=24.22.3)"
+NODE_BIN=""
+if [ "$FORCE" -eq 0 ]; then
+  NODE_BIN="$(find_supported_node || true)"
+fi
+
+if [ -z "$NODE_BIN" ]; then
+  install_portable_node
+  NODE_BIN="${DSH_RUNTIME_DIR}/node/bin/node"
+else
+  echo "Using existing Node: ${NODE_BIN} ($("$NODE_BIN" -v))"
+fi
+
+NODE_BIN_DIR="$(cd "$(dirname "$NODE_BIN")" && pwd)"
+NPM_BIN="${NODE_BIN_DIR}/npm"
+if [ ! -x "$NPM_BIN" ]; then
+  NPM_BIN="$(command -v npm 2>/dev/null || true)"
+fi
+if [ -z "$NPM_BIN" ] || [ ! -x "$NPM_BIN" ]; then
+  echo "npm not found alongside ${NODE_BIN}; installing portable Node v${DSH_NODE_VERSION}..."
+  install_portable_node
+  NODE_BIN="${DSH_RUNTIME_DIR}/node/bin/node"
+  NODE_BIN_DIR="${DSH_RUNTIME_DIR}/node/bin"
+  NPM_BIN="${NODE_BIN_DIR}/npm"
+fi
+
+export PATH="${NODE_BIN_DIR}:${PATH}"
+
+find_existing_dsh() {
+  local cand
+  for cand in \
+    "${DSH_BIN:-}" \
+    "$DSH_RUNTIME_DIR/bin/dsh" \
+    "$DSH_RUNTIME_DIR/node/bin/dsh" \
+    "$DSH_RUNTIME_DIR/npm-global/bin/dsh" \
+    "$HOME/.local/bin/dsh" \
+    "$(command -v dsh 2>/dev/null || true)"; do
+    [ -n "$cand" ] && [ -x "$cand" ] && echo "$cand" && return 0
+  done
+  return 1
+}
+
+EXISTING_DSH=""
+if [ "$FORCE" -eq 0 ]; then
+  EXISTING_DSH="$(find_existing_dsh || true)"
+fi
+
+if [ -n "$EXISTING_DSH" ]; then
+  echo "Using existing dsh: ${EXISTING_DSH}"
+  INSTALLED_DSH="$EXISTING_DSH"
+else
+  step "安装 ${DSH_NPM_PKG}"
+  mkdir -p "$DSH_RUNTIME_DIR/npm-global" "$DSH_RUNTIME_DIR/bin"
+  # Install into isolated prefix inside plugin runtime dir so sudo is never required.
+  "$NPM_BIN" install -g --prefix "$DSH_RUNTIME_DIR/npm-global" --no-audit --no-fund "$DSH_NPM_PKG"
+  INSTALLED_DSH="${DSH_RUNTIME_DIR}/npm-global/bin/dsh"
+  if [ ! -x "$INSTALLED_DSH" ]; then
+    echo "Error: ${DSH_NPM_PKG} installed but binary not found at ${INSTALLED_DSH}" >&2
+    exit 1
+  fi
+fi
+
+mkdir -p "$DSH_RUNTIME_DIR/bin"
+if [ "$(readlink -f "$INSTALLED_DSH" 2>/dev/null || echo "$INSTALLED_DSH")" != "$(readlink -f "$DSH_RUNTIME_DIR/bin/dsh" 2>/dev/null || echo "")" ]; then
+  ln -sfn "$INSTALLED_DSH" "$DSH_RUNTIME_DIR/bin/dsh"
+fi
+
+# Convenience symlinks in ~/.local/bin if not already occupied by another working binary.
+mkdir -p "$HOME/.local/bin"
+if [ ! -e "$HOME/.local/bin/dsh" ]; then
+  ln -sfn "$DSH_RUNTIME_DIR/bin/dsh" "$HOME/.local/bin/dsh"
+fi
+if [ ! -e "$HOME/.local/bin/node" ]; then
+  ln -sfn "$NODE_BIN" "$HOME/.local/bin/node"
+fi
+
+apply_generic_config
+
+step "安装完成"
+echo "Bare DeepSeek Harness is ready at: ${INSTALLED_DSH}"
+echo "Next step: manually configure your provider & model in ${DSH_HOME}/cordis.patch.yml and API key in ${DSH_HOME}/.env (or run 'dsh auth login')."

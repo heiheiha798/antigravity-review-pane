@@ -1081,6 +1081,10 @@ class TestPRStateMachineAndMCP(unittest.TestCase):
                     proc.stdout.close()
                 if proc.stderr:
                     proc.stderr.close()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
                 tracker.stop()
                 httpd.shutdown()
                 httpd.server_close()
@@ -2591,6 +2595,301 @@ class TestLocalGPUManager(unittest.TestCase):
                 mgr.stop_watchdog()
                 httpd.shutdown()
                 httpd.server_close()
+
+
+class TestDshSetupAndMCP(unittest.TestCase):
+    def test_semver_and_generic_cordis_patch_idempotent_preserves_custom_provider(self):
+        from server.dsh_setup import (
+            apply_generic_dsh_config,
+            inspect_cordis_patch,
+            is_node_version_supported,
+        )
+
+        self.assertTrue(is_node_version_supported("v24.22.3"))
+        self.assertTrue(is_node_version_supported("v24.24.0"))
+        self.assertTrue(is_node_version_supported("v26.13.1"))
+        self.assertFalse(is_node_version_supported("v24.22.2"))
+        self.assertFalse(is_node_version_supported("v22.14.0"))
+        self.assertFalse(is_node_version_supported("v25.1.0"))
+
+        with tempfile.TemporaryDirectory() as td:
+            dsh_home = Path(td) / ".dsh"
+            patch_path = dsh_home / "cordis.patch.yml"
+
+            # 1) Fresh empty directory -> creates generic approval + permission presets only
+            res1 = apply_generic_dsh_config(dsh_home=dsh_home)
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["added_ids"], ["approval", "permission"])
+            self.assertTrue(res1["approval_never"])
+            self.assertTrue(res1["permission_presets"])
+            self.assertFalse(res1["has_custom_provider"])
+            text1 = patch_path.read_text(encoding="utf-8")
+            self.assertNotIn("llm-pi-ai", text1)
+            self.assertNotIn("agent-default-model", text1)
+
+            # 2) Second run is strictly idempotent
+            res2 = apply_generic_dsh_config(dsh_home=dsh_home)
+            self.assertEqual(res2["added_ids"], [])
+            self.assertEqual(patch_path.read_text(encoding="utf-8"), text1)
+
+            # 3) Empty '[]' file gets replaced cleanly with valid YAML list items
+            patch_path.write_text("# comment\n[]\n", encoding="utf-8")
+            res3 = apply_generic_dsh_config(dsh_home=dsh_home)
+            self.assertEqual(res3["added_ids"], ["approval", "permission"])
+            text3 = patch_path.read_text(encoding="utf-8")
+            self.assertNotIn("[]", text3)
+            self.assertTrue(inspect_cordis_patch(patch_path)["approval_never"])
+
+            # 4) Existing custom user provider + default model are preserved verbatim
+            custom_yaml = (
+                "- id: llm-pi-ai\n"
+                "  config:\n"
+                "    providers:\n"
+                "      mycorp:\n"
+                "        baseURL: https://llm.example.invalid/v1\n"
+                "\n"
+                "- id: agent-default-model\n"
+                "  config:\n"
+                "    provider: mycorp\n"
+                "    model: deepseek/custom-model\n"
+                "    reasoningEffort: high\n"
+            )
+            patch_path.write_text(custom_yaml, encoding="utf-8")
+            res4 = apply_generic_dsh_config(dsh_home=dsh_home)
+            self.assertEqual(res4["added_ids"], ["approval", "permission"])
+            self.assertTrue(res4["has_custom_provider"])
+            self.assertEqual(res4["configured_provider"], "mycorp")
+            self.assertEqual(res4["configured_model"], "deepseek/custom-model")
+            final_text = patch_path.read_text(encoding="utf-8")
+            self.assertIn("https://llm.example.invalid/v1", final_text)
+            self.assertIn("policy: never", final_text)
+
+    def test_setup_manager_background_install_and_http_endpoints(self):
+        import urllib.request
+
+        from server.dsh_setup import DshSetupManager, ROOT_DIR
+        from server.sidecar_http import create_sidecar_server
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime_dir = root / "dsh-runtime"
+            dsh_home = root / ".dsh"
+            mock_script = root / "mock-setup-dsh.sh"
+            mock_script.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "echo '[step] 检测 Node.js 运行时'\n"
+                "mkdir -p \"$DSH_RUNTIME_DIR/node/bin\" \"$DSH_RUNTIME_DIR/bin\"\n"
+                "cat > \"$DSH_RUNTIME_DIR/node/bin/node\" <<'EOF'\n"
+                "#!/usr/bin/env bash\n"
+                "echo v24.24.0\n"
+                "EOF\n"
+                "chmod +x \"$DSH_RUNTIME_DIR/node/bin/node\"\n"
+                "echo '[step] 安装 @deepseek-ai/dsh'\n"
+                "cat > \"$DSH_RUNTIME_DIR/bin/dsh\" <<'EOF'\n"
+                "#!/usr/bin/env bash\n"
+                "echo dsh\n"
+                "EOF\n"
+                "chmod +x \"$DSH_RUNTIME_DIR/bin/dsh\"\n"
+                f"PYTHONPATH={str(ROOT_DIR)!r} DSH_HOME=\"$DSH_HOME\" /usr/bin/python3 -S -B -m server.dsh_setup --apply-config\n"
+                "echo '[step] 安装完成'\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_script, 0o755)
+
+            mgr = DshSetupManager(
+                setup_script=mock_script,
+                runtime_dir=runtime_dir,
+                dsh_home=dsh_home,
+            )
+            httpd = create_sidecar_server(port=0, dsh_manager=mgr)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                # Start install via HTTP POST /api/dsh/install
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/dsh/install",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req, timeout=5) as resp:
+                    start_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(start_body["ok"])
+
+                # Poll GET /api/dsh/status until succeeded
+                deadline = time.monotonic() + 8.0
+                final_state = None
+                while time.monotonic() < deadline:
+                    with opener.open(f"http://127.0.0.1:{port}/api/dsh/status?refresh=1", timeout=5) as resp:
+                        body = json.loads(resp.read().decode("utf-8"))
+                    st = body["state"]
+                    if st["install_state"] in ("succeeded", "failed"):
+                        final_state = st
+                        break
+                    time.sleep(0.05)
+
+                self.assertIsNotNone(final_state)
+                self.assertEqual(final_state["install_state"], "succeeded", final_state)
+                self.assertTrue(final_state["installed"])
+                self.assertTrue(final_state["configured"])
+                self.assertTrue(final_state["ready"])
+                self.assertTrue(final_state["approval_never"])
+                self.assertTrue(final_state["permission_presets"])
+                self.assertFalse(final_state["has_custom_provider"])
+
+                dismissed = mgr.dismiss_banner()
+                self.assertEqual(dismissed["install_state"], "idle")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_dsh_mcp_stdio_lazy_start_and_mock_sdk_turn(self):
+        from server.conversations import list_running_dsh_subagents
+        from server.dsh_setup import ROOT_DIR
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime_dir = root / "dsh-runtime"
+            dsh_home = root / ".dsh"
+            telem_dir = root / "telemetry"
+            dsh_home.mkdir(parents=True, exist_ok=True)
+            (dsh_home / "cordis.patch.yml").write_text(
+                "- id: agent-default-model\n"
+                "  config:\n"
+                "    provider: custom-prov\n"
+                "    model: custom/model-v1\n"
+                "    reasoningEffort: high\n"
+                "- id: approval\n"
+                "  config:\n"
+                "    policy: never\n",
+                encoding="utf-8",
+            )
+
+            # Create mock node + mock `dsh sdk` JSON-RPC responder
+            (runtime_dir / "node" / "bin").mkdir(parents=True, exist_ok=True)
+            (runtime_dir / "bin").mkdir(parents=True, exist_ok=True)
+            mock_node = runtime_dir / "node" / "bin" / "node"
+            mock_node.write_text("#!/usr/bin/env bash\necho v24.24.0\n", encoding="utf-8")
+            os.chmod(mock_node, 0o755)
+
+            mock_dsh = runtime_dir / "bin" / "dsh"
+            mock_dsh.write_text(
+                "#!/usr/bin/python3\n"
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    line = line.strip()\n"
+                "    if not line:\n"
+                "        continue\n"
+                "    msg = json.loads(line)\n"
+                "    if 'method' not in msg:\n"
+                "        continue\n"
+                "    mid = msg.get('id')\n"
+                "    m = msg['method']\n"
+                "    p = msg.get('params') or {}\n"
+                "    if m == 'initialize':\n"
+                "        out = {'jsonrpc': '2.0', 'id': mid, 'result': {'serverInfo': {'provider': p.get('provider'), 'model': p.get('model')}}}\n"
+                "        sys.stdout.write(json.dumps(out) + '\\n'); sys.stdout.flush()\n"
+                "    elif m == 'session/working-directory/set':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'cwd': p.get('path')}}) + '\\n'); sys.stdout.flush()\n"
+                "    elif m == 'session/prompt':\n"
+                "        sid = p['sessionId']\n"
+                "        # Ask inbound approval/request to verify auto-allow\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': 'srv_1', 'method': 'approval/request', 'params': {'sessionId': sid, 'toolName': 'bash'}}) + '\\n'); sys.stdout.flush()\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'messageId': 'm1'}}) + '\\n'); sys.stdout.flush()\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'step/start', 'data': {}}}}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'tool/call', 'data': {'callId': 'c1', 'name': 'bash', 'arguments': {'command': 'echo hi'}}}}}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'assistant/message', 'data': {'message': {'content': [{'type': 'text', 'text': 'hello from mock dsh'}]}, 'usage': {'inputTokens': 10, 'outputTokens': 5}}}}}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'turn/end', 'data': {'reason': {'kind': 'completed'}}}}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    elif m == 'session/wait':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}) + '\\n'); sys.stdout.flush()\n"
+                "    elif m == 'shutdown':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}) + '\\n'); sys.stdout.flush()\n"
+                "        break\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_dsh, 0o755)
+
+            env = dict(os.environ)
+            env.pop("DSH_PROVIDER", None)
+            env.pop("DSH_MODEL", None)
+            env.pop("DSH_REASONING_EFFORT", None)
+            env["PYTHONPATH"] = str(ROOT_DIR)
+            env["DSH_BIN"] = str(mock_dsh)
+            env["DSH_NODE_BIN"] = str(mock_node)
+            env["DSH_RUNTIME_DIR"] = str(runtime_dir)
+            env["DSH_HOME"] = str(dsh_home)
+            env["DSH_TELEMETRY_DIR"] = str(telem_dir)
+
+            proc = subprocess.Popen(
+                ["/usr/bin/python3", "-S", "-B", "-m", "server.dsh_mcp"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+
+                def rpc(req_obj: dict) -> dict:
+                    proc.stdin.write(json.dumps(req_obj) + "\n")
+                    proc.stdin.flush()
+                    line = proc.stdout.readline()
+                    self.assertTrue(line, "MCP server closed stdout unexpectedly")
+                    return json.loads(line)
+
+                init_resp = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+                self.assertEqual(init_resp["result"]["serverInfo"]["name"], "review-pane-dsh-deepseek")
+
+                list_resp = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+                tool_names = [t["name"] for t in list_resp["result"]["tools"]]
+                self.assertEqual(tool_names, ["dsh_run", "dsh_spawn", "dsh_wait", "dsh_sessions"])
+
+                # Lazy startup: dsh_sessions before first turn reports runtime_ready=False and reads cordis.patch.yml
+                sess_resp = rpc(
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "dsh_sessions", "arguments": {}}}
+                )
+                sess_payload = json.loads(sess_resp["result"]["content"][0]["text"])
+                self.assertFalse(sess_payload["runtime_ready"])
+                self.assertEqual(sess_payload["provider"], "custom-prov")
+                self.assertEqual(sess_payload["model"], "custom/model-v1")
+
+                # Execute a full turn via dsh_run
+                run_resp = rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "dsh_run",
+                            "arguments": {"prompt": "say hi", "role": "Mock Task", "cwd": str(root)},
+                        },
+                    }
+                )
+                run_payload = json.loads(run_resp["result"]["content"][0]["text"])
+                self.assertEqual(run_payload["status"], "completed")
+                self.assertEqual(run_payload["provider"], "custom-prov")
+                self.assertEqual(run_payload["model"], "custom/model-v1")
+                self.assertEqual(run_payload["text"], "hello from mock dsh")
+                self.assertEqual(run_payload["tool_calls"][0]["tool"], "bash")
+                self.assertEqual(run_payload["usage"]["inputTokens"], 10)
+
+                # Telemetry file should exist for the running MCP server PID
+                telem_files = list(telem_dir.glob("dsh_subagents_*.json"))
+                self.assertEqual(len(telem_files), 1)
+                self.assertEqual(list_running_dsh_subagents(telemetry_dir=telem_dir), [])
+            finally:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
 
 
 if __name__ == "__main__":

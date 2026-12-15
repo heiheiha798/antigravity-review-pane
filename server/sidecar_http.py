@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from server import __version__
+from server.dsh_setup import DSH_SETUP_MANAGER, DshSetupManager
 from server.engine import ACTIONS, ENGINE, PR_STATE_TRACKER, ROOT_DIR, log_perf
 from server.local_gpu import LOCAL_GPU_MANAGER, LocalGPUManager
 from server.pr_state import (
@@ -192,9 +193,11 @@ def create_sidecar_server(
     ui_token: str = "",
     pr_tracker: PRStateTracker | None = None,
     gpu_manager: LocalGPUManager | None = None,
+    dsh_manager: DshSetupManager | None = None,
 ) -> ThreadingHTTPServer:
     tracker = pr_tracker if pr_tracker is not None else PR_STATE_TRACKER
     local_gpu = gpu_manager if gpu_manager is not None else LOCAL_GPU_MANAGER
+    dsh_mgr = dsh_manager if dsh_manager is not None else DSH_SETUP_MANAGER
 
     class SidecarHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -315,6 +318,16 @@ def create_sidecar_server(
                     )
                 except Exception as exc:
                     sys.stderr.write(f"[review-pane-sidecar] GET /api/gpu/local/state error: {exc}\n")
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+            if parsed.path == "/api/dsh/status":
+                qs = parse_qs(parsed.query)
+                force = _parse_truthy(qs.get("refresh", [""])[0]) or _parse_truthy(qs.get("force", [""])[0])
+                try:
+                    result = dsh_mgr.get_state(force=force)
+                    self._send_json(200, {"ok": True, "state": result})
+                except Exception as exc:
+                    sys.stderr.write(f"[review-pane-sidecar] GET /api/dsh/status error: {exc}\n")
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return
             if parsed.path in ("/", "/index.html"):
@@ -486,6 +499,16 @@ def create_sidecar_server(
                     )
                     self._send_json(200, result)
                     log_perf("api/gpu_local_release_lease", (time.perf_counter() - t0) * 1000)
+                    return
+
+                if parsed.path == "/api/dsh/install":
+                    result = dsh_mgr.start_install(
+                        force=bool(data.get("force", False)),
+                        config_only=bool(data.get("config_only", False)),
+                        on_change=ENGINE.trigger_refresh,
+                    )
+                    self._send_json(200, result)
+                    log_perf("api/dsh_install", (time.perf_counter() - t0) * 1000)
                     return
 
                 if parsed.path == "/_sidecar/send-message":

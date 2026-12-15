@@ -50,6 +50,8 @@ interface AppState {
   localGpuReleasingIndices: Set<number>;
   localGpuReleasingAll: boolean;
   localGpuRefreshing: boolean;
+  dshInstallSubmitting: boolean;
+  dshInfoExpanded: boolean;
   pollInFlight: boolean;
   lastRevision: number | null;
 }
@@ -86,6 +88,8 @@ const state: AppState = {
   localGpuReleasingIndices: new Set(),
   localGpuReleasingAll: false,
   localGpuRefreshing: false,
+  dshInstallSubmitting: false,
+  dshInfoExpanded: false,
   pollInFlight: false,
   lastRevision: null,
 };
@@ -1568,10 +1572,120 @@ function renderActivityTab(): string {
           })
           .join('')}</div>`;
 
+  const dshSetup: any = snap.dsh_setup || null;
+  const dshInstalling =
+    state.dshInstallSubmitting || dshSetup?.install_state === 'running';
+  let dshHeaderBtn = '';
+  if (dshSetup) {
+    if (dshInstalling) {
+      dshHeaderBtn = `<button class="btn btn-sm btn-primary-soft" disabled>安装 DSH 中...</button>`;
+    } else if (!dshSetup.installed) {
+      dshHeaderBtn = `<button class="btn btn-sm btn-primary-soft" data-action="dsh-install" title="一键安装裸版 DeepSeek Harness (Node 24 + @deepseek-ai/dsh) 并写入默认 approval: never 通用配置">一键安装 DSH</button>`;
+    } else if (!dshSetup.configured) {
+      dshHeaderBtn = `<button class="btn btn-sm btn-primary-soft" data-action="dsh-install" data-config-only="1" title="已检测到 dsh，点击应用默认 approval: never 与 permission presets 通用配置">补齐 DSH 配置</button>`;
+    } else {
+      dshHeaderBtn = `<button class="btn btn-sm" data-action="dsh-toggle-info" title="查看 DeepSeek Harness 运行时状态与配置提示">${state.dshInfoExpanded ? '收起 DSH' : 'DSH 已就绪'}</button>`;
+    }
+  }
+
+  let dshPanelHtml = '';
+  if (dshSetup) {
+    const istate = dshSetup.install_state || 'idle';
+    const logs: string[] = Array.isArray(dshSetup.install_log) ? dshSetup.install_log : [];
+    const logBlock = logs.length
+      ? `<div class="code-block dsh-install-log">${esc(logs.slice(-10).join('\n'))}</div>`
+      : '';
+    if (istate === 'running' || state.dshInstallSubmitting) {
+      dshPanelHtml = `
+        <div class="card card-warn">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">正在安装裸版 DeepSeek Harness</div>
+              <div class="card-meta">
+                <span class="pill pill-warn">安装中</span>
+                <span>${esc(dshSetup.install_step || dshSetup.install_message || '准备环境...')}</span>
+              </div>
+            </div>
+          </div>
+          ${logBlock}
+        </div>
+      `;
+    } else if (istate === 'succeeded') {
+      dshPanelHtml = `
+        <div class="card card-dsh">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">DeepSeek Harness 已就绪</div>
+              <div class="card-meta">
+                <span class="pill pill-ok">已安装</span>
+                ${dshSetup.dsh_version ? `<span class="pill pill-muted">dsh ${esc(dshSetup.dsh_version)}</span>` : ''}
+                ${dshSetup.node_version ? `<span class="pill pill-muted">node ${esc(dshSetup.node_version)}</span>` : ''}
+                ${dshSetup.approval_never ? `<span class="pill pill-info">approval: never</span>` : ''}
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm" data-action="dsh-dismiss">关闭</button>
+            </div>
+          </div>
+          <div class="card-meta">已完成裸版安装与通用权限配置（不含私有 Provider）。请手动在 <code>~/.dsh/cordis.patch.yml</code> 配置 Provider / 默认模型，并在 <code>~/.dsh/.env</code> 写入 API Key（或运行 <code>dsh auth login</code>）。</div>
+          ${logBlock}
+        </div>
+      `;
+    } else if (istate === 'failed') {
+      dshPanelHtml = `
+        <div class="card card-err">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">DeepSeek Harness 安装失败</div>
+              <div class="card-meta">
+                <span class="pill pill-err">失败</span>
+                <span>${esc(dshSetup.install_error || dshSetup.install_message || '未知错误')}</span>
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm btn-primary-soft" data-action="dsh-install">重试</button>
+              <button class="btn btn-sm" data-action="dsh-dismiss">关闭</button>
+            </div>
+          </div>
+          ${logBlock}
+        </div>
+      `;
+    } else if (state.dshInfoExpanded) {
+      const providerLine = dshSetup.configured_provider
+        ? `当前默认模型：<code>${esc(dshSetup.configured_provider)}${dshSetup.configured_model ? ` / ${esc(dshSetup.configured_model)}` : ''}</code>`
+        : `未检测到自定义 Provider（裸版默认 <code>deepseek-official</code>，可手动编辑 <code>~/.dsh/cordis.patch.yml</code> 与 <code>~/.dsh/.env</code> 添加）。`;
+      dshPanelHtml = `
+        <div class="card card-dsh">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">DeepSeek Harness 运行时</div>
+              <div class="card-meta">
+                <span class="pill pill-ok">已就绪</span>
+                ${dshSetup.dsh_version ? `<span class="pill pill-muted">dsh ${esc(dshSetup.dsh_version)}</span>` : ''}
+                ${dshSetup.node_version ? `<span class="pill pill-muted">node ${esc(dshSetup.node_version)}</span>` : ''}
+                ${dshSetup.approval_never ? `<span class="pill pill-info">approval: never</span>` : ''}
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm" data-action="dsh-refresh">检测</button>
+              <button class="btn btn-sm" data-action="dsh-install" data-force="1">重装</button>
+            </div>
+          </div>
+          <div class="card-meta">${providerLine}</div>
+          ${dshSetup.dsh_bin ? `<div class="card-meta">路径：<code>${esc(dshSetup.dsh_bin)}</code></div>` : ''}
+        </div>
+      `;
+    }
+  }
+
   return `
     <div class="section-head"><span class="section-title">运行中任务（${totalRunningTasks}）</span></div>
     ${tasksHtml}
-    <div class="section-head"><span class="section-title">运行中子 Agent（${runningSubs.length}）</span></div>
+    <div class="section-head">
+      <span class="section-title">运行中子 Agent（${runningSubs.length}）</span>
+      ${dshHeaderBtn ? `<div class="section-actions">${dshHeaderBtn}</div>` : ''}
+    </div>
+    ${dshPanelHtml}
     ${subCards}
   `;
 }
@@ -2684,6 +2798,40 @@ function setupListeners(): void {
         showToast(`停止失败：${err?.message || err}`, true);
       } finally {
         state.colabStoppingSessions.delete(sess);
+        await pollLocal(true);
+      }
+    } else if (action === 'dsh-install') {
+      if (state.dshInstallSubmitting) return;
+      const force = el.dataset.force === '1';
+      const configOnly = el.dataset.configOnly === '1';
+      state.dshInstallSubmitting = true;
+      renderMain();
+      showToast(configOnly ? '正在应用 DeepSeek Harness 通用配置...' : '已开始后台安装裸版 DeepSeek Harness...');
+      try {
+        const res = await callTool('dsh_setup_install', { force, config_only: configOnly });
+        if (!res?.ok) {
+          showToast(`启动安装失败：${res?.error || '未知错误'}`, true);
+        }
+      } catch (err: any) {
+        showToast(`启动安装失败：${err?.message || err}`, true);
+      } finally {
+        state.dshInstallSubmitting = false;
+        await pollLocal(true);
+      }
+    } else if (action === 'dsh-dismiss') {
+      try {
+        await callTool('dsh_setup_dismiss', {});
+      } finally {
+        await pollLocal(true);
+      }
+    } else if (action === 'dsh-toggle-info') {
+      state.dshInfoExpanded = !state.dshInfoExpanded;
+      renderMain();
+    } else if (action === 'dsh-refresh') {
+      try {
+        await callTool('dsh_setup_status', { force: true });
+        showToast('已重新检测 DeepSeek Harness 状态');
+      } finally {
         await pollLocal(true);
       }
     } else if (action === 'inspect-subagent' && el.dataset.id) {

@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "dsh-deepseek": {
+      "command": "bash",
+      "args": ["${PLUGIN_ROOT}/bin/review-pane-dsh-mcp"],
+      "env": {
+        "REVIEW_PANE_DATA_DIR": "${PLUGIN_DATA}",
+        "DSH_RUNTIME_DIR": "${PLUGIN_DATA}/dsh-runtime",
+        "DSH_TELEMETRY_DIR": "${PLUGIN_DATA}/dsh-telemetry"
+      }
+    },
+    "pr-state": {
+      "command": "bash",
+      "args": ["${PLUGIN_ROOT}/bin/review-pane-pr-mcp"]
+    }
+  }
+}

@@ -18,6 +18,7 @@ from server.conversations import (
     list_running_dsh_subagents,
     list_sessions,
 )
+from server.dsh_setup import DSH_SETUP_MANAGER
 from server.git_info import (
     discover_repos,
     get_commit_file_diff,
@@ -173,6 +174,7 @@ def build_local_snapshot(
         on_cli_ready=lambda: ENGINE.trigger_refresh(),
     )
     local_gpu = LOCAL_GPU_MANAGER.get_state()
+    dsh_setup = DSH_SETUP_MANAGER.get_state()
     gh_cached, gh_stale = get_cached_github_data(active_repo, store=STORE) if active_repo else (None, True)
     if gh_cached is not None:
         _feed_pr_state_from_github(gh_cached)
@@ -204,6 +206,7 @@ def build_local_snapshot(
             "inferred_repos": transcript_data["inferred_repos"],
         },
         "local_gpu": local_gpu,
+        "dsh_setup": dsh_setup,
         "colab_live": live_colab,
         "colab_poller": COLAB_POLLER.get_state(),
         "colab_keepalive": COLAB_KEEPALIVE.get_state(),
@@ -316,6 +319,20 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
             for s in (snap.get("subagents") or [])
         ],
         "dsh_fp": dsh_telemetry_fingerprint(),
+        "dsh_setup": (
+            (snap.get("dsh_setup") or {}).get("installed"),
+            (snap.get("dsh_setup") or {}).get("configured"),
+            (snap.get("dsh_setup") or {}).get("dsh_version"),
+            (snap.get("dsh_setup") or {}).get("node_version"),
+            (snap.get("dsh_setup") or {}).get("configured_provider"),
+            (snap.get("dsh_setup") or {}).get("configured_model"),
+            (snap.get("dsh_setup") or {}).get("install_state"),
+            (snap.get("dsh_setup") or {}).get("install_step"),
+            (snap.get("dsh_setup") or {}).get("install_message"),
+            (snap.get("dsh_setup") or {}).get("install_error"),
+            len((snap.get("dsh_setup") or {}).get("install_log") or []),
+            (snap.get("dsh_setup") or {}).get("updated_at"),
+        ),
         "sess_n": [(s.get("id"), s.get("run_state"), s.get("title")) for s in (snap.get("sessions") or [])[:8]],
     }
     raw = json.dumps(sig, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -513,6 +530,7 @@ class BackgroundSnapshotEngine:
             sid = snap.get("active_session_id") or ""
             snap["ui_hash"] = get_ui_hash()
             snap["local_gpu"] = LOCAL_GPU_MANAGER.get_state()
+            snap["dsh_setup"] = DSH_SETUP_MANAGER.get_state()
             snap["colab_live"] = get_live_colab_sessions(
                 blocking_cli_probe=False,
                 on_cli_ready=self.trigger_refresh,
@@ -583,6 +601,7 @@ def _action_poll(args: dict[str, Any]) -> bytes:
     last_rev = args.get("last_revision")
     if args.get("force"):
         LOCAL_GPU_MANAGER.invalidate_cache()
+        DSH_SETUP_MANAGER.invalidate_cache()
         return ENGINE.invalidate_and_refresh_now_bytes(session_id=sid, repo_path=repo, tail_mb=tail_mb)
     return ENGINE.get_instant_bytes(
         session_id=sid,
@@ -747,6 +766,27 @@ def _action_local_gpu_release_lease(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _action_dsh_setup_status(args: dict[str, Any]) -> dict[str, Any]:
+    force = bool(args.get("force", True))
+    st = DSH_SETUP_MANAGER.get_state(force=force)
+    if force:
+        ENGINE.trigger_refresh()
+    return {"ok": True, "state": st}
+
+
+def _action_dsh_setup_install(args: dict[str, Any]) -> dict[str, Any]:
+    return DSH_SETUP_MANAGER.start_install(
+        force=bool(args.get("force", False)),
+        config_only=bool(args.get("config_only", False)),
+        on_change=ENGINE.trigger_refresh,
+    )
+
+
+def _action_dsh_setup_dismiss(args: dict[str, Any]) -> dict[str, Any]:
+    st = DSH_SETUP_MANAGER.dismiss_banner(on_change=ENGINE.trigger_refresh)
+    return {"ok": True, "state": st}
+
+
 ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
     "poll_local_state": _action_poll,
     "get_github_data": _action_github,
@@ -768,6 +808,9 @@ ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
     "local_gpu_release_all": _action_local_gpu_release_all,
     "local_gpu_refresh": _action_local_gpu_refresh,
     "local_gpu_release_lease": _action_local_gpu_release_lease,
+    "dsh_setup_status": _action_dsh_setup_status,
+    "dsh_setup_install": _action_dsh_setup_install,
+    "dsh_setup_dismiss": _action_dsh_setup_dismiss,
     "mark_reviewed": _action_mark_reviewed,
     "clear_watermark": _action_clear_watermark,
     "save_preferences": _action_save_prefs,
