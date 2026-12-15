@@ -3,6 +3,24 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-15
+
+### New Features
+- **Rich Markdown & Visual Step Progress in Session Overview (`会话高层进展`)**:
+  - Added a zero-dependency XSS-safe Markdown renderer (`renderMarkdown`) supporting headings, bold text, inline/fenced code, lists, tables, external links (`https://`), and direct IDE side-pane file links (`file://`).
+  - Added an inline visual progress bar and highlighted step checklist directly inside the session overview card, with smooth CSS fade-collapse (`展开全文 ▾` / `收起 ▴`) and a 4,000-character message buffer.
+- **Open-Source Launch Polish**:
+  - Updated `README.md` with centered SVG logo (`assets/logo.svg`), CI/Release/MIT/Zero-Deps badges, feature matrix, and install/test docs.
+
+### Major Infrastructure Changes
+- Expanded `latest_agent_message` capture cap from 800 to 4,000 chars in `server/transcript.py` while keeping snapshot payload compact (`~68 KB` single HTML bundle).
+
+### Verification
+- Verified `python3 -m unittest discover -s tests -v` (6/6 passing), clean `npm run build` (`67.8 KB`), `v0.1.2` version parity, full git-history zero-leak audit, and live Sidecar hot-reload.
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.1] - 2026-12-15
 
 ### New Features
