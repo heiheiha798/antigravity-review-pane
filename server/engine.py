@@ -26,6 +26,7 @@ from server.git_info import (
     get_git_status,
 )
 from server.github_info import get_cached_github_data, get_github_data
+from server.local_gpu import LOCAL_GPU_MANAGER
 from server.pr_state import PRStateTracker
 from server.state import ReviewStateStore
 from server.transcript import TranscriptTailer
@@ -171,6 +172,7 @@ def build_local_snapshot(
         blocking_cli_probe=False,
         on_cli_ready=lambda: ENGINE.trigger_refresh(),
     )
+    local_gpu = LOCAL_GPU_MANAGER.get_state()
     gh_cached, gh_stale = get_cached_github_data(active_repo, store=STORE) if active_repo else (None, True)
     if gh_cached is not None:
         _feed_pr_state_from_github(gh_cached)
@@ -201,6 +203,7 @@ def build_local_snapshot(
             "running_tasks": transcript_data["running_tasks"],
             "inferred_repos": transcript_data["inferred_repos"],
         },
+        "local_gpu": local_gpu,
         "colab_live": live_colab,
         "colab_poller": COLAB_POLLER.get_state(),
         "colab_keepalive": COLAB_KEEPALIVE.get_state(),
@@ -215,6 +218,9 @@ def build_local_snapshot(
             "unread_timeline": unread_running,
             "dirty_files": git_data.get("dirty_count", 0) if git_data.get("ok") else 0,
             "live_colab_sessions": live_colab.get("active_count", 0),
+            "held_local_gpus": local_gpu.get("held_count", 0),
+            "leased_local_gpus": local_gpu.get("leased_count", 0),
+            "idle_local_gpus": local_gpu.get("idle_count", 0),
         },
     }
 
@@ -239,6 +245,29 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
             (snap.get("git") or {}).get("total_additions"),
             (snap.get("git") or {}).get("total_deletions"),
             ((snap.get("git") or {}).get("recent_commits") or [{}])[0].get("hash"),
+        ),
+        "local_gpu": (
+            (snap.get("local_gpu") or {}).get("ok"),
+            (snap.get("local_gpu") or {}).get("total_gpus"),
+            (snap.get("local_gpu") or {}).get("held_count"),
+            (snap.get("local_gpu") or {}).get("leased_count"),
+            (snap.get("local_gpu") or {}).get("idle_count"),
+            (snap.get("local_gpu") or {}).get("hidden_busy_count"),
+            (snap.get("local_gpu") or {}).get("max_hold_cards"),
+            [
+                (
+                    g.get("index"),
+                    g.get("status"),
+                    g.get("memory_used_mib"),
+                    g.get("memory_free_mib"),
+                    g.get("utilization_gpu"),
+                    g.get("external_app_count"),
+                    (g.get("holder") or {}).get("pid"),
+                    (g.get("holder") or {}).get("mib"),
+                    (g.get("holder") or {}).get("leased_to"),
+                )
+                for g in ((snap.get("local_gpu") or {}).get("visible_gpus") or [])
+            ],
         ),
         "colab": (
             (snap.get("colab_live") or {}).get("active_count"),
@@ -480,6 +509,7 @@ class BackgroundSnapshotEngine:
             snap, _ = disk
             sid = snap.get("active_session_id") or ""
             snap["ui_hash"] = get_ui_hash()
+            snap["local_gpu"] = LOCAL_GPU_MANAGER.get_state()
             snap["colab_live"] = get_live_colab_sessions(
                 blocking_cli_probe=False,
                 on_cli_ready=self.trigger_refresh,
@@ -487,6 +517,9 @@ class BackgroundSnapshotEngine:
             snap["colab_poller"] = COLAB_POLLER.get_state()
             snap["colab_keepalive"] = COLAB_KEEPALIVE.get_state()
             snap["counts"]["live_colab_sessions"] = snap["colab_live"].get("active_count", 0)
+            snap["counts"]["held_local_gpus"] = snap["local_gpu"].get("held_count", 0)
+            snap["counts"]["leased_local_gpus"] = snap["local_gpu"].get("leased_count", 0)
+            snap["counts"]["idle_local_gpus"] = snap["local_gpu"].get("idle_count", 0)
             if sid:
                 snap["watermark"] = STORE.get_watermark(sid)
             repo = snap.get("active_repo_path") or ""
@@ -545,6 +578,7 @@ def _action_poll(args: dict[str, Any]) -> bytes:
     tail_mb = int(args.get("tail_mb") or 6)
     last_rev = args.get("last_revision")
     if args.get("force"):
+        LOCAL_GPU_MANAGER.invalidate_cache()
         return ENGINE.invalidate_and_refresh_now_bytes(session_id=sid, repo_path=repo, tail_mb=tail_mb)
     return ENGINE.get_instant_bytes(
         session_id=sid,
@@ -651,6 +685,64 @@ def _action_colab_keepalive_stop(args: dict[str, Any]) -> dict[str, Any]:
     return COLAB_KEEPALIVE.stop(on_change=ENGINE.trigger_refresh)
 
 
+def _action_local_gpu_hold(args: dict[str, Any]) -> dict[str, Any]:
+    raw_idx = args.get("gpu_index")
+    if raw_idx is None or raw_idx == "":
+        return {"ok": False, "error": "Missing gpu_index"}
+    try:
+        gpu_index = int(raw_idx)
+    except (ValueError, TypeError):
+        return {"ok": False, "error": f"Invalid gpu_index: {raw_idx!r}"}
+    raw_mib = args.get("hold_mib")
+    hold_mib: int | None = None
+    if raw_mib is not None and raw_mib != "":
+        try:
+            hold_mib = int(raw_mib)
+        except (ValueError, TypeError):
+            return {"ok": False, "error": f"Invalid hold_mib: {raw_mib!r}"}
+    return LOCAL_GPU_MANAGER.hold_gpu(
+        gpu_index=gpu_index,
+        hold_mib=hold_mib,
+        on_change=ENGINE.trigger_refresh,
+    )
+
+
+def _action_local_gpu_release(args: dict[str, Any]) -> dict[str, Any]:
+    raw_idx = args.get("gpu_index")
+    if raw_idx is None or raw_idx == "":
+        return {"ok": False, "error": "Missing gpu_index"}
+    try:
+        gpu_index = int(raw_idx)
+    except (ValueError, TypeError):
+        return {"ok": False, "error": f"Invalid gpu_index: {raw_idx!r}"}
+    return LOCAL_GPU_MANAGER.release_gpu(
+        gpu_index=gpu_index,
+        on_change=ENGINE.trigger_refresh,
+    )
+
+
+def _action_local_gpu_release_all(args: dict[str, Any]) -> dict[str, Any]:
+    include_leases = bool(args.get("include_leases", False))
+    return LOCAL_GPU_MANAGER.release_all(
+        include_leases=include_leases,
+        on_change=ENGINE.trigger_refresh,
+    )
+
+
+def _action_local_gpu_refresh(args: dict[str, Any]) -> dict[str, Any]:
+    st = LOCAL_GPU_MANAGER.get_state(force=True)
+    ENGINE.trigger_refresh()
+    return {"ok": True, "state": st}
+
+
+def _action_local_gpu_release_lease(args: dict[str, Any]) -> dict[str, Any]:
+    lease_id = str(args.get("lease_id") or "").strip()
+    return LOCAL_GPU_MANAGER.release_lease(
+        lease_id=lease_id,
+        on_change=ENGINE.trigger_refresh,
+    )
+
+
 ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
     "poll_local_state": _action_poll,
     "get_github_data": _action_github,
@@ -667,6 +759,11 @@ ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
     "colab_stop": _action_colab_stop,
     "colab_keepalive_start": _action_colab_keepalive_start,
     "colab_keepalive_stop": _action_colab_keepalive_stop,
+    "local_gpu_hold": _action_local_gpu_hold,
+    "local_gpu_release": _action_local_gpu_release,
+    "local_gpu_release_all": _action_local_gpu_release_all,
+    "local_gpu_refresh": _action_local_gpu_refresh,
+    "local_gpu_release_lease": _action_local_gpu_release_lease,
     "mark_reviewed": _action_mark_reviewed,
     "clear_watermark": _action_clear_watermark,
     "save_preferences": _action_save_prefs,

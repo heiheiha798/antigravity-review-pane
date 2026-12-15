@@ -46,6 +46,10 @@ interface AppState {
   colabPollSubmitting: boolean;
   colabKeepaliveSubmitting: boolean;
   colabStoppingSessions: Set<string>;
+  localGpuHoldingIndices: Set<number>;
+  localGpuReleasingIndices: Set<number>;
+  localGpuReleasingAll: boolean;
+  localGpuRefreshing: boolean;
   pollInFlight: boolean;
   lastRevision: number | null;
 }
@@ -78,6 +82,10 @@ const state: AppState = {
   colabPollSubmitting: false,
   colabKeepaliveSubmitting: false,
   colabStoppingSessions: new Set(),
+  localGpuHoldingIndices: new Set(),
+  localGpuReleasingIndices: new Set(),
+  localGpuReleasingAll: false,
+  localGpuRefreshing: false,
   pollInFlight: false,
   lastRevision: null,
 };
@@ -699,17 +707,29 @@ function renderHeaderBadges(): void {
   const failingPrs = ghSummary.failing_prs || 0;
   const failingRuns = ghSummary.failing_runs || 0;
   const liveColab = counts.live_colab_sessions || 0;
+  const heldLocalGpus = counts.held_local_gpus || 0;
+  const leasedLocalGpus = counts.leased_local_gpus || 0;
+  const activeLocalGpus = heldLocalGpus + leasedLocalGpus;
+  const totalManagedGpus = activeLocalGpus + liveColab;
   const colabPolling = snap.colab_poller?.status === 'running' ? 1 : 0;
   const runningTasks = (counts.running_tasks || 0) + colabPolling;
   const runningSubs = counts.running_subagents || 0;
   const activeWork = runningTasks + runningSubs;
   const attentionTotal = failingPrs + failingRuns + activeWork + liveColab;
 
-  const setBadge = (id: string, val: number, tone?: 'err' | 'warn') => {
+  const setBadge = (id: string, val: number, tone?: 'err' | 'warn' | 'ok') => {
     const el = document.getElementById(id);
     if (!el) return;
     el.textContent = String(val);
-    el.className = `tab-badge ${val > 0 && tone === 'err' ? 'has-err' : val > 0 && tone === 'warn' ? 'has-warn' : ''}`;
+    el.className = `tab-badge ${
+      val > 0 && tone === 'err'
+        ? 'has-err'
+        : val > 0 && tone === 'warn'
+          ? 'has-warn'
+          : val > 0 && tone === 'ok'
+            ? 'has-ok'
+            : ''
+    }`;
   };
 
   setBadge(
@@ -724,7 +744,11 @@ function renderHeaderBadges(): void {
   );
   setBadge('badge-activity', activeWork, activeWork > 0 ? 'warn' : undefined);
   setBadge('badge-diff', counts.dirty_files || 0);
-  setBadge('badge-colab', liveColab, liveColab > 0 || colabPolling > 0 ? 'warn' : undefined);
+  setBadge(
+    'badge-colab',
+    totalManagedGpus,
+    liveColab > 0 || colabPolling > 0 ? 'warn' : activeLocalGpus > 0 ? 'ok' : undefined,
+  );
 
   document.querySelectorAll<HTMLButtonElement>('#tab-bar .tab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tab === state.activeTab);
@@ -897,15 +921,59 @@ function renderAttentionTab(): string {
     </div>
   `);
 
-  // 2. 活跃 Colab 实例（仅在真实存在活跃实例时显示，带独立停止按钮）
-  if (liveColabSessions.length > 0) {
+  // 2. 活跃 GPU（本地已占用 GPU + 活跃 Colab 实例）
+  const localGpuManaged: any[] = (snap.local_gpu?.visible_gpus || []).filter(
+    (g: any) => g.is_held || g.is_leased,
+  );
+  if (localGpuManaged.length > 0 || liveColabSessions.length > 0) {
     const kaState: any = snap.colab_keepalive || {};
     const kaSessions: Record<string, any> = kaState.sessions || {};
-    const colabCards = liveColabSessions
-      .map((s: any) => {
-        const stopping = state.colabStoppingSessions.has(s.name);
-        const kaSess = kaSessions[s.name];
+    const localGpuCards = localGpuManaged.map((g: any) => {
+      const idx = Number(g.index);
+      const holder = g.holder || {};
+      const isReleasing = state.localGpuReleasingIndices.has(idx) || state.localGpuReleasingAll;
+      if (g.is_leased) {
         return `
+      <div class="card card-info">
+        <div class="card-top">
+          <div class="card-title-wrap">
+            <div class="card-title">本地 GPU ${idx} · ${esc(g.name)}</div>
+            <div class="card-meta">
+              <span class="pill pill-info">租借中</span>
+              <span>租约 ${esc(holder.leased_to || '')}</span>
+              <span>${formatGib(g.memory_used_mib)} / ${formatGib(g.memory_total_mib)} GB</span>
+            </div>
+          </div>
+          <div class="card-actions">
+            <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
+          </div>
+        </div>
+      </div>
+    `;
+      }
+      return `
+      <div class="card card-ok">
+        <div class="card-top">
+          <div class="card-title-wrap">
+            <div class="card-title">本地 GPU ${idx} · ${esc(g.name)}</div>
+            <div class="card-meta">
+              <span class="pill pill-ok">已占用</span>
+              <span>已占位 ${formatGib(holder.mib ?? g.memory_used_mib)} GB · ${g.utilization_gpu ?? 0}% 算力</span>
+              ${holder.started_at ? `<span>已保持 ${formatHoldDuration(holder.started_at)}</span>` : ''}
+            </div>
+          </div>
+          <div class="card-actions">
+            <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
+            <button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${idx}" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '释放中...' : '释放'}</button>
+          </div>
+        </div>
+      </div>
+    `;
+    });
+    const colabCards = liveColabSessions.map((s: any) => {
+      const stopping = state.colabStoppingSessions.has(s.name);
+      const kaSess = kaSessions[s.name];
+      return `
       <div class="card card-ok">
         <div class="card-top">
           <div class="card-title-wrap">
@@ -919,15 +987,17 @@ function renderAttentionTab(): string {
             </div>
           </div>
           <div class="card-actions">
-            <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 Colab →</button>
+            <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
             <button class="btn btn-sm btn-danger-soft" data-action="colab-stop" data-session="${esc(s.name)}" ${stopping ? 'disabled' : ''}>${stopping ? '停止中...' : '停止实例'}</button>
           </div>
         </div>
       </div>
     `;
-      })
-      .join('');
-    blocks.push(`<div class="section-head"><span class="section-title">活跃 Colab 实例（${liveColabSessions.length}）</span></div><div class="card-list">${colabCards}</div>`);
+    });
+    const gpuTotal = localGpuManaged.length + liveColabSessions.length;
+    blocks.push(
+      `<div class="section-head"><span class="section-title">已管理 GPU（${gpuTotal}）</span></div><div class="card-list">${[...localGpuCards, ...colabCards].join('')}</div>`,
+    );
   }
 
   // 3. 正在进行的子 Agent 与长任务（全部支持直接跳转）
@@ -945,7 +1015,7 @@ function renderAttentionTab(): string {
               </div>
             </div>
             <div class="card-actions">
-              <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 Colab →</button>
+              <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
               <button class="btn btn-sm btn-danger-soft" data-action="colab-poll-stop">停止轮询</button>
             </div>
           </div>
@@ -1371,7 +1441,7 @@ function renderActivityTab(): string {
             </div>
           </div>
           <div class="card-actions">
-            <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">Colab →</button>
+            <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">GPU →</button>
             <button class="btn btn-sm btn-danger-soft" data-action="colab-poll-stop">停止轮询</button>
           </div>
         </div>
@@ -1684,8 +1754,188 @@ function updateColabCountdowns(): void {
   });
 }
 
+function formatGib(mib?: number): string {
+  const val = Number(mib || 0) / 1024;
+  if (val <= 0) return '0';
+  const rounded = Math.round(val * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function formatHoldDuration(iso?: string): string {
+  if (!iso) return '刚刚';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts) || ts < 946684800000) return '刚刚';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return `${diffSec}秒`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟`;
+  const hrs = Math.floor(diffSec / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  if (hrs < 24) return mins > 0 ? `${hrs}小时${mins}分` : `${hrs}小时`;
+  const days = Math.floor(hrs / 24);
+  const remHrs = hrs % 24;
+  return remHrs > 0 ? `${days}天${remHrs}小时` : `${days}天`;
+}
+
+function renderLocalGpuSection(snap: any): string {
+  const localGpu = snap.local_gpu || {
+    ok: false,
+    available: false,
+    error: '',
+    total_gpus: 0,
+    held_count: 0,
+    leased_count: 0,
+    idle_count: 0,
+    hidden_busy_count: 0,
+    visible_gpus: [],
+  };
+  const heldCount = Number(localGpu.held_count || 0);
+  const leasedCount = Number(localGpu.leased_count || 0);
+  const idleCount = Number(localGpu.idle_count || 0);
+  const totalGpus = Number(localGpu.total_gpus || 0);
+  const hiddenBusyCount = Number(localGpu.hidden_busy_count || 0);
+  const visibleGpus: any[] = localGpu.visible_gpus || [];
+
+  const headerHtml = `
+    <div class="section-head">
+      <div class="gpu-section-head-left">
+        <span class="section-title">本地 GPU（弹性空闲卡池）</span>
+      </div>
+      <div class="card-actions">
+        ${
+          heldCount > 0
+            ? `<button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release-all" ${state.localGpuReleasingAll ? 'disabled' : ''}>${state.localGpuReleasingAll ? '释放中...' : '释放全部'}</button>`
+            : ''
+        }
+        <button class="btn btn-sm btn-icon" data-action="local-gpu-refresh" title="刷新本地 GPU 状态" ${state.localGpuRefreshing ? 'disabled' : ''}>↻</button>
+      </div>
+    </div>
+  `;
+
+  if (!localGpu.available) {
+    const errText = localGpu.error ? `（${esc(localGpu.error)}）` : '';
+    return `
+      ${headerHtml}
+      <div class="empty-state">未检测到本地 NVIDIA GPU${errText}</div>
+    `;
+  }
+
+  const leasedPart = leasedCount > 0 ? ` · 租借中 ${leasedCount} 张` : '';
+  const hiddenPart = hiddenBusyCount > 0 ? `，已隐藏 ${hiddenBusyCount} 张他人占用` : '';
+  const summaryHtml = `
+    <div class="gpu-summary-line">
+      已占用 ${heldCount} 张${leasedPart} · 当前空闲 ${idleCount} 张（共 ${totalGpus} 张本地卡${hiddenPart}）
+    </div>
+  `;
+
+  if (visibleGpus.length === 0) {
+    return `
+      ${headerHtml}
+      ${summaryHtml}
+      <div class="empty-state">当前无空闲或已占用的本地 GPU（共 ${totalGpus} 张本地卡均被他人占用）</div>
+    `;
+  }
+
+  const cardsHtml = visibleGpus
+    .map((g: any) => {
+      const idx = Number(g.index);
+      const holder = g.holder || {};
+      const isHolding = state.localGpuHoldingIndices.has(idx);
+      const isReleasing = state.localGpuReleasingIndices.has(idx) || state.localGpuReleasingAll;
+
+      if (g.is_held) {
+        const heldMib = Number(holder.mib || g.memory_used_mib || 0);
+        const util = Number(g.utilization_gpu || 0);
+        const pidText = holder.pid ? `PID ${holder.pid}` : '';
+        const durText = holder.started_at ? `已保持 ${formatHoldDuration(holder.started_at)}` : '';
+        const subMeta = [durText, pidText].filter(Boolean).join(' · ');
+        return `
+          <div class="card card-ok">
+            <div class="card-top">
+              <div class="card-title-wrap">
+                <div class="card-title">GPU ${idx} · ${esc(g.name)}</div>
+                <div class="card-meta">
+                  <span class="pill pill-ok">已占用</span>
+                  <span>已占位 ${formatGib(heldMib)} GB · ${util}% 算力</span>
+                  ${g.external_app_count > 0 ? `<span class="pill pill-warn">另有 ${g.external_app_count} 个外部进程</span>` : ''}
+                </div>
+                ${subMeta ? `<div class="card-meta"><span>${esc(subMeta)}</span></div>` : ''}
+              </div>
+              <div class="card-actions">
+                <button
+                  class="btn btn-sm btn-danger-soft"
+                  data-action="local-gpu-release"
+                  data-gpu-index="${idx}"
+                  ${isReleasing ? 'disabled' : ''}
+                >${isReleasing ? '释放中...' : '释放'}</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      if (g.is_leased) {
+        const leaseId = String(holder.leased_to || '');
+        return `
+          <div class="card card-info">
+            <div class="card-top">
+              <div class="card-title-wrap">
+                <div class="card-title">GPU ${idx} · ${esc(g.name)}</div>
+                <div class="card-meta">
+                  <span class="pill pill-info">租借中</span>
+                  ${leaseId ? `<span>租约 <code>${esc(leaseId)}</code></span>` : ''}
+                  <span>已用 ${formatGib(g.memory_used_mib)} / ${formatGib(g.memory_total_mib)} GB</span>
+                </div>
+              </div>
+              <div class="card-actions">
+                ${
+                  leaseId
+                    ? `<button class="btn btn-sm" data-action="local-gpu-release-lease" data-lease-id="${esc(leaseId)}" data-gpu-index="${idx}" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '处理中...' : '归还'}</button>`
+                    : `<button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${idx}" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '释放中...' : '释放'}</button>`
+                }
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      // Idle local GPU
+      const btnTooltip = `占位 GPU ${idx}（0% 算力，可随时一键释放）`;
+      return `
+        <div class="card">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">GPU ${idx} · ${esc(g.name)}</div>
+              <div class="card-meta">
+                <span class="pill pill-muted">空闲</span>
+                <span>${formatGib(g.memory_free_mib)} / ${formatGib(g.memory_total_mib)} GB 空闲</span>
+                <span>${Number(g.utilization_gpu || 0)}% 算力</span>
+              </div>
+            </div>
+            <div class="card-actions">
+              <button
+                class="btn btn-sm btn-primary-soft"
+                data-action="local-gpu-hold"
+                data-gpu-index="${idx}"
+                title="${esc(btnTooltip)}"
+                ${isHolding ? 'disabled' : ''}
+              >${isHolding ? '占用中...' : '占用'}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    ${headerHtml}
+    ${summaryHtml}
+    <div class="card-list">${cardsHtml}</div>
+  `;
+}
+
 function renderColabTab(): string {
   const snap = state.snapshot;
+  const localGpuHtml = renderLocalGpuSection(snap);
   const live = snap.colab_live || { active_sessions: [], active_count: 0, cli_options: {} };
   const liveSessions: any[] = live.active_sessions || [];
   const cliOpts = live.cli_options || { available: false, gpu_candidates: [], supports_high_mem: false };
@@ -1885,6 +2135,9 @@ function renderColabTab(): string {
   `;
 
   return `
+    ${localGpuHtml}
+    <hr class="gpu-section-divider" />
+    <div class="section-head"><span class="section-title">Colab</span></div>
     ${keepaliveHtml}
     <div class="section-head"><span class="section-title">当前活跃 Colab 实例（${liveSessions.length}）</span></div>
     ${liveHtml}
@@ -2131,6 +2384,93 @@ function setupListeners(): void {
             renderMain();
           }
         }
+      }
+    } else if (action === 'local-gpu-hold' && el.dataset.gpuIndex !== undefined) {
+      const idx = Number(el.dataset.gpuIndex);
+      if (Number.isNaN(idx) || state.localGpuHoldingIndices.has(idx)) return;
+      state.localGpuHoldingIndices.add(idx);
+      renderMain();
+      showToast(`正在占用本地 GPU ${idx}...`);
+      try {
+        const res = await callTool('local_gpu_hold', { gpu_index: idx });
+        if (!res?.ok) {
+          showToast(`占用 GPU ${idx} 失败：${res?.error || '未知错误'}`, true);
+        } else {
+          showToast(`已占用本地 GPU ${idx}（${formatGib(res.mib)} GB）`);
+        }
+      } catch (err: any) {
+        showToast(`占用 GPU ${idx} 失败：${err?.message || err}`, true);
+      } finally {
+        state.localGpuHoldingIndices.delete(idx);
+        await pollLocal(true);
+      }
+    } else if (action === 'local-gpu-release' && el.dataset.gpuIndex !== undefined) {
+      const idx = Number(el.dataset.gpuIndex);
+      if (Number.isNaN(idx) || state.localGpuReleasingIndices.has(idx)) return;
+      state.localGpuReleasingIndices.add(idx);
+      renderMain();
+      showToast(`正在释放本地 GPU ${idx}...`);
+      try {
+        const res = await callTool('local_gpu_release', { gpu_index: idx });
+        if (!res?.ok) {
+          showToast(`释放 GPU ${idx} 失败：${res?.error || '未知错误'}`, true);
+        } else {
+          showToast(`已释放本地 GPU ${idx}`);
+        }
+      } catch (err: any) {
+        showToast(`释放 GPU ${idx} 失败：${err?.message || err}`, true);
+      } finally {
+        state.localGpuReleasingIndices.delete(idx);
+        await pollLocal(true);
+      }
+    } else if (action === 'local-gpu-release-all') {
+      if (state.localGpuReleasingAll) return;
+      state.localGpuReleasingAll = true;
+      renderMain();
+      showToast('正在释放全部已占用本地 GPU...');
+      try {
+        const res = await callTool('local_gpu_release_all', {});
+        if (!res?.ok) {
+          showToast(`释放全部失败：${res?.error || '未知错误'}`, true);
+        } else {
+          const n = Array.isArray(res.released) ? res.released.length : 0;
+          showToast(`已释放 ${n} 张本地 GPU`);
+        }
+      } catch (err: any) {
+        showToast(`释放全部失败：${err?.message || err}`, true);
+      } finally {
+        state.localGpuReleasingAll = false;
+        await pollLocal(true);
+      }
+    } else if (action === 'local-gpu-release-lease' && el.dataset.leaseId) {
+      const leaseId = el.dataset.leaseId;
+      const idx = Number(el.dataset.gpuIndex);
+      if (!Number.isNaN(idx)) state.localGpuReleasingIndices.add(idx);
+      renderMain();
+      try {
+        const res = await callTool('local_gpu_release_lease', { lease_id: leaseId });
+        if (!res?.ok) {
+          showToast(`归还租约失败：${res?.error || '未知错误'}`, true);
+        } else {
+          showToast(res.reheld ? `已归还租约并恢复占位 GPU ${res.gpu_index}` : `已归还租约（GPU ${res.gpu_index}）`);
+        }
+      } catch (err: any) {
+        showToast(`归还租约失败：${err?.message || err}`, true);
+      } finally {
+        if (!Number.isNaN(idx)) state.localGpuReleasingIndices.delete(idx);
+        await pollLocal(true);
+      }
+    } else if (action === 'local-gpu-refresh') {
+      if (state.localGpuRefreshing) return;
+      state.localGpuRefreshing = true;
+      renderMain();
+      try {
+        await callTool('local_gpu_refresh', {});
+      } catch (err: any) {
+        showToast(`刷新本地 GPU 失败：${err?.message || err}`, true);
+      } finally {
+        state.localGpuRefreshing = false;
+        await pollLocal(true);
       }
     } else if (action === 'colab-keepalive-toggle') {
       if (state.colabKeepaliveSubmitting) return;

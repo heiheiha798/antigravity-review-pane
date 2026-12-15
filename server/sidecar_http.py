@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 from server import __version__
 from server.engine import ACTIONS, ENGINE, PR_STATE_TRACKER, ROOT_DIR, log_perf
+from server.local_gpu import LOCAL_GPU_MANAGER, LocalGPUManager
 from server.pr_state import (
     DEFAULT_WAIT_TIMEOUT_SEC,
     MAX_WAIT_TIMEOUT_SEC,
@@ -156,8 +157,10 @@ def create_sidecar_server(
     port: int = 0,
     ui_token: str = "",
     pr_tracker: PRStateTracker | None = None,
+    gpu_manager: LocalGPUManager | None = None,
 ) -> ThreadingHTTPServer:
     tracker = pr_tracker if pr_tracker is not None else PR_STATE_TRACKER
+    local_gpu = gpu_manager if gpu_manager is not None else LOCAL_GPU_MANAGER
 
     class SidecarHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -264,6 +267,22 @@ def create_sidecar_server(
                     sys.stderr.write(f"[review-pane-sidecar] GET /api/prs/wait error: {exc}\n")
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return
+            if parsed.path == "/api/gpu/local/state":
+                t0 = time.perf_counter()
+                qs = parse_qs(parsed.query)
+                force = _parse_truthy(qs.get("refresh", [""])[0]) or _parse_truthy(qs.get("force", [""])[0])
+                try:
+                    result = local_gpu.get_state(force=force)
+                    self._send_json(200, result)
+                    log_perf(
+                        "api/gpu_local_state",
+                        (time.perf_counter() - t0) * 1000,
+                        f"held={result.get('held_count', 0)} idle={result.get('idle_count', 0)}",
+                    )
+                except Exception as exc:
+                    sys.stderr.write(f"[review-pane-sidecar] GET /api/gpu/local/state error: {exc}\n")
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
             if parsed.path in ("/", "/index.html"):
                 t0 = time.perf_counter()
                 body = _get_sidecar_html_bytes()
@@ -313,6 +332,95 @@ def create_sidecar_server(
                     result = ACTIONS["colab_keepalive_stop"](data)
                     self._send_json(200, result)
                     log_perf("api/colab_keepalive_stop", (time.perf_counter() - t0) * 1000)
+                    return
+
+                if parsed.path == "/api/gpu/local/hold":
+                    raw_idx = data.get("gpu_index")
+                    if raw_idx is None or raw_idx == "":
+                        self._send_json(400, {"ok": False, "error": "Missing gpu_index"})
+                        return
+                    try:
+                        gpu_index = int(raw_idx)
+                    except (ValueError, TypeError):
+                        self._send_json(400, {"ok": False, "error": f"Invalid gpu_index: {raw_idx!r}"})
+                        return
+                    raw_mib = data.get("hold_mib")
+                    hold_mib: int | None = None
+                    if raw_mib is not None and raw_mib != "":
+                        try:
+                            hold_mib = int(raw_mib)
+                        except (ValueError, TypeError):
+                            self._send_json(400, {"ok": False, "error": f"Invalid hold_mib: {raw_mib!r}"})
+                            return
+                    result = local_gpu.hold_gpu(
+                        gpu_index=gpu_index,
+                        hold_mib=hold_mib,
+                        on_change=ENGINE.trigger_refresh,
+                    )
+                    self._send_json(200, result)
+                    log_perf("api/gpu_local_hold", (time.perf_counter() - t0) * 1000, f"gpu={gpu_index}")
+                    return
+
+                if parsed.path == "/api/gpu/local/release":
+                    raw_idx = data.get("gpu_index")
+                    if raw_idx is None or raw_idx == "":
+                        self._send_json(400, {"ok": False, "error": "Missing gpu_index"})
+                        return
+                    try:
+                        gpu_index = int(raw_idx)
+                    except (ValueError, TypeError):
+                        self._send_json(400, {"ok": False, "error": f"Invalid gpu_index: {raw_idx!r}"})
+                        return
+                    result = local_gpu.release_gpu(
+                        gpu_index=gpu_index,
+                        on_change=ENGINE.trigger_refresh,
+                    )
+                    self._send_json(200, result)
+                    log_perf("api/gpu_local_release", (time.perf_counter() - t0) * 1000, f"gpu={gpu_index}")
+                    return
+
+                if parsed.path == "/api/gpu/local/release_all":
+                    include_leases = bool(data.get("include_leases", False))
+                    result = local_gpu.release_all(
+                        include_leases=include_leases,
+                        on_change=ENGINE.trigger_refresh,
+                    )
+                    self._send_json(200, result)
+                    log_perf("api/gpu_local_release_all", (time.perf_counter() - t0) * 1000)
+                    return
+
+                if parsed.path == "/api/gpu/local/acquire":
+                    raw_idx = data.get("gpu_index")
+                    gpu_index_opt: int | None = None
+                    if raw_idx is not None and raw_idx != "":
+                        try:
+                            gpu_index_opt = int(raw_idx)
+                        except (ValueError, TypeError):
+                            self._send_json(400, {"ok": False, "error": f"Invalid gpu_index: {raw_idx!r}"})
+                            return
+                    lease_id = data.get("lease_id")
+                    rehold_on_release = bool(data.get("rehold_on_release", True))
+                    result = local_gpu.acquire_lease(
+                        lease_id=str(lease_id) if lease_id is not None else None,
+                        gpu_index=gpu_index_opt,
+                        rehold_on_release=rehold_on_release,
+                        on_change=ENGINE.trigger_refresh,
+                    )
+                    self._send_json(200, result)
+                    log_perf("api/gpu_local_acquire", (time.perf_counter() - t0) * 1000)
+                    return
+
+                if parsed.path == "/api/gpu/local/release_lease":
+                    lease_id = str(data.get("lease_id") or "").strip()
+                    if not lease_id:
+                        self._send_json(400, {"ok": False, "error": "Missing lease_id"})
+                        return
+                    result = local_gpu.release_lease(
+                        lease_id=lease_id,
+                        on_change=ENGINE.trigger_refresh,
+                    )
+                    self._send_json(200, result)
+                    log_perf("api/gpu_local_release_lease", (time.perf_counter() - t0) * 1000)
                     return
 
                 if parsed.path == "/_sidecar/send-message":

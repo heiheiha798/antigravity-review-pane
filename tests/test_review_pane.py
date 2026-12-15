@@ -27,6 +27,11 @@ from server.colab_info import (
 from server.engine import build_local_snapshot
 from server.git_info import parse_github_slug
 from server.github_info import GITHUB_CACHE_SCHEMA_VERSION, get_github_data
+from server.local_gpu import (
+    LocalGPUManager,
+    parse_nvidia_smi_apps_csv,
+    parse_nvidia_smi_gpus_csv,
+)
 from server.pr_state import (
     PRStateTracker,
     classify_pr_state,
@@ -1509,6 +1514,344 @@ class TestSubagentObservability(unittest.TestCase):
             fp_after = conversations.dsh_telemetry_fingerprint(telemetry_dir=tdir)
             self.assertNotEqual(fp_before, fp_after)
             self.assertEqual(len(fp_after), 1)
+
+
+class _MockLocalGPUManager(LocalGPUManager):
+    """Test double that simulates nvidia-smi and holder child processes without touching real GPUs."""
+
+    def __init__(
+        self,
+        *,
+        gpus_csv: str,
+        apps_csv: str = "",
+        registry_path: Path,
+        max_hold_cards: int | None = None,
+        initial_alive_pids: set[int] | None = None,
+    ) -> None:
+        self.mock_gpus = parse_nvidia_smi_gpus_csv(gpus_csv)
+        self.mock_apps = parse_nvidia_smi_apps_csv(apps_csv)
+        self.mock_smi_ok = True
+        self.mock_smi_err = ""
+        self.alive_pids: set[int] = set(initial_alive_pids or ())
+        self.terminated_pids: list[int] = []
+        self.spawned_calls: list[tuple[int, int]] = []
+        self._next_pid = 800001
+        super().__init__(
+            max_hold_cards=max_hold_cards,
+            cache_ttl_sec=0.0,
+            registry_path=registry_path,
+        )
+
+    def _is_holder_alive(self, pid: int) -> bool:
+        return pid in self.alive_pids
+
+    def _query_nvidia_smi(self) -> tuple[bool, list[dict], list[dict], str]:
+        if not self.mock_smi_ok:
+            return False, [], [], self.mock_smi_err or "nvidia-smi unavailable"
+        gpus_out: list[dict] = []
+        apps_out = [dict(a) for a in self.mock_apps]
+        for g in self.mock_gpus:
+            gd = dict(g)
+            entry = self._entries.get(str(gd["index"]))
+            if entry and not entry.get("leased_to") and entry.get("pid") in self.alive_pids:
+                held_mib = int(entry["mib"])
+                gd["memory_used_mib"] = held_mib
+                gd["memory_free_mib"] = max(0, gd["memory_total_mib"] - held_mib)
+                apps_out.append(
+                    {
+                        "gpu_uuid": gd["uuid"],
+                        "pid": int(entry["pid"]),
+                        "process_name": "/usr/bin/python3",
+                        "used_memory_mib": held_mib,
+                    }
+                )
+            gpus_out.append(gd)
+        return True, gpus_out, apps_out, ""
+
+    def _spawn_holder(self, gpu_index: int, hold_mib: int) -> tuple[int, int]:
+        pid = self._next_pid
+        self._next_pid += 1
+        self.alive_pids.add(pid)
+        self.spawned_calls.append((gpu_index, hold_mib))
+        return pid, hold_mib
+
+    def _terminate_holder(self, pid: int) -> None:
+        self.alive_pids.discard(pid)
+        self.terminated_pids.append(pid)
+
+
+class TestLocalGPUManager(unittest.TestCase):
+    SAMPLE_GPUS_CSV = "\n".join(
+        [
+            "0, GPU-0000, NVIDIA A800-SXM4-80GB, 74235, 6917, 81920, 100",
+            "1, GPU-1111, NVIDIA A800-SXM4-80GB, 15167, 65985, 81920, 0",
+            "2, GPU-2222, NVIDIA A800-SXM4-80GB, 0, 81152, 81920, 0",
+            "3, GPU-3333, NVIDIA A800-SXM4-80GB, 0, 81152, 81920, 0",
+            "4, GPU-4444, NVIDIA A800-SXM4-80GB, 800, 80352, 81920, 0",
+            "5, GPU-5555, NVIDIA RTX 4090, 12, 24000, 24576, 0",
+        ]
+    )
+    SAMPLE_APPS_CSV = "\n".join(
+        [
+            "GPU-0000, 10001, VLLM::EngineCore, 74226",
+            "GPU-1111, 10002, /home/other/python, 15158",
+        ]
+    )
+
+    def test_csv_parsing_and_idle_filtering(self) -> None:
+        gpus = parse_nvidia_smi_gpus_csv(
+            self.SAMPLE_GPUS_CSV + "\n6, GPU-6666, NVIDIA T4, 0, 15000, 15360, [N/A]\n"
+        )
+        self.assertEqual(len(gpus), 7)
+        self.assertEqual(gpus[0]["index"], 0)
+        self.assertEqual(gpus[0]["memory_used_mib"], 74235)
+        self.assertEqual(gpus[6]["utilization_gpu"], 0)
+
+        apps = parse_nvidia_smi_apps_csv(
+            "GPU-0000, 1234, /tmp/a,b/python, 2048\nGPU-1111, 5678, vllm, [N/A]\n"
+        )
+        self.assertEqual(len(apps), 2)
+        self.assertEqual(apps[0]["process_name"], "/tmp/a,b/python")
+        self.assertEqual(apps[0]["used_memory_mib"], 2048)
+        self.assertEqual(apps[1]["used_memory_mib"], 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            st = mgr.get_state(force=True)
+            self.assertTrue(st["ok"])
+            self.assertEqual(st["total_gpus"], 6)
+            self.assertEqual(st["held_count"], 0)
+            # GPUs 0, 1 (compute apps) and GPU 4 (800 MiB > 500 MiB) are hidden as other_busy
+            self.assertEqual(st["hidden_busy_count"], 3)
+            self.assertEqual(st["idle_count"], 3)
+            visible_indices = [g["index"] for g in st["visible_gpus"]]
+            self.assertEqual(visible_indices, [2, 3, 5])
+            for g in st["visible_gpus"]:
+                self.assertTrue(g["is_idle"])
+                self.assertEqual(g["status"], "idle")
+
+    def test_hold_unlimited_non_idle_refusal_clamp_and_readopt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            reg = Path(td) / "holders.json"
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=reg,
+            )
+            self.assertIsNone(mgr.max_hold_cards)
+
+            # Refuse busy GPUs (external process on GPU 0, >500 MiB used on GPU 4)
+            r_busy0 = mgr.hold_gpu(0)
+            self.assertFalse(r_busy0["ok"])
+            self.assertIn("not idle", r_busy0["error"])
+
+            r_busy4 = mgr.hold_gpu(4)
+            self.assertFalse(r_busy4["ok"])
+            self.assertIn("not idle", r_busy4["error"])
+
+            # Hold idle GPU 3 (80GB -> default 49152 MiB)
+            r1 = mgr.hold_gpu(3)
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["mib"], 49152)
+            self.assertEqual(r1["state"]["held_count"], 1)
+            self.assertEqual(r1["state"]["idle_count"], 2)
+            self.assertTrue(r1["state"]["can_hold_more"])
+            # Held GPU sorted first in visible_gpus
+            self.assertEqual([g["index"] for g in r1["state"]["visible_gpus"]], [3, 2, 5])
+            self.assertEqual(r1["state"]["visible_gpus"][0]["status"], "held")
+
+            # Hold smaller idle GPU 5 (24000 MiB free -> clamped to 85% = 20400 MiB)
+            r2 = mgr.hold_gpu(5)
+            self.assertTrue(r2["ok"])
+            self.assertEqual(r2["mib"], int(24000 * 0.85))
+            self.assertEqual(r2["state"]["held_count"], 2)
+            self.assertTrue(r2["state"]["can_hold_more"])
+
+            # Unlimited holds: 3rd idle GPU 2 succeeds without any 2-card cap
+            r3 = mgr.hold_gpu(2)
+            self.assertTrue(r3["ok"])
+            self.assertEqual(r3["state"]["held_count"], 3)
+            self.assertEqual(r3["state"]["idle_count"], 0)
+            self.assertTrue(r3["state"]["can_hold_more"])
+
+            # Registry persisted & re-adopted across restart (pruning dead PIDs)
+            pid3, pid5, pid2 = r1["pid"], r2["pid"], r3["pid"]
+            self.assertTrue(reg.exists())
+            # Copy registry to a separate file so mgr2's pruning does not disturb mgr's state
+            reg_copy = Path(td) / "holders_restart.json"
+            reg_copy.write_text(reg.read_text(encoding="utf-8"), encoding="utf-8")
+            mgr2 = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=reg_copy,
+                initial_alive_pids={pid3},
+            )
+            st2 = mgr2.get_state(force=True)
+            self.assertEqual(st2["held_count"], 1)
+            self.assertEqual([g["index"] for g in st2["visible_gpus"] if g["is_held"]], [3])
+
+            # Release single GPU and release_all
+            rel = mgr.release_gpu(3)
+            self.assertTrue(rel["ok"])
+            self.assertIn(pid3, mgr.terminated_pids)
+            self.assertEqual(rel["state"]["held_count"], 2)
+
+            rel_all = mgr.release_all()
+            self.assertTrue(rel_all["ok"])
+            self.assertEqual(rel_all["released"], [2, 5])
+            self.assertIn(pid2, mgr.terminated_pids)
+            self.assertIn(pid5, mgr.terminated_pids)
+            self.assertEqual(rel_all["state"]["held_count"], 0)
+            self.assertEqual(rel_all["state"]["idle_count"], 3)
+
+    def test_lease_acquire_yield_and_rehold_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            # Hold GPU 3 first
+            h = mgr.hold_gpu(3)
+            self.assertTrue(h["ok"])
+            first_pid = h["pid"]
+
+            # Acquire lease -> yields held GPU 3 holder immediately
+            acq = mgr.acquire_lease(lease_id="pytest-1", rehold_on_release=True)
+            self.assertTrue(acq["ok"])
+            self.assertEqual(acq["gpu_index"], 3)
+            self.assertEqual(acq["lease_id"], "pytest-1")
+            self.assertTrue(acq["yielded_holder"])
+            self.assertIn(first_pid, mgr.terminated_pids)
+            self.assertEqual(acq["state"]["held_count"], 0)
+            self.assertEqual(acq["state"]["leased_count"], 1)
+
+            # Release lease -> GPU 3 is idle, so it automatically re-holds with a new PID!
+            rel = mgr.release_lease("pytest-1")
+            self.assertTrue(rel["ok"])
+            self.assertEqual(rel["gpu_index"], 3)
+            self.assertTrue(rel["reheld"])
+            self.assertEqual(rel["state"]["held_count"], 1)
+            self.assertEqual(rel["state"]["leased_count"], 0)
+            new_holder = next(g["holder"] for g in rel["state"]["visible_gpus"] if g["index"] == 3)
+            self.assertNotEqual(new_holder["pid"], first_pid)
+
+            # Acquire lease on GPU 3 again, but simulate an external job still occupying it on release
+            acq2 = mgr.acquire_lease(lease_id="pytest-2", gpu_index=3, rehold_on_release=True)
+            self.assertTrue(acq2["ok"])
+            mgr.mock_apps.append(
+                {
+                    "gpu_uuid": "GPU-3333",
+                    "pid": 99999,
+                    "process_name": "pytest",
+                    "used_memory_mib": 4096,
+                }
+            )
+            rel2 = mgr.release_lease("pytest-2")
+            self.assertTrue(rel2["ok"])
+            self.assertFalse(rel2["reheld"])
+            self.assertIn("not idle", rel2["rehold_error"])
+            self.assertEqual(rel2["state"]["leased_count"], 0)
+
+    def test_http_local_gpu_endpoints_and_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            httpd = create_sidecar_server(port=0, ui_token="gpu-tok", gpu_manager=mgr)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            opener = build_opener(ProxyHandler({}))
+            try:
+                def get_json(path: str) -> dict:
+                    req = Request(f"http://127.0.0.1:{port}{path}", method="GET")
+                    with opener.open(req, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        return json.loads(resp.read().decode("utf-8"))
+
+                def post_json(path: str, payload: dict, expect_status: int = 200) -> dict:
+                    req = Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Sidecar-Token": "gpu-tok"},
+                        method="POST",
+                    )
+                    try:
+                        with opener.open(req, timeout=5) as resp:
+                            self.assertEqual(resp.status, expect_status)
+                            return json.loads(resp.read().decode("utf-8"))
+                    except HTTPError as exc:
+                        try:
+                            self.assertEqual(exc.code, expect_status)
+                            return json.loads(exc.read().decode("utf-8"))
+                        finally:
+                            exc.close()
+
+                # GET /api/gpu/local/state
+                st = get_json("/api/gpu/local/state?refresh=1")
+                self.assertTrue(st["ok"])
+                self.assertEqual(st["idle_count"], 3)
+                self.assertEqual(st["hidden_busy_count"], 3)
+
+                # POST /api/gpu/local/hold missing gpu_index -> 400
+                bad = post_json("/api/gpu/local/hold", {}, expect_status=400)
+                self.assertFalse(bad["ok"])
+
+                # Hold all 3 idle GPUs (no 2-card cap)
+                h2 = post_json("/api/gpu/local/hold", {"gpu_index": 2})
+                self.assertTrue(h2["ok"])
+                self.assertEqual(h2["state"]["held_count"], 1)
+
+                h3 = post_json("/api/gpu/local/hold", {"gpu_index": 3})
+                self.assertTrue(h3["ok"])
+                self.assertEqual(h3["state"]["held_count"], 2)
+
+                h5 = post_json("/api/gpu/local/hold", {"gpu_index": 5})
+                self.assertTrue(h5["ok"])
+                self.assertEqual(h5["state"]["held_count"], 3)
+
+                # Non-idle GPU 0 still refused
+                h0 = post_json("/api/gpu/local/hold", {"gpu_index": 0})
+                self.assertFalse(h0["ok"])
+
+                # Acquire lease -> yields one held GPU -> release lease re-holds it
+                acq = post_json("/api/gpu/local/acquire", {"lease_id": "http-job-1"})
+                self.assertTrue(acq["ok"])
+                self.assertEqual(acq["gpu_index"], 2)
+                self.assertEqual(acq["state"]["leased_count"], 1)
+                self.assertEqual(acq["state"]["held_count"], 2)
+
+                rel_lease = post_json("/api/gpu/local/release_lease", {"lease_id": "http-job-1"})
+                self.assertTrue(rel_lease["ok"])
+                self.assertTrue(rel_lease["reheld"])
+                self.assertEqual(rel_lease["state"]["held_count"], 3)
+
+                # Release single GPU 2, then verify snapshot, then release_all remaining GPUs 3 & 5
+                r2 = post_json("/api/gpu/local/release", {"gpu_index": 2})
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["state"]["held_count"], 2)
+
+                # Verify snapshot includes local_gpu and counts
+                with mock.patch("server.engine.LOCAL_GPU_MANAGER", mgr):
+                    snap = build_local_snapshot()
+                self.assertIn("local_gpu", snap)
+                self.assertEqual(snap["counts"]["held_local_gpus"], 2)
+                self.assertEqual(snap["counts"]["idle_local_gpus"], 1)
+
+                r_all = post_json("/api/gpu/local/release_all", {})
+                self.assertTrue(r_all["ok"])
+                self.assertEqual(r_all["released"], [3, 5])
+                self.assertEqual(r_all["state"]["held_count"], 0)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":
