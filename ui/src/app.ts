@@ -1956,7 +1956,7 @@ function setupListeners(): void {
 
 function scheduleNextPoll(): void {
   if (pollTimer !== null) window.clearTimeout(pollTimer);
-  const delay = document.hidden ? 10000 : 2500;
+  const delay = document.hidden ? 6000 : 1000;
   pollTimer = window.setTimeout(async () => {
     if (!state.paused) {
       await pollLocal(false);

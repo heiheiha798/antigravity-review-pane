@@ -182,7 +182,10 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
         "fsize": (snap.get("transcript") or {}).get("file_size"),
         "focus": (snap.get("transcript") or {}).get("focus"),
         "steps": (snap.get("transcript") or {}).get("steps"),
-        "msg": (snap.get("transcript") or {}).get("latest_agent_message_step"),
+        "msg": (
+            (snap.get("transcript") or {}).get("latest_agent_message_step"),
+            len((snap.get("transcript") or {}).get("latest_agent_message") or ""),
+        ),
         "git": (
             (snap.get("git") or {}).get("branch"),
             (snap.get("git") or {}).get("dirty_count"),
@@ -213,9 +216,9 @@ class BackgroundSnapshotEngine:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._wake = threading.Event()
-        self._target: tuple[str, str, int] = ("", "", 6)
-        # key -> (snap_dict, rev, fingerprint, preencoded_json_bytes, unchanged_json_bytes)
-        self._hot: dict[tuple[str, str, int], tuple[dict[str, Any], int, str, bytes, bytes]] = {}
+        self._active_targets: dict[tuple[str, str, int], float] = {("", "", 6): time.monotonic()}
+        # key -> (snap_dict, rev, fingerprint, preencoded_json_bytes, unchanged_json_bytes, transcript_mtime_ns)
+        self._hot: dict[tuple[str, str, int], tuple[dict[str, Any], int, str, bytes, bytes, int]] = {}
         self._rev_counter = 0
         self._gh_inflight: set[str] = set()
         self._last_disk_save: dict[str, float] = {}
@@ -230,6 +233,24 @@ class BackgroundSnapshotEngine:
     def _cache_key_str(self, key: tuple[str, str, int]) -> str:
         return f"{key[0]}|{key[1]}|{key[2]}"
 
+    def _transcript_stat(self, sid: str) -> tuple[int, int]:
+        if not sid:
+            return 0, 0
+        try:
+            st = get_transcript_path(sid).stat()
+            return st.st_size, st.st_mtime_ns
+        except OSError:
+            return 0, 0
+
+    def _touch_target(self, key: tuple[str, str, int]) -> None:
+        now = time.monotonic()
+        self._active_targets[key] = now
+        # Prune inactive targets older than 30s (always keep at least 1)
+        if len(self._active_targets) > 1:
+            stale = [k for k, ts in self._active_targets.items() if (now - ts) > 30.0 and k != key]
+            for k in stale:
+                del self._active_targets[k]
+
     def _store_hot(
         self,
         key: tuple[str, str, int],
@@ -237,6 +258,8 @@ class BackgroundSnapshotEngine:
         persist: bool = True,
     ) -> tuple[dict[str, Any], bytes]:
         fp = _snapshot_fingerprint(snap)
+        resolved_sid = snap.get("active_session_id") or ""
+        _, t_mtime_ns = self._transcript_stat(resolved_sid)
         changed = False
         with self._lock:
             prev = self._hot.get(key)
@@ -252,9 +275,8 @@ class BackgroundSnapshotEngine:
                 snap["revision"] = rev
                 encoded = json.dumps(snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 unchanged_bytes = f'{{"unchanged":true,"revision":{rev}}}'.encode("ascii")
-            entry = (snap, rev, fp, encoded, unchanged_bytes)
+            entry = (snap, rev, fp, encoded, unchanged_bytes, t_mtime_ns)
             self._hot[key] = entry
-            resolved_sid = snap.get("active_session_id") or ""
             resolved_repo = snap.get("active_repo_path") or ""
             for alias in (
                 (resolved_sid, resolved_repo, key[2]),
@@ -281,7 +303,7 @@ class BackgroundSnapshotEngine:
     ) -> None:
         key = ((session_id or "").strip(), (repo_path or "").strip(), int(tail_mb))
         with self._lock:
-            self._target = key
+            self._touch_target(key)
         self._wake.set()
 
     def trigger_github_refresh(self, repo_path: str) -> None:
@@ -309,6 +331,8 @@ class BackgroundSnapshotEngine:
         tail_mb: int = 6,
     ) -> bytes:
         key = ((session_id or "").strip(), (repo_path or "").strip(), int(tail_mb))
+        with self._lock:
+            self._touch_target(key)
         snap = build_local_snapshot(session_id=key[0] or None, repo_path=key[1] or None, tail_mb=key[2])
         _, encoded = self._store_hot(key, snap, persist=True)
         return encoded
@@ -322,11 +346,29 @@ class BackgroundSnapshotEngine:
     ) -> bytes:
         key = ((session_id or "").strip(), (repo_path or "").strip(), int(tail_mb))
         with self._lock:
-            self._target = key
+            self._touch_target(key)
             hot = self._hot.get(key)
 
         if hot is not None:
-            snap, rev, _, encoded, unchanged_bytes = hot
+            snap, rev, _, encoded, unchanged_bytes, cached_mtime_ns = hot
+            # Instant stat check (~0.005ms): if transcript.jsonl was written on disk,
+            # perform an immediate sub-millisecond incremental refresh instead of waiting for _loop().
+            active_sid = snap.get("active_session_id") or key[0]
+            if active_sid:
+                cur_size, cur_mtime_ns = self._transcript_stat(active_sid)
+                cached_size = (snap.get("transcript") or {}).get("file_size", 0)
+                if cur_size != cached_size or cur_mtime_ns != cached_mtime_ns:
+                    fresh = build_local_snapshot(
+                        session_id=key[0] or None,
+                        repo_path=key[1] or None,
+                        tail_mb=key[2],
+                    )
+                    fresh, encoded = self._store_hot(key, fresh, persist=True)
+                    if fresh.get("github_stale") and fresh.get("active_repo_path"):
+                        self.trigger_github_refresh(fresh["active_repo_path"])
+                    if last_revision is not None and int(last_revision) == fresh.get("revision"):
+                        return f'{{"unchanged":true,"revision":{fresh["revision"]}}}'.encode("ascii")
+                    return encoded
             if last_revision is not None and int(last_revision) == rev:
                 return unchanged_bytes
             if snap.get("github_stale") and snap.get("active_repo_path"):
@@ -378,20 +420,21 @@ class BackgroundSnapshotEngine:
     def _loop(self) -> None:
         while True:
             with self._lock:
-                key = self._target
-            try:
-                snap = build_local_snapshot(
-                    session_id=key[0] or None,
-                    repo_path=key[1] or None,
-                    tail_mb=key[2],
-                )
-                self._store_hot(key, snap, persist=True)
-                repo = snap.get("active_repo_path") or ""
-                if repo and snap.get("github_stale"):
-                    self.trigger_github_refresh(repo)
-            except Exception:
-                pass
-            self._wake.wait(timeout=2.0)
+                keys = list(self._active_targets.keys())
+            for key in keys:
+                try:
+                    snap = build_local_snapshot(
+                        session_id=key[0] or None,
+                        repo_path=key[1] or None,
+                        tail_mb=key[2],
+                    )
+                    self._store_hot(key, snap, persist=True)
+                    repo = snap.get("active_repo_path") or ""
+                    if repo and snap.get("github_stale"):
+                        self.trigger_github_refresh(repo)
+                except Exception:
+                    pass
+            self._wake.wait(timeout=1.5)
             self._wake.clear()
 
 
