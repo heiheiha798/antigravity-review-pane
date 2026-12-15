@@ -31,6 +31,7 @@ SUMMARIES_WAL_PATH = APP_DATA_DIR / "conversation_summaries.db-wal"
 _SUBAGENT_TAIL_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 _ANNOTATION_CACHE: dict[str, tuple[int, str, bool]] = {}
 _SESSIONS_CACHE: tuple[tuple[int, int], list[dict[str, Any]]] | None = None
+_SESSION_META_CACHE: dict[tuple[str, int, int, int, int], dict[str, Any]] = {}
 _CHILDREN_CACHE: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
 
 _PBTXT_TITLE_RE = re.compile(r'title:"((?:[^"\\]|\\.)*)"')
@@ -234,15 +235,23 @@ def get_session_meta(conversation_id: str) -> dict[str, Any]:
         st = tpath.stat()
         size = st.st_size
         mtime = st.st_mtime
+        mtime_ns = st.st_mtime_ns
     except OSError:
         size = 0
         mtime = 0.0
+        mtime_ns = 0
+
+    db_key = _db_version_key()
+    cache_key = (conversation_id, db_key[0], db_key[1], mtime_ns, size)
+    cached = _SESSION_META_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
     db_rows = _query_summaries_db(conv_id=conversation_id)
     if db_rows:
         row = db_rows[0]
         db_title = (row.get("title") or row.get("preview") or "").strip()
-        return {
+        meta = {
             "id": conversation_id,
             "title": _resolve_agy_title(conversation_id, db_title=db_title),
             "run_state": _normalize_run_state(row.get("status") or "", mtime=mtime),
@@ -251,15 +260,20 @@ def get_session_meta(conversation_id: str) -> dict[str, Any]:
             "project_id": row.get("project_id") or "",
             "transcript_bytes": size,
         }
+    else:
+        meta = {
+            "id": conversation_id,
+            "title": _resolve_agy_title(conversation_id),
+            "run_state": "RUN_STATE_RUNNING" if (mtime and (time.time() - mtime) < 20.0) else "RUN_STATE_IDLE",
+            "update_time": _mtime_to_iso(mtime) if mtime else "",
+            "project_id": "",
+            "transcript_bytes": size,
+        }
 
-    return {
-        "id": conversation_id,
-        "title": _resolve_agy_title(conversation_id),
-        "run_state": "RUN_STATE_RUNNING" if (mtime and (time.time() - mtime) < 20.0) else "RUN_STATE_IDLE",
-        "update_time": _mtime_to_iso(mtime) if mtime else "",
-        "project_id": "",
-        "transcript_bytes": size,
-    }
+    if len(_SESSION_META_CACHE) > 64:
+        _SESSION_META_CACHE.clear()
+    _SESSION_META_CACHE[cache_key] = meta
+    return meta
 
 
 def list_running_child_subagents(

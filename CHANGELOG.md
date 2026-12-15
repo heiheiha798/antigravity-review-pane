@@ -3,6 +3,29 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-15
+
+### New Features
+- **Accurate Running-Task & Superseded-CI Tracking**:
+  - Fixed parallel `run_command` positional attribution, `manage_task(kill)` / `Step was canceled` handling, and response-header anchoring so `任务与子 Agent` matches Antigravity App's live running tasks exactly.
+  - Suppressed obsolete CI workflow failures belonging to already-merged/closed PRs, outdated PR commit SHAs, or workflows superseded by newer runs.
+- **Seamless Frontend Hot-Reload & Adaptive Polling**:
+  - Automatically reloads an open Sidecar panel when `dist/sidecar.html` updates (`ui_hash` tracking) and slows background polling from `2.5s` to `10s` while the pane is hidden (`visibilitychange`).
+
+### Major Infrastructure Changes
+- **Backend Latency, Payload & Memory Optimizations**:
+  - Pruned dead historical transcript buffers and skipped irrelevant planner JSON turns at the raw-byte level in `server/transcript.py`, speeding up cold 6MB transcript tailing by ~4–5×.
+  - Pre-serialized hot snapshot JSON bytes once per revision inside `BackgroundSnapshotEngine` so `POST /api/action poll_local_state` serves directly without per-request `json.dumps`.
+  - Added thread-local persistent SQLite connections + bounded `snapshot_cache` pruning + auto-`VACUUM` in `server/state.py`, mtime-cached `get_session_meta()` in `server/conversations.py`, and `schema_version=2` + zero historical check arrays on merged/closed PRs in `server/github_info.py`.
+- **Open-Source Testing & CI**:
+  - Added zero-dependency Python `unittest` suite (`tests/test_review_pane.py`) and GitHub Actions CI workflow (`.github/workflows/ci.yml`).
+
+### Verification
+- Verified `python3 -m unittest discover -s tests -v`, clean `npm run build`, before/after performance benchmarks on 30MB+ transcripts, zero-leak repo scan, and live Sidecar respawn.
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.0] - 2026-12-15
 
 ### New Features

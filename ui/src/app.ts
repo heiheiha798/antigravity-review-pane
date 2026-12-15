@@ -72,6 +72,7 @@ const state: AppState = {
 
 let pollTimer: number | null = null;
 let toastTimer: number | null = null;
+let initialUiHash: number | null = null;
 const perfT0: number = (window as any).__RP_T0 ?? performance.now();
 const perfBootStart = performance.now();
 let perfConnectEnd = 0;
@@ -193,6 +194,14 @@ async function loadGitHub(force = false): Promise<void> {
 }
 
 function applySnapshot(snap: any, source = 'poll'): void {
+  if (typeof snap.ui_hash === 'number' && snap.ui_hash > 0) {
+    if (initialUiHash === null) {
+      initialUiHash = snap.ui_hash;
+    } else if (snap.ui_hash !== initialUiHash) {
+      window.location.reload();
+      return;
+    }
+  }
   const tRender0 = performance.now();
   const prevRepo = state.selectedRepoPath;
   state.snapshot = snap;
@@ -1606,18 +1615,6 @@ function setupListeners(): void {
       if (state.expandedIds.has(el.dataset.id)) state.expandedIds.delete(el.dataset.id);
       else state.expandedIds.add(el.dataset.id);
       renderMain();
-    } else if (action === 'dismiss' && el.dataset.id) {
-      const sid = state.snapshot?.active_session_id;
-      if (sid) {
-        await callTool('dismiss_item', { session_id: sid, item_id: el.dataset.id });
-        await pollLocal();
-      }
-    } else if (action === 'clear-dismissed') {
-      const sid = state.snapshot?.active_session_id;
-      if (sid) {
-        await callTool('clear_dismissed', { session_id: sid });
-        await pollLocal();
-      }
     } else if (action === 'gh-section' && el.dataset.section) {
       state.ghSection = el.dataset.section as AppState['ghSection'];
       renderMain();
@@ -1776,21 +1773,36 @@ function setupListeners(): void {
   });
 }
 
+function scheduleNextPoll(): void {
+  if (pollTimer !== null) window.clearTimeout(pollTimer);
+  const delay = document.hidden ? 10000 : 2500;
+  pollTimer = window.setTimeout(async () => {
+    if (!state.paused) {
+      await pollLocal(false);
+    }
+    scheduleNextPoll();
+  }, delay);
+}
+
 // --- Bootstrap ---
 async function boot(): Promise<void> {
   setupListeners();
   perfConnectEnd = performance.now();
 
   await pollLocal(false);
+  scheduleNextPoll();
 
-  pollTimer = window.setInterval(() => {
-    if (!state.paused) {
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !state.paused) {
       void pollLocal(false);
     }
-  }, 2500);
+    scheduleNextPoll();
+  });
 
   window.setInterval(() => {
-    updateColabCountdowns();
+    if (!document.hidden) {
+      updateColabCountdowns();
+    }
   }, 1000);
 }
 

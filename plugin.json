@@ -1,7 +1,7 @@
 {
   "name": "review-pane",
   "displayName": "审阅面板",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Antigravity 实时右侧边栏审阅控制台：聚合会话高层进展、远端 GitHub PR/Issue/CI、运行中任务与子 Agent、代码变更两级 Commit Diff，以及实时 Colab GPU 轮询申请与停止控制。",
   "repository": "https://github.com/heiheiha798/antigravity-review-pane",
   "logo": "assets/logo.svg",

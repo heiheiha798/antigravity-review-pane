@@ -161,7 +161,11 @@ def run_sidecar_server() -> None:
                         self._send_json(404, {"error": f"Unknown action: {name}"})
                         return
                     result = handler(arguments)
-                    body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    body = (
+                        result
+                        if isinstance(result, bytes)
+                        else json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    )
                     self._send_bytes(200, "application/json; charset=utf-8", body)
                     log_perf(f"api/{name}", (time.perf_counter() - t0) * 1000, f"bytes={len(body)}")
                     return

@@ -29,6 +29,16 @@ from server.transcript import TranscriptTailer
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+SIDECAR_HTML_PATH = ROOT_DIR / "dist" / "sidecar.html"
+
+
+def get_ui_hash() -> int:
+    override = os.environ.get("REVIEW_PANE_SIDECAR_HTML", "").strip()
+    path = Path(override).expanduser() if override else SIDECAR_HTML_PATH
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
 
 _DATA_DIR = os.environ.get(
     "REVIEW_PANE_DATA_DIR",
@@ -119,7 +129,6 @@ def build_local_snapshot(
     )
     gh_cached, gh_stale = get_cached_github_data(active_repo, store=STORE) if active_repo else (None, True)
     watermark = STORE.get_watermark(active_sid) if active_sid else None
-    dismissed = STORE.list_dismissed(active_sid) if active_sid else []
 
     wm_step = watermark["last_reviewed_step"] if watermark else -1
     unread_running = sum(
@@ -127,6 +136,7 @@ def build_local_snapshot(
     )
 
     return {
+        "ui_hash": get_ui_hash(),
         "sessions": sessions,
         "active_session_id": active_sid,
         "session_meta": session_meta,
@@ -152,7 +162,6 @@ def build_local_snapshot(
         "subagents": running_subagents,
         "git": git_data,
         "watermark": watermark,
-        "dismissed": dismissed,
         "counts": {
             "running_tasks": len(transcript_data["running_tasks"]),
             "running_subagents": len(running_subagents),
@@ -165,6 +174,7 @@ def build_local_snapshot(
 
 def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
     sig = {
+        "ui": snap.get("ui_hash"),
         "sid": snap.get("active_session_id"),
         "repo": snap.get("active_repo_path"),
         "run": (snap.get("session_meta") or {}).get("run_state"),
@@ -190,7 +200,6 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
         ),
         "gh": (snap.get("github_cached") or {}).get("fetched_at"),
         "wm": snap.get("watermark"),
-        "dis": snap.get("dismissed"),
         "counts": snap.get("counts"),
         "sess_n": [(s.get("id"), s.get("run_state"), s.get("title")) for s in (snap.get("sessions") or [])[:8]],
     }
@@ -205,7 +214,8 @@ class BackgroundSnapshotEngine:
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._target: tuple[str, str, int] = ("", "", 6)
-        self._hot: dict[tuple[str, str, int], tuple[dict[str, Any], int, str]] = {}
+        # key -> (snap_dict, rev, fingerprint, preencoded_json_bytes, unchanged_json_bytes)
+        self._hot: dict[tuple[str, str, int], tuple[dict[str, Any], int, str, bytes, bytes]] = {}
         self._rev_counter = 0
         self._gh_inflight: set[str] = set()
         self._last_disk_save: dict[str, float] = {}
@@ -220,19 +230,30 @@ class BackgroundSnapshotEngine:
     def _cache_key_str(self, key: tuple[str, str, int]) -> str:
         return f"{key[0]}|{key[1]}|{key[2]}"
 
-    def _store_hot(self, key: tuple[str, str, int], snap: dict[str, Any], persist: bool = True) -> dict[str, Any]:
+    def _store_hot(
+        self,
+        key: tuple[str, str, int],
+        snap: dict[str, Any],
+        persist: bool = True,
+    ) -> tuple[dict[str, Any], bytes]:
         fp = _snapshot_fingerprint(snap)
         changed = False
         with self._lock:
             prev = self._hot.get(key)
             if prev is not None and prev[2] == fp:
                 rev = prev[1]
+                encoded = prev[3]
+                unchanged_bytes = prev[4]
+                snap["revision"] = rev
             else:
                 changed = True
                 self._rev_counter += 1
                 rev = self._rev_counter
-            snap["revision"] = rev
-            self._hot[key] = (snap, rev, fp)
+                snap["revision"] = rev
+                encoded = json.dumps(snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                unchanged_bytes = f'{{"unchanged":true,"revision":{rev}}}'.encode("ascii")
+            entry = (snap, rev, fp, encoded, unchanged_bytes)
+            self._hot[key] = entry
             resolved_sid = snap.get("active_session_id") or ""
             resolved_repo = snap.get("active_repo_path") or ""
             for alias in (
@@ -241,7 +262,7 @@ class BackgroundSnapshotEngine:
                 ("", "", key[2]),
             ):
                 if alias != key:
-                    self._hot[alias] = (snap, rev, fp)
+                    self._hot[alias] = entry
         if persist and changed:
             now_s = time.time()
             ck = self._cache_key_str(key)
@@ -250,7 +271,7 @@ class BackgroundSnapshotEngine:
                 STORE.save_cached_snapshot(ck, snap)
                 if key != ("", "", 6):
                     STORE.save_cached_snapshot("||6", snap)
-        return snap
+        return snap, encoded
 
     def trigger_refresh(
         self,
@@ -281,35 +302,36 @@ class BackgroundSnapshotEngine:
 
         threading.Thread(target=_worker, name="review-pane-gh", daemon=True).start()
 
-    def invalidate_and_refresh_now(
+    def invalidate_and_refresh_now_bytes(
         self,
         session_id: str | None = None,
         repo_path: str | None = None,
         tail_mb: int = 6,
-    ) -> dict[str, Any]:
+    ) -> bytes:
         key = ((session_id or "").strip(), (repo_path or "").strip(), int(tail_mb))
         snap = build_local_snapshot(session_id=key[0] or None, repo_path=key[1] or None, tail_mb=key[2])
-        return self._store_hot(key, snap, persist=True)
+        _, encoded = self._store_hot(key, snap, persist=True)
+        return encoded
 
-    def get_instant(
+    def get_instant_bytes(
         self,
         session_id: str | None = None,
         repo_path: str | None = None,
         tail_mb: int = 6,
         last_revision: int | None = None,
-    ) -> dict[str, Any]:
+    ) -> bytes:
         key = ((session_id or "").strip(), (repo_path or "").strip(), int(tail_mb))
         with self._lock:
             self._target = key
             hot = self._hot.get(key)
 
         if hot is not None:
-            snap, rev, _ = hot
+            snap, rev, _, encoded, unchanged_bytes = hot
             if last_revision is not None and int(last_revision) == rev:
-                return {"unchanged": True, "revision": rev}
+                return unchanged_bytes
             if snap.get("github_stale") and snap.get("active_repo_path"):
                 self.trigger_github_refresh(snap["active_repo_path"])
-            return snap
+            return encoded
 
         disk = STORE.get_cached_snapshot(self._cache_key_str(key))
         if disk is None and key[0]:
@@ -319,6 +341,7 @@ class BackgroundSnapshotEngine:
         if disk is not None:
             snap, _ = disk
             sid = snap.get("active_session_id") or ""
+            snap["ui_hash"] = get_ui_hash()
             snap["colab_live"] = get_live_colab_sessions(
                 blocking_cli_probe=False,
                 on_cli_ready=self.trigger_refresh,
@@ -327,7 +350,6 @@ class BackgroundSnapshotEngine:
             snap["counts"]["live_colab_sessions"] = snap["colab_live"].get("active_count", 0)
             if sid:
                 snap["watermark"] = STORE.get_watermark(sid)
-                snap["dismissed"] = STORE.list_dismissed(sid)
             repo = snap.get("active_repo_path") or ""
             if repo:
                 gh_cached, gh_stale = get_cached_github_data(repo, store=STORE)
@@ -337,9 +359,9 @@ class BackgroundSnapshotEngine:
                 if gh_stale:
                     self.trigger_github_refresh(repo)
             snap["from_disk_cache"] = True
-            stored = self._store_hot(key, snap, persist=False)
+            _, encoded = self._store_hot(key, snap, persist=False)
             self._wake.set()
-            return stored
+            return encoded
 
         snap = build_local_snapshot(
             session_id=key[0] or None,
@@ -347,11 +369,11 @@ class BackgroundSnapshotEngine:
             tail_mb=key[2],
             fast_cold_bytes=512_000,
         )
-        stored = self._store_hot(key, snap, persist=True)
+        stored, encoded = self._store_hot(key, snap, persist=True)
         if stored.get("active_repo_path") and stored.get("github_stale"):
             self.trigger_github_refresh(stored["active_repo_path"])
         self._wake.set()
-        return stored
+        return encoded
 
     def _loop(self) -> None:
         while True:
@@ -377,14 +399,14 @@ ENGINE = BackgroundSnapshotEngine()
 
 
 # --- Direct API action handlers (called by Sidecar HTTP server) ---
-def _action_poll(args: dict[str, Any]) -> dict[str, Any]:
+def _action_poll(args: dict[str, Any]) -> bytes:
     sid = args.get("session_id")
     repo = args.get("repo_path")
     tail_mb = int(args.get("tail_mb") or 6)
     last_rev = args.get("last_revision")
     if args.get("force"):
-        return ENGINE.invalidate_and_refresh_now(session_id=sid, repo_path=repo, tail_mb=tail_mb)
-    return ENGINE.get_instant(
+        return ENGINE.invalidate_and_refresh_now_bytes(session_id=sid, repo_path=repo, tail_mb=tail_mb)
+    return ENGINE.get_instant_bytes(
         session_id=sid,
         repo_path=repo,
         tail_mb=tail_mb,
@@ -434,20 +456,6 @@ def _action_clear_watermark(args: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True}
 
 
-def _action_dismiss(args: dict[str, Any]) -> dict[str, Any]:
-    sid = str(args.get("session_id") or "")
-    STORE.dismiss_item(sid, str(args.get("item_id") or ""))
-    ENGINE.trigger_refresh(session_id=sid)
-    return {"ok": True, "dismissed": STORE.list_dismissed(sid)}
-
-
-def _action_clear_dismissed(args: dict[str, Any]) -> dict[str, Any]:
-    sid = str(args.get("session_id") or "")
-    STORE.clear_dismissed(sid)
-    ENGINE.trigger_refresh(session_id=sid)
-    return {"ok": True, "dismissed": []}
-
-
 def _action_save_prefs(args: dict[str, Any]) -> dict[str, Any]:
     if "session_id" in args and args["session_id"] is not None:
         STORE.set_pref("last_session_id", str(args["session_id"]))
@@ -489,7 +497,7 @@ def _action_colab_stop(args: dict[str, Any]) -> dict[str, Any]:
     return res
 
 
-ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
     "poll_local_state": _action_poll,
     "get_github_data": _action_github,
     "get_file_diff": lambda a: get_file_diff(str(a.get("repo_path") or ""), str(a.get("file_path") or "")),
@@ -505,8 +513,6 @@ ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "colab_stop": _action_colab_stop,
     "mark_reviewed": _action_mark_reviewed,
     "clear_watermark": _action_clear_watermark,
-    "dismiss_item": _action_dismiss,
-    "clear_dismissed": _action_clear_dismissed,
     "save_preferences": _action_save_prefs,
     "report_perf": _action_report_perf,
 }

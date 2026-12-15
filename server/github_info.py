@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _CACHE_TTL_SECONDS = 45.0
+GITHUB_CACHE_SCHEMA_VERSION = 2
 
 
 def _run_gh(repo_path: str, args: list[str], timeout: float = 14.0) -> tuple[bool, Any, str]:
@@ -133,7 +134,8 @@ def get_cached_github_data(
     if mem is not None:
         data = dict(mem[1])
         data["from_cache"] = True
-        return data, (now - mem[0]) >= _CACHE_TTL_SECONDS
+        stale = (now - mem[0]) >= _CACHE_TTL_SECONDS or data.get("schema_version") != GITHUB_CACHE_SCHEMA_VERSION
+        return data, stale
 
     if store is not None:
         disk = store.get_cached_github(repo_path)
@@ -142,7 +144,8 @@ def get_cached_github_data(
             _CACHE[repo_path] = (updated_at, payload)
             data = dict(payload)
             data["from_cache"] = True
-            return data, (now - updated_at) >= _CACHE_TTL_SECONDS
+            stale = (now - updated_at) >= _CACHE_TTL_SECONDS or data.get("schema_version") != GITHUB_CACHE_SCHEMA_VERSION
+            return data, stale
 
     return None, True
 
@@ -212,8 +215,8 @@ def get_github_data(
             pr_state = pr.get("state") or "OPEN"
             ci = _summarize_checks(pr.get("statusCheckRollup"))
             if pr_state != "OPEN":
-                # Keep CI counts on closed/merged PRs without bloating payload with 40 historical checks each
-                ci["checks"] = ci["checks"][:5]
+                # Keep CI summary counts on closed/merged PRs without bloating payload with historical check rows
+                ci["checks"] = []
             head_branch = pr.get("headRefName") or ""
             prs.append(
                 {
@@ -343,6 +346,7 @@ def get_github_data(
     errors = [e for e in (err_prs, err_issues, err_runs) if e]
     result = {
         "ok": ok_prs or ok_issues or ok_runs,
+        "schema_version": GITHUB_CACHE_SCHEMA_VERSION,
         "repo_slug": remote_slug,
         "repo_path": repo_path,
         "branch": current_branch,
