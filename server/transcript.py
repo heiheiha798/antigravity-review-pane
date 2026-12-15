@@ -47,7 +47,11 @@ _PYTEST_SUMMARY_RE = re.compile(
     r"=+\s*((?:\d+\s+(?:failed|passed|skipped|xfailed|xpassed|error|errors|warnings?)[,\s]*)+)\s+in\s+[0-9.]+s\s*=+",
     re.I,
 )
-_TASK_ID_RE = re.compile(r'task id[:\s"]*(?:[0-9a-f-]+/)?(task-\d+)', re.I)
+_BG_TASK_HEADER_RE = re.compile(
+    r"^Tool is running as a background task with task id:\s*(?:[0-9a-f-]+/)?(task-\d+)",
+    re.I | re.M,
+)
+_EXIT_CODE_HEADER_RE = re.compile(r"^Command exited with code\s+(-?\d+)", re.M)
 _SENDER_TASK_RE = re.compile(r"sender=[0-9a-f-]+/(task-\d+)")
 _SENDER_UUID_RE = re.compile(r"sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 _CONV_ID_RE = re.compile(r"conversationId[\":\s=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
@@ -225,10 +229,10 @@ class TranscriptTailer:
                         fh.seek(pos_before)
                         break
                     # Fast byte-level pre-filter: skip huge GENERIC tool outputs (read_file/list_dir)
-                    # unless the previous turn launched a run_command or invoke_subagent
+                    # unless the previous turn launched a run_command, manage_task, or invoke_subagent
                     if b'"type":"GENERIC"' in raw_line or b'"type": "GENERIC"' in raw_line:
                         if not any(
-                            tc["name"] in ("run_command", "invoke_subagent")
+                            tc["name"] in ("run_command", "manage_task", "invoke_subagent")
                             for tc in state._last_tool_calls
                         ):
                             continue
@@ -305,6 +309,14 @@ class TranscriptTailer:
             self._add_error(state, item)
             self._add_timeline(state, item)
 
+    def _mark_task_cancelled(self, state: SessionTranscriptState, task_id: str, ts: str) -> None:
+        if not task_id:
+            return
+        for t in state.tasks.values():
+            if t.get("task_id") == task_id or t.get("id") == task_id:
+                t["status"] = "cancelled"
+                t["updated_at"] = ts
+
     def _ingest_planner(
         self,
         state: SessionTranscriptState,
@@ -312,6 +324,11 @@ class TranscriptTailer:
         step: int,
         ts: str,
     ) -> None:
+        # Any prior synchronous run_command (no background task_id) must have ended before a new planner turn starts.
+        for t in state.tasks.values():
+            if t["status"] == "running" and not t.get("task_id"):
+                t["status"] = "done"
+
         tool_calls = obj.get("tool_calls") or []
         state._last_tool_calls = []
         state._last_planner_step = step
@@ -416,6 +433,13 @@ class TranscriptTailer:
                         "created_at": ts,
                     },
                 )
+            elif name == "manage_task":
+                action = _unquote(args.get("Action", "")).lower()
+                raw_tid = _unquote(args.get("TaskId", ""))
+                if action == "kill" and raw_tid:
+                    tm = re.search(r"(task-\d+)", raw_tid)
+                    if tm:
+                        self._mark_task_cancelled(state, tm.group(1), ts)
             elif name == "schedule":
                 prompt = _unquote(args.get("Prompt", ""))
                 dur = _unquote(args.get("DurationSeconds", ""))
@@ -489,47 +513,82 @@ class TranscriptTailer:
         if not content:
             return
 
-        # Link subagent conversationId returned by invoke_subagent
-        conv_m = _CONV_ID_RE.search(content)
-        if conv_m:
-            real_cid = conv_m.group(1)
-            # Find most recent pending subagent key
-            pending_keys = [k for k in state.subagents if k.startswith("pending-")]
-            if pending_keys:
-                pk = sorted(pending_keys)[-1]
-                info = state.subagents.pop(pk)
-                info["id"] = real_cid
-                state.subagents[real_cid] = info
+        # Match this GENERIC step 1-to-1 to the exact tool call in the preceding PLANNER_RESPONSE
+        tc: dict[str, Any] | None = None
+        if state._last_planner_step >= 0 and state._last_tool_calls:
+            tc_idx = step - state._last_planner_step - 1
+            if 0 <= tc_idx < len(state._last_tool_calls):
+                tc = state._last_tool_calls[tc_idx]
 
-        # Link background task IDs or synchronous command exit codes to recent run_command entries
-        task_m = _TASK_ID_RE.search(content)
-        exit_m = _EXIT_CODE_RE.search(content)
+        # 1. Subagent launch result
+        if tc is None or tc["name"] == "invoke_subagent":
+            conv_m = _CONV_ID_RE.search(content)
+            if conv_m:
+                real_cid = conv_m.group(1)
+                pending_key = f"pending-{tc['step']}-{tc['idx']}" if tc else ""
+                if pending_key and pending_key in state.subagents:
+                    info = state.subagents.pop(pending_key)
+                    info["id"] = real_cid
+                    state.subagents[real_cid] = info
+                else:
+                    pending_keys = [k for k in state.subagents if k.startswith("pending-")]
+                    if pending_keys:
+                        pk = sorted(pending_keys)[-1]
+                        info = state.subagents.pop(pk)
+                        info["id"] = real_cid
+                        state.subagents[real_cid] = info
+            if tc is not None:
+                return
 
-        # Match against the latest command from the immediate preceding planner response
-        recent_cmds = [
-            tc for tc in state._last_tool_calls if tc["name"] == "run_command"
-        ]
-        if recent_cmds:
-            # Prefer a task still marked running from the last planner turn
-            target_task = None
-            for tc in recent_cmds:
-                key = f"cmd-{tc['step']}-{tc['idx']}"
-                t = state.tasks.get(key)
-                if t and t["status"] == "running" and not t["output_excerpt"]:
-                    target_task = t
-                    break
-            if target_task is None:
-                tc = recent_cmds[-1]
-                target_task = state.tasks.get(f"cmd-{tc['step']}-{tc['idx']}")
+        # 2. manage_task result (e.g., Task ".../task-23" cancelled.)
+        if tc is not None and tc["name"] == "manage_task":
+            low = content.lower()
+            if any(k in low for k in ("cancelled", "canceled", "killed", "not found", "not running")):
+                tm = re.search(r"(task-\d+)", content) or re.search(
+                    r"(task-\d+)", _unquote((tc.get("args") or {}).get("TaskId", ""))
+                )
+                if tm:
+                    self._mark_task_cancelled(state, tm.group(1), ts)
+            return
 
-            if target_task:
-                if task_m and "running as a background task" in content.lower():
-                    target_task["task_id"] = task_m.group(1)
-                    target_task["status"] = "running"
-                    target_task["updated_at"] = ts
-                elif exit_m:
-                    code = int(exit_m.group(1))
-                    self._finalize_task(state, target_task, code, content, step, ts)
+        # 3. run_command result
+        if tc is not None and tc["name"] != "run_command":
+            return
+
+        target_task: dict[str, Any] | None = None
+        if tc is not None:
+            target_task = state.tasks.get(f"cmd-{tc['step']}-{tc['idx']}")
+        else:
+            # Fallback only when step index mapping was unavailable
+            for prev_tc in state._last_tool_calls:
+                if prev_tc["name"] == "run_command":
+                    cand = state.tasks.get(f"cmd-{prev_tc['step']}-{prev_tc['idx']}")
+                    if cand and cand["status"] == "running" and not cand.get("task_id") and not cand.get("output_excerpt"):
+                        target_task = cand
+                        break
+
+        if not target_task:
+            return
+
+        # Only inspect the tool response header (before "Command output:") so stdout text
+        # quoting logs/transcripts can never be misclassified as a background task launch.
+        header_part = content.split("Command output:", 1)[0][:600]
+        bg_m = _BG_TASK_HEADER_RE.search(header_part)
+        exit_m = _EXIT_CODE_HEADER_RE.search(header_part) or _EXIT_CODE_RE.search(header_part)
+        low_hdr = header_part.lower()
+
+        if exit_m:
+            code = int(exit_m.group(1))
+            self._finalize_task(state, target_task, code, content, step, ts)
+        elif bg_m and "completed at:" not in low_hdr:
+            target_task["task_id"] = bg_m.group(1)
+            target_task["status"] = "running"
+            target_task["updated_at"] = ts
+        else:
+            # Synchronous tool return without launching a background task (e.g. "Step was canceled")
+            target_task["status"] = "cancelled" if ("cancel" in low_hdr or "abort" in low_hdr) else "done"
+            target_task["updated_at"] = ts
+            target_task["output_excerpt"] = content.strip()[-400:]
 
     def _finalize_task(
         self,
@@ -613,18 +672,23 @@ class TranscriptTailer:
         if not content:
             return
 
-        # 1. Background task notification
-        tm = _SENDER_TASK_RE.search(content)
-        if tm:
+        # 1. Background task notification(s) — handle one or multiple [Message] blocks in a SYSTEM_MESSAGE
+        blocks = re.split(r"(?=\[Message\]\s+timestamp=)", content)
+        handled_task = False
+        for blk in blocks:
+            tm = _SENDER_TASK_RE.search(blk)
+            if not tm:
+                continue
+            handled_task = True
             tid = tm.group(1)
             matched = next((t for t in state.tasks.values() if t.get("task_id") == tid), None)
-            if "still running" in content.lower():
+            low_blk = blk.lower()
+            if "still running" in low_blk:
                 if matched:
                     matched["status"] = "running"
                     matched["updated_at"] = ts
                 else:
-                    # Background task launched before our tail window
-                    cmd_m = re.search(r"still running after \d+s:\s*(.*)", content)
+                    cmd_m = re.search(r"still running after \d+s:\s*(.*)", blk)
                     summary = (cmd_m.group(1)[:100] if cmd_m else f"Background {tid}")
                     cat = _classify_command(summary, summary)
                     state.tasks[tid] = {
@@ -642,13 +706,13 @@ class TranscriptTailer:
                         "output_excerpt": "Background command still running...",
                         "task_id": tid,
                     }
-            elif "finished with result" in content.lower():
-                exit_m = _EXIT_CODE_RE.search(content)
+            elif "finished with result" in low_blk or "command exited with code" in low_blk:
+                exit_m = _EXIT_CODE_RE.search(blk)
                 code = int(exit_m.group(1)) if exit_m else 0
                 if matched:
-                    self._finalize_task(state, matched, code, content, step, ts)
+                    self._finalize_task(state, matched, code, blk, step, ts)
                 else:
-                    cat = _classify_command(content[:400], tid)
+                    cat = _classify_command(blk[:400], tid)
                     task_obj = {
                         "id": tid,
                         "step_index": step,
@@ -665,7 +729,10 @@ class TranscriptTailer:
                         "task_id": tid,
                     }
                     state.tasks[tid] = task_obj
-                    self._finalize_task(state, task_obj, code, content, step, ts)
+                    self._finalize_task(state, task_obj, code, blk, step, ts)
+            elif any(k in low_blk for k in ("cancelled", "canceled", "killed", "terminated", "failed")):
+                self._mark_task_cancelled(state, tid, ts)
+        if handled_task:
             return
 
         # 2. Subagent message reply
