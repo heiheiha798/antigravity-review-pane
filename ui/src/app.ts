@@ -505,7 +505,7 @@ function renderAttentionTab(): string {
   const openPrs: any[] = (state.github?.prs || []).filter((p: any) => p.state === 'OPEN');
   const failingPrs: any[] = openPrs.filter((p: any) => p.ci?.overall === 'failure');
   const failingRuns: any[] = (state.github?.runs || [])
-    .filter((r: any) => r.conclusion === 'failure')
+    .filter((r: any) => r.conclusion === 'failure' && !r.superseded)
     .slice(0, 3);
   const ciFailCount = failingPrs.length + failingRuns.length;
 
@@ -739,6 +739,7 @@ function renderAttentionTab(): string {
 const HIDDEN_RUN_CONCLUSIONS = new Set(['success', 'cancelled', 'canceled', 'skipped', 'neutral', 'stale']);
 
 function isRunActiveOrFailing(r: any): boolean {
+  if (r.superseded) return false;
   if (r.status !== 'completed') return true;
   return !HIDDEN_RUN_CONCLUSIONS.has((r.conclusion || '').toLowerCase());
 }
@@ -967,8 +968,10 @@ function renderGitHubTab(): string {
   }
   const runCards = visibleRuns
     .map((r: any) => {
-      const tone =
-        r.conclusion === 'failure'
+      const isSuperseded = Boolean(r.superseded);
+      const tone = isSuperseded
+        ? 'muted'
+        : r.conclusion === 'failure'
           ? 'err'
           : r.status !== 'completed'
             ? 'warn'
@@ -992,6 +995,7 @@ function renderGitHubTab(): string {
               <div class="card-title">${esc(r.workflow)} — ${esc(r.title)}</div>
               <div class="card-meta">
                 <span class="pill pill-${tone}">${esc(label)}</span>
+                ${isSuperseded ? `<span class="pill pill-muted">${esc(r.superseded_reason || '已过期')}</span>` : ''}
                 ${r.is_current_branch ? '<span class="pill pill-info">当前分支</span>' : ''}
                 <code>${esc(r.branch)}</code>
                 <span>${esc(r.event)} · ${relTime(r.updated_at || r.created_at)}</span>

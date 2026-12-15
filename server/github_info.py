@@ -178,12 +178,12 @@ def get_github_data(
         }
 
     pr_fields = (
-        "number,title,state,isDraft,author,headRefName,baseRefName,updatedAt,"
+        "number,title,state,isDraft,author,headRefName,headRefOid,baseRefName,updatedAt,"
         "url,reviewDecision,mergeable,statusCheckRollup,labels,additions,deletions,changedFiles"
     )
     issue_fields = "number,title,state,author,labels,assignees,updatedAt,comments,url"
     run_fields = (
-        "databaseId,displayTitle,name,headBranch,status,conclusion,event,createdAt,updatedAt,url"
+        "databaseId,displayTitle,name,headBranch,headSha,status,conclusion,event,createdAt,updatedAt,url"
     )
 
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -223,6 +223,7 @@ def get_github_data(
                     "is_draft": bool(pr.get("isDraft")),
                     "author": (pr.get("author") or {}).get("login") or "",
                     "head_branch": head_branch,
+                    "head_sha": pr.get("headRefOid") or "",
                     "base_branch": pr.get("baseRefName") or "",
                     "is_current_branch": bool(current_branch and head_branch == current_branch),
                     "updated_at": pr.get("updatedAt") or "",
@@ -275,6 +276,7 @@ def get_github_data(
                     "title": run.get("displayTitle") or "",
                     "workflow": run.get("name") or "",
                     "branch": run.get("headBranch") or "",
+                    "head_sha": run.get("headSha") or "",
                     "is_current_branch": bool(current_branch and run.get("headBranch") == current_branch),
                     "status": (run.get("status") or "").lower(),
                     "conclusion": (run.get("conclusion") or "").lower(),
@@ -284,6 +286,59 @@ def get_github_data(
                     "url": run.get("url") or "",
                 }
             )
+
+    # Mark superseded/obsolete workflow runs (merged/closed PR, updated PR commit, or newer run on same workflow+branch)
+    open_pr_by_branch: dict[str, dict[str, Any]] = {}
+    closed_pr_by_branch: dict[str, dict[str, Any]] = {}
+    for p in prs:
+        hb = p.get("head_branch") or ""
+        if not hb:
+            continue
+        if p["state"] == "OPEN":
+            prev = open_pr_by_branch.get(hb)
+            if prev is None or (p.get("updated_at") or "") > (prev.get("updated_at") or ""):
+                open_pr_by_branch[hb] = p
+        elif p["state"] in ("MERGED", "CLOSED"):
+            prev = closed_pr_by_branch.get(hb)
+            if prev is None or (p.get("updated_at") or "") > (prev.get("updated_at") or ""):
+                closed_pr_by_branch[hb] = p
+
+    latest_by_wf_branch: dict[tuple[str, str], tuple[str, int]] = {}
+    for r in runs:
+        key = (r.get("workflow") or "", r.get("branch") or "")
+        rank = (r.get("created_at") or "", int(r.get("id") or 0))
+        prev_rank = latest_by_wf_branch.get(key)
+        if prev_rank is None or rank > prev_rank:
+            latest_by_wf_branch[key] = rank
+
+    for r in runs:
+        br = r.get("branch") or ""
+        ev = (r.get("event") or "").lower()
+        wf = r.get("workflow") or ""
+        rank = (r.get("created_at") or "", int(r.get("id") or 0))
+        superseded = False
+        reason = ""
+
+        if (
+            br in closed_pr_by_branch
+            and br not in open_pr_by_branch
+            and (ev in ("pull_request", "pull_request_target") or br not in ("main", "master"))
+        ):
+            cpr = closed_pr_by_branch[br]
+            superseded = True
+            reason = f"PR #{cpr['number']} 已合并" if cpr["state"] == "MERGED" else f"PR #{cpr['number']} 已关闭"
+        elif ev in ("pull_request", "pull_request_target") and br in open_pr_by_branch:
+            opr = open_pr_by_branch[br]
+            if r.get("head_sha") and opr.get("head_sha") and r["head_sha"] != opr["head_sha"]:
+                superseded = True
+                reason = f"PR #{opr['number']} 已有新提交"
+
+        if not superseded and latest_by_wf_branch.get((wf, br), rank) > rank:
+            superseded = True
+            reason = "已有更新运行"
+
+        r["superseded"] = superseded
+        r["superseded_reason"] = reason
 
     errors = [e for e in (err_prs, err_issues, err_runs) if e]
     result = {
@@ -304,12 +359,15 @@ def get_github_data(
             "pending_prs": sum(1 for p in prs if p["state"] == "OPEN" and p["ci"]["overall"] == "pending"),
             "open_issues": sum(1 for i in issues if i["state"] == "OPEN"),
             "total_issues": len(issues),
-            "failing_runs": sum(1 for r in runs if r["conclusion"] == "failure"),
+            "failing_runs": sum(1 for r in runs if not r["superseded"] and r["conclusion"] == "failure"),
             "active_runs": sum(
                 1
                 for r in runs
-                if r["status"] != "completed"
-                or r["conclusion"] not in ("success", "cancelled", "skipped", "neutral", "stale")
+                if not r["superseded"]
+                and (
+                    r["status"] != "completed"
+                    or r["conclusion"] not in ("success", "cancelled", "canceled", "skipped", "neutral", "stale")
+                )
             ),
             "total_runs": len(runs),
         },
