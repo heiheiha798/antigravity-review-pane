@@ -4,7 +4,29 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>审阅面板</title>
-  <script>window.__RP_T0 = performance.now();</script>
+  <script>
+    window.__RP_T0 = performance.now();
+    (function () {
+      var KEY = '__rp_theme_vars';
+      var apply = function (vars) {
+        if (!vars || typeof vars !== 'object') return;
+        var root = document.documentElement.style;
+        for (var k in vars) {
+          if (Object.prototype.hasOwnProperty.call(vars, k)) root.setProperty(k, vars[k]);
+        }
+      };
+      try {
+        var cached = sessionStorage.getItem(KEY);
+        if (cached) apply(JSON.parse(cached));
+      } catch (_) {}
+      window.addEventListener('message', function (ev) {
+        var vars = ev && ev.data && ev.data.type === 'theme-change' && ev.data.payload && ev.data.payload.cssVariables;
+        if (!vars) return;
+        apply(vars);
+        try { sessionStorage.setItem(KEY, JSON.stringify(vars)); } catch (_) {}
+      });
+    })();
+  </script>
   <script src="/preload.js"></script>
   <style>/*__INLINE_CSS__*/</style>
 </head>

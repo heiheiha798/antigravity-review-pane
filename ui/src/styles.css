@@ -25,12 +25,25 @@
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg-1: var(--background, var(--color-background-primary, #f6f7f9));
+    --bg-2: var(--card, var(--color-background-secondary, #ffffff));
+    --bg-3: var(--secondary, var(--color-background-tertiary, #eef0f4));
+    --fg-1: var(--foreground, var(--color-text-primary, #181c24));
+    --fg-2: var(--muted-foreground, var(--color-text-secondary, #525c70));
+    --fg-3: var(--placeholder, var(--color-text-tertiary, #7a8599));
+    --bd-1: var(--border, var(--color-border-primary, #d8dde6));
+    --bd-2: var(--card-border, var(--color-border-secondary, #e5e8ef));
+  }
+}
+
 html, body {
   margin: 0;
   padding: 0;
   height: 100%;
-  background: var(--bg-1);
-  color: var(--fg-1);
+  background: var(--bg-1) !important;
+  color: var(--fg-1) !important;
   font-family: var(--font-ui);
   font-size: 13px;
   line-height: 1.45;
@@ -47,6 +60,8 @@ html, body {
   height: 100vh;
   min-height: 100%;
   overflow: hidden;
+  background: var(--bg-1);
+  color: var(--fg-1);
 }
 
 /* Header */
@@ -412,6 +427,7 @@ select option {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  background: var(--bg-1);
 }
 
 .section-head {
