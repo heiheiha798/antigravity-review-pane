@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -18,12 +19,45 @@ _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _CACHE_TTL_SECONDS = 45.0
 GITHUB_CACHE_SCHEMA_VERSION = 3
 
+_DEFAULT_GH_CANDIDATES = (
+    Path.home() / ".local" / "bin" / "gh",
+    Path("/usr/local/bin/gh"),
+    Path("/usr/bin/gh"),
+    Path("/opt/homebrew/bin/gh"),
+)
 
-def _run_gh(repo_path: str, args: list[str], timeout: float = 14.0) -> tuple[bool, Any, str]:
+
+def resolve_gh_bin() -> str | None:
+    explicit = os.environ.get("GH_CLI_BIN", "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.is_file():
+            return str(p)
+    found = shutil.which("gh")
+    if found:
+        return found
+    for cand in _DEFAULT_GH_CANDIDATES:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def run_gh_json(
+    args: list[str],
+    cwd: str | None = None,
+    timeout: float = 14.0,
+) -> tuple[bool, Any, str]:
+    gh_bin = resolve_gh_bin()
+    if not gh_bin:
+        return False, None, "未安装 gh CLI"
+    env = dict(os.environ)
+    env.setdefault("GH_PROMPT_DISABLED", "1")
+    env.setdefault("NO_COLOR", "1")
     try:
         proc = subprocess.run(
-            ["gh", *args],
-            cwd=repo_path,
+            [gh_bin, *args],
+            cwd=cwd,
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -40,6 +74,10 @@ def _run_gh(repo_path: str, args: list[str], timeout: float = 14.0) -> tuple[boo
         return False, None, "gh 命令超时"
     except Exception as exc:
         return False, None, str(exc)
+
+
+def _run_gh(repo_path: str, args: list[str], timeout: float = 14.0) -> tuple[bool, Any, str]:
+    return run_gh_json(args, cwd=repo_path or None, timeout=timeout)
 
 
 def _summarize_checks(rollup: list[dict[str, Any]] | None) -> dict[str, Any]:

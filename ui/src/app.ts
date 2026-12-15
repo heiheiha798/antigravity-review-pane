@@ -240,16 +240,94 @@ function renderMarkdown(md: string): string {
   return out.join('');
 }
 
-function relTime(iso?: string): string {
-  if (!iso) return '';
+function relTime(iso?: string, fallback = ''): string {
+  if (!iso) return fallback;
   const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return iso;
+  if (Number.isNaN(ts) || ts < 946684800000) return fallback;
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (diffSec < 10) return '刚刚';
   if (diffSec < 60) return `${diffSec}秒前`;
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前`;
   return `${Math.floor(diffSec / 86400)}天前`;
+}
+
+function shortModelName(model?: string): string {
+  const m = (model || '').trim();
+  if (!m) return '';
+  const slash = m.lastIndexOf('/');
+  return slash >= 0 ? m.slice(slash + 1) : m;
+}
+
+function formatSubagentCachePct(s: any): number | null {
+  const input = Number(s?.usage?.input_tokens || 0);
+  const cache = Number(s?.usage?.cache_read_tokens || 0);
+  if (input + cache <= 0) return null;
+  if (s?.source === 'dsh' && input > 0 && cache <= input) {
+    return Math.min(100, Math.round((cache / input) * 100));
+  }
+  return Math.min(100, Math.round((cache / (input + cache)) * 100));
+}
+
+function renderSubagentTitle(s: any): string {
+  if (s.role) return String(s.role);
+  if (s.source === 'dsh') return `DeepSeek ${String(s.id || '').slice(-8)}`;
+  return `子 Agent ${String(s.id || '').slice(0, 8)}`;
+}
+
+function renderSubagentPills(s: any): string {
+  const model = shortModelName(s.model);
+  if (s.source === 'dsh') {
+    return [
+      '<span class="pill pill-ok">运行中</span>',
+      '<span class="pill pill-dsh">DeepSeek</span>',
+      model ? `<span class="pill pill-model">${esc(model)}</span>` : '',
+      s.reasoning_effort ? `<span class="pill pill-reasoning">${esc(s.reasoning_effort)}</span>` : '',
+    ].join('');
+  }
+  const typeTag = s.type_name ? `AGY · ${s.type_name}` : 'AGY';
+  return [
+    '<span class="pill pill-ok">运行中</span>',
+    `<span class="pill pill-info">${esc(typeTag)}</span>`,
+    model ? `<span class="pill pill-model">${esc(model)}</span>` : '',
+  ].join('');
+}
+
+function renderSubagentMetaLine(s: any): string {
+  const parts: string[] = [`${Number(s.steps_count || 0)} 步`];
+  const toolCalls = Number(s.tool_calls_count || 0);
+  if (toolCalls > 0) {
+    parts.push(`${toolCalls} 次工具`);
+  }
+  const cachePct = formatSubagentCachePct(s);
+  if (cachePct !== null) {
+    parts.push(`缓存 ${cachePct}%`);
+  }
+  parts.push(relTime(s.update_time) || '刚刚启动');
+  return parts.join(' · ');
+}
+
+function renderSubagentActivityLines(s: any): string {
+  const lines: string[] = [];
+  if (s.latest_focus) {
+    lines.push(`<div class="card-meta subagent-activity">当前焦点：${esc(s.latest_focus)}</div>`);
+  } else if (s.active_tool) {
+    const summary = s.active_tool_summary ? ` — ${esc(s.active_tool_summary)}` : '';
+    lines.push(`<div class="card-meta subagent-activity">当前工具：<code>${esc(s.active_tool)}</code>${summary}</div>`);
+  }
+  if (s.prompt_preview) {
+    lines.push(`<div class="card-meta subagent-prompt" title="${esc(s.prompt_preview)}">任务：${esc(s.prompt_preview)}</div>`);
+  }
+  return lines.join('');
+}
+
+function formatSubagentEvent(ev: any): string {
+  const kindLabel = ev.kind === 'error' ? '错误' : ev.kind === 'tool' ? '工具' : '输出';
+  const tools: string[] = Array.isArray(ev.tools) ? ev.tools.filter(Boolean) : [];
+  const toolTag = tools.length > 0 ? ` ⚙ ${tools.join(', ')}` : '';
+  const t = relTime(ev.time);
+  const timeTag = t ? ` · ${t}` : '';
+  return `[#${ev.step ?? 0} ${kindLabel}${toolTag}${timeTag}] ${ev.text || ''}`;
 }
 
 function catLabel(cat?: string): string {
@@ -877,20 +955,20 @@ function renderAttentionTab(): string {
     const cards = [
       colabPollCard,
       ...runningSubs.map((s: any) => `
-        <div class="card card-info">
+        <div class="card ${s.source === 'dsh' ? 'card-dsh' : 'card-info'}">
           <div class="card-top">
             <div class="card-title-wrap">
-              <div class="card-title">${esc(s.role || `子 Agent ${s.id.slice(0, 8)}`)}</div>
+              <div class="card-title">${esc(renderSubagentTitle(s))}</div>
               <div class="card-meta">
-                <span class="pill pill-ok">子 Agent 运行中</span>
-                <span>所属会话：${esc(sessionTitle)}</span>
+                ${renderSubagentPills(s)}
+                <span>${esc(renderSubagentMetaLine(s))}</span>
               </div>
             </div>
             <div class="card-actions">
-              <button class="btn btn-sm" data-action="goto-tab" data-tab="activity" data-inspect-subagent="${esc(s.id)}">查看详情 →</button>
+              <button class="btn btn-sm" data-action="goto-tab" data-tab="activity" data-inspect-subagent="${esc(s.id)}">详情 →</button>
             </div>
           </div>
-          ${s.latest_focus ? `<div class="card-meta">${esc(s.latest_focus)}</div>` : ''}
+          ${renderSubagentActivityLines(s)}
         </div>
       `),
       ...runningTasks.map((t: any) => `
@@ -1336,36 +1414,30 @@ function renderActivityTab(): string {
           .map((s) => {
             const detail = state.subagentDetailCache.get(s.id);
             const exp = state.expandedIds.has(`sub-${s.id}`);
+            const eventsText = detail
+              ? (detail.events || [])
+                  .slice(-8)
+                  .map((ev: any) => formatSubagentEvent(ev))
+                  .join('\n\n') || '暂无输出步骤'
+              : '正在加载详情...';
             return `
-              <div class="card card-ok">
+              <div class="card ${s.source === 'dsh' ? 'card-dsh' : 'card-ok'}">
                 <div class="card-top">
                   <div class="card-title-wrap">
-                    <div class="card-title">${esc(s.role || `子 Agent ${s.id.slice(0, 12)}`)}</div>
+                    <div class="card-title">${esc(renderSubagentTitle(s))}</div>
                     <div class="card-meta">
-                      <span class="pill pill-ok">运行中</span>
-                      ${s.type_name ? `<span class="pill pill-info">${esc(s.type_name)}</span>` : ''}
-                      <span>${s.steps_count} 步 · ${relTime(s.update_time)}</span>
+                      ${renderSubagentPills(s)}
+                      <span>${esc(renderSubagentMetaLine(s))}</span>
                     </div>
                   </div>
                   <div class="card-actions">
                     <button class="btn btn-sm" data-action="inspect-subagent" data-id="${esc(s.id)}">${exp ? '收起' : '详情'}</button>
                   </div>
                 </div>
-                ${s.latest_focus ? `<div class="card-meta">当前焦点：${esc(s.latest_focus)}</div>` : ''}
+                ${renderSubagentActivityLines(s)}
                 ${s.last_error ? `<div class="code-block" style="color:var(--err-fg)">${esc(s.last_error)}</div>` : ''}
                 ${s.latest_output ? `<div class="code-block">${esc(s.latest_output)}</div>` : ''}
-                ${
-                  exp
-                    ? `<div class="code-block">${
-                        detail
-                          ? (detail.events || [])
-                              .slice(-8)
-                              .map((ev: any) => `[#${ev.step} ${ev.kind === 'error' ? '错误' : '输出'}] ${ev.text}`)
-                              .join('\n\n') || '暂无输出步骤'
-                          : '正在加载详情...'
-                      }</div>`
-                    : ''
-                }
+                ${exp ? `<div class="code-block">${esc(eventsText)}</div>` : ''}
               </div>
             `;
           })

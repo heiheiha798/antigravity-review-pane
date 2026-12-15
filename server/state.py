@@ -41,7 +41,7 @@ class ReviewStateStore:
         if self.db_path.exists() and self.db_path.stat().st_size > 0:
             try:
                 row = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='github_cache'"
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_state'"
                 ).fetchone()
                 if row is not None:
                     if wal_path.exists() and wal_path.stat().st_size > 1_000_000:
@@ -74,6 +74,14 @@ class ReviewStateStore:
                 repo_path TEXT PRIMARY KEY,
                 payload_json TEXT NOT NULL,
                 updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pr_state (
+                repo TEXT NOT NULL,
+                pr_number INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                state_version INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (repo, pr_number)
             );
             """
         )
@@ -202,6 +210,63 @@ class ReviewStateStore:
                     updated_at = excluded.updated_at
                 """,
                 (repo_path, raw, time.time()),
+            )
+        except Exception:
+            pass
+
+    def load_pr_states(self) -> list[dict[str, Any]]:
+        try:
+            rows = self._conn().execute(
+                "SELECT repo, pr_number, payload_json, state_version, updated_at "
+                "FROM pr_state ORDER BY repo, pr_number"
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                try:
+                    payload = json.loads(row["payload_json"])
+                    if isinstance(payload, dict):
+                        payload.setdefault("repo", row["repo"])
+                        payload.setdefault("number", int(row["pr_number"]))
+                        payload.setdefault("state_version", int(row["state_version"]))
+                        out.append(payload)
+                except Exception:
+                    continue
+            return out
+        except Exception:
+            return []
+
+    def save_pr_state(
+        self,
+        repo: str,
+        pr_number: int,
+        payload: dict[str, Any],
+        state_version: int,
+    ) -> None:
+        if not repo or not pr_number:
+            return
+        try:
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            self._conn().execute(
+                """
+                INSERT INTO pr_state (repo, pr_number, payload_json, state_version, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(repo, pr_number) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    state_version = excluded.state_version,
+                    updated_at = excluded.updated_at
+                """,
+                (repo, int(pr_number), raw, int(state_version), time.time()),
+            )
+        except Exception:
+            pass
+
+    def delete_pr_state(self, repo: str, pr_number: int) -> None:
+        if not repo or not pr_number:
+            return
+        try:
+            self._conn().execute(
+                "DELETE FROM pr_state WHERE repo = ? AND pr_number = ?",
+                (repo, int(pr_number)),
             )
         except Exception:
             pass

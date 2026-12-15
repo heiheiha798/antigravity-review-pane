@@ -29,6 +29,7 @@ SUMMARIES_DB_PATH = APP_DATA_DIR / "conversation_summaries.db"
 SUMMARIES_WAL_PATH = APP_DATA_DIR / "conversation_summaries.db-wal"
 
 _SUBAGENT_TAIL_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_PARENT_INVOCATIONS_CACHE: dict[tuple[str, int, int], dict[str, dict[str, str]]] = {}
 _ANNOTATION_CACHE: dict[str, tuple[int, str, bool]] = {}
 _SESSIONS_CACHE: tuple[tuple[int, int], list[dict[str, Any]]] | None = None
 _SESSION_META_CACHE: dict[tuple[str, int, int, int, int], dict[str, Any]] = {}
@@ -36,6 +37,8 @@ _CHILDREN_CACHE: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
 
 _PBTXT_TITLE_RE = re.compile(r'title:"((?:[^"\\]|\\.)*)"')
 _PBTXT_ARCHIVED_RE = re.compile(r"\barchived:\s*true\b")
+_CONV_ID_RE = re.compile(r'"conversationId"\s*:\s*"([^"]+)"')
+_DSH_MAX_STALE_SEC = 900.0
 
 
 def get_transcript_path(conversation_id: str) -> Path:
@@ -100,6 +103,9 @@ def _normalize_run_state(status: str, mtime: float | None = None) -> str:
 def _normalize_timestamp(ts: str) -> str:
     s = (ts or "").strip()
     if not s:
+        return ""
+    # Reject Go zero timestamps (e.g. "0001-01-01 00:00:00+00:00") and pre-epoch dates
+    if len(s) >= 4 and s[:4].isdigit() and int(s[:4]) < 1970:
         return ""
     if " " in s and "T" not in s:
         s = s.replace(" ", "T", 1)
@@ -276,6 +282,121 @@ def get_session_meta(conversation_id: str) -> dict[str, Any]:
     return meta
 
 
+def _clean_prompt_preview(prompt: str, max_len: int = 160) -> str:
+    if not prompt:
+        return ""
+    for line in str(prompt).replace("\r\n", "\n").split("\n"):
+        cleaned = " ".join(line.strip().split())
+        if cleaned:
+            return cleaned[:max_len]
+    return ""
+
+
+def _summarize_agy_tool_call(name: str, args: dict[str, Any]) -> str:
+    if not isinstance(args, dict):
+        return ""
+    if args.get("toolSummary"):
+        cand = _unquote(args.get("toolSummary"))
+    elif args.get("CommandLine"):
+        cand = _unquote(args.get("CommandLine"))
+    elif args.get("Path"):
+        raw_path = _unquote(args.get("Path"))
+        cand = os.path.basename(raw_path.rstrip("/")) or raw_path
+    elif args.get("focus"):
+        cand = _unquote(args.get("focus"))
+    elif args.get("query"):
+        cand = _unquote(args.get("query"))
+    elif args.get("Prompt"):
+        cand = _clean_prompt_preview(_unquote(args.get("Prompt")), max_len=100)
+    elif args.get("Role"):
+        cand = _unquote(args.get("Role"))
+    elif args.get("Description"):
+        cand = _unquote(args.get("Description"))
+    else:
+        cand = ""
+    return " ".join(cand.strip().split())[:100]
+
+
+def _read_parent_subagent_invocations(parent_id: str) -> dict[str, dict[str, str]]:
+    """Scan parent transcript.jsonl (mtime+size cached) to map spawned conversationId -> Role/TypeName/Prompt."""
+    if not parent_id:
+        return {}
+    parent_tpath = get_transcript_path(parent_id)
+    try:
+        st = parent_tpath.stat()
+    except OSError:
+        return {}
+
+    cache_key = (str(parent_tpath), st.st_mtime_ns, st.st_size)
+    cached = _PARENT_INVOCATIONS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    mapping: dict[str, dict[str, str]] = {}
+    pending: list[dict[str, str]] = []
+    pending_planner_step = -1
+    try:
+        with parent_tpath.open("rb") as fh:
+            for raw_line in fh:
+                has_invoke = b'"invoke_subagent"' in raw_line
+                has_created = b"Created the following subagent:" in raw_line
+                if not has_invoke and not has_created:
+                    continue
+                try:
+                    obj = json.loads(raw_line)
+                except Exception:
+                    continue
+                t = obj.get("type")
+                step_idx = obj.get("step_index")
+                if t == "PLANNER_RESPONSE" and has_invoke:
+                    calls: list[dict[str, str]] = []
+                    for tc in obj.get("tool_calls") or []:
+                        if tc.get("name") != "invoke_subagent":
+                            continue
+                        args = tc.get("args") or {}
+                        calls.append(
+                            {
+                                "role": _unquote(args.get("Role", "")).strip(),
+                                "type_name": _unquote(args.get("TypeName", "")).strip(),
+                                "prompt_preview": _clean_prompt_preview(
+                                    _unquote(args.get("Prompt", "")),
+                                    max_len=160,
+                                ),
+                            }
+                        )
+                    if calls:
+                        pending = calls
+                        pending_planner_step = step_idx if isinstance(step_idx, int) else -1
+                elif t == "GENERIC" and has_created and pending:
+                    content = obj.get("content") or ""
+                    marker_idx = content.find("Created the following subagent:")
+                    if marker_idx < 0:
+                        continue
+                    # Ignore shell command outputs quoting subagent creation messages
+                    cmd_out_idx = content.find("Command output:")
+                    if 0 <= cmd_out_idx < marker_idx:
+                        continue
+                    if (
+                        pending_planner_step >= 0
+                        and isinstance(step_idx, int)
+                        and (step_idx - pending_planner_step) > max(len(pending) + 20, 30)
+                    ):
+                        pending.clear()
+                        continue
+                    m = _CONV_ID_RE.search(content, marker_idx)
+                    if m:
+                        cid = m.group(1).strip()
+                        if cid:
+                            mapping[cid] = pending.pop(0)
+    except Exception:
+        pass
+
+    if len(_PARENT_INVOCATIONS_CACHE) > 32:
+        _PARENT_INVOCATIONS_CACHE.clear()
+    _PARENT_INVOCATIONS_CACHE[cache_key] = mapping
+    return mapping
+
+
 def list_running_child_subagents(
     parent_id: str,
     limit: int = 20,
@@ -313,6 +434,7 @@ def list_running_child_subagents(
     if not db_rows:
         return []
 
+    invocations = _read_parent_subagent_invocations(parent_id)
     result: list[dict[str, Any]] = []
     for row in db_rows:
         cid = row.get("conversation_id") or ""
@@ -320,24 +442,48 @@ def list_running_child_subagents(
             continue
         tpath = get_transcript_path(cid)
         summary = _read_subagent_tail(tpath)
-        role = (row.get("agent_name") or row.get("title") or "").strip()
-        if not role:
-            ann_title, _ = _read_annotation(cid)
-            role = ann_title or summary.get("inferred_role") or f"子 Agent {cid[:8]}"
+        inv = invocations.get(cid) or {}
+        ann_title, _ = _read_annotation(cid)
+        role = (
+            inv.get("role")
+            or ann_title
+            or (row.get("title") or "").strip()
+            or summary.get("inferred_role")
+            or (row.get("agent_name") or "").strip()
+            or f"子 Agent {cid[:8]}"
+        )
+        type_name = inv.get("type_name") or (row.get("agent_name") or "").strip()
+        prompt_preview = inv.get("prompt_preview") or ""
+        update_time = (
+            _normalize_timestamp(row.get("last_modified_time") or "")
+            or _normalize_timestamp(summary.get("last_time") or "")
+        )
+        steps_count = max(int(row.get("step_count") or 0), int(summary.get("steps_count") or 0))
         result.append(
             {
                 "id": cid,
+                "source": "agy",
                 "role": role,
-                "type_name": "",
-                "prompt": "",
+                "type_name": type_name,
+                "model": summary.get("model", ""),
+                "reasoning_effort": "",
+                "prompt": prompt_preview,
+                "prompt_preview": prompt_preview,
+                "cwd": "",
                 "run_state": "RUN_STATE_RUNNING",
-                "update_time": _normalize_timestamp(row.get("last_modified_time") or "")
-                or summary.get("last_time", ""),
+                "update_time": update_time,
+                "started_at": _normalize_timestamp(summary.get("started_at") or ""),
+                "elapsed_ms": 0,
                 "step_index": -1,
+                "steps_count": steps_count,
+                "tool_calls_count": int(summary.get("tool_calls_count") or 0),
+                "active_tool": summary.get("active_tool", ""),
+                "active_tool_summary": summary.get("active_tool_summary", ""),
                 "latest_focus": summary.get("latest_focus", ""),
                 "latest_output": summary.get("latest_output", ""),
                 "last_error": summary.get("last_error", ""),
-                "steps_count": summary.get("steps_count", 0),
+                "usage": summary.get("usage")
+                or {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0},
                 "has_transcript": tpath.exists(),
             }
         )
@@ -348,11 +494,17 @@ def _read_subagent_tail(tpath: Path, max_bytes: int = 80_000) -> dict[str, Any]:
     out: dict[str, Any] = {
         "mtime": 0.0,
         "last_time": "",
+        "started_at": "",
         "latest_focus": "",
         "latest_output": "",
         "last_error": "",
         "inferred_role": "",
         "steps_count": 0,
+        "model": "",
+        "active_tool": "",
+        "active_tool_summary": "",
+        "tool_calls_count": 0,
+        "usage": {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0},
     }
     try:
         st = tpath.stat()
@@ -366,8 +518,12 @@ def _read_subagent_tail(tpath: Path, max_bytes: int = 80_000) -> dict[str, Any]:
 
     try:
         out["mtime"] = st.st_mtime
-        out["last_time"] = _mtime_to_iso(st.st_mtime)
+        mtime_iso = _mtime_to_iso(st.st_mtime)
+        out["last_time"] = mtime_iso
         size = st.st_size
+        total_in = 0
+        total_cache = 0
+        total_out = 0
         with tpath.open("rb") as fh:
             if size > max_bytes:
                 fh.seek(size - max_bytes)
@@ -382,24 +538,61 @@ def _read_subagent_tail(tpath: Path, max_bytes: int = 80_000) -> dict[str, Any]:
                 step = obj.get("step_index")
                 if isinstance(step, int) and step + 1 > out["steps_count"]:
                     out["steps_count"] = step + 1
-                if obj.get("created_at"):
-                    out["last_time"] = obj["created_at"]
+                norm_ts = _normalize_timestamp(obj.get("created_at") or "")
+                if norm_ts:
+                    if not out["started_at"]:
+                        out["started_at"] = norm_ts
+                    out["last_time"] = norm_ts
                 t = obj.get("type")
                 if t == "ERROR_MESSAGE":
                     out["last_error"] = (obj.get("error") or "")[:300]
                 elif t == "PLANNER_RESPONSE":
+                    model = (obj.get("model") or "").strip()
+                    if model:
+                        out["model"] = model
+                    u = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+                    in_tok = int(obj.get("input_tokens") or u.get("input_tokens") or u.get("inputTokens") or 0)
+                    cache_tok = int(
+                        obj.get("cache_read_tokens") or u.get("cache_read_tokens") or u.get("cacheReadTokens") or 0
+                    )
+                    out_tok = int(obj.get("output_tokens") or u.get("output_tokens") or u.get("outputTokens") or 0)
+                    total_in += in_tok
+                    total_cache += cache_tok
+                    total_out += out_tok
+
                     content = (obj.get("content") or "").strip()
                     if content:
                         out["latest_output"] = content[:600]
-                    for tc in obj.get("tool_calls") or []:
-                        name = tc.get("name")
-                        args = tc.get("args") or {}
-                        if name == "update_focus":
-                            out["latest_focus"] = _unquote(args.get("focus", ""))[:160]
-                        elif name == "send_message":
-                            msg = _unquote(args.get("Message", ""))
-                            if msg:
-                                out["latest_output"] = msg[:600]
+                    tool_calls = obj.get("tool_calls") or []
+                    if tool_calls:
+                        out["tool_calls_count"] += len(tool_calls)
+                        last_tc = None
+                        for tc in tool_calls:
+                            name = (tc.get("name") or "").strip()
+                            args = tc.get("args") or {}
+                            if name == "update_focus":
+                                out["latest_focus"] = _unquote(args.get("focus", ""))[:160]
+                            elif name == "send_message":
+                                msg = _unquote(args.get("Message", ""))
+                                if msg:
+                                    out["latest_output"] = msg[:600]
+                            if name and name != "update_focus":
+                                last_tc = (name, args)
+                        if last_tc is None:
+                            tc0 = tool_calls[-1]
+                            last_tc = ((tc0.get("name") or "").strip(), tc0.get("args") or {})
+                        out["active_tool"] = last_tc[0]
+                        out["active_tool_summary"] = _summarize_agy_tool_call(last_tc[0], last_tc[1])
+                    else:
+                        out["active_tool"] = ""
+                        out["active_tool_summary"] = ""
+        if not out["started_at"]:
+            out["started_at"] = mtime_iso
+        out["usage"] = {
+            "input_tokens": total_in,
+            "cache_read_tokens": total_cache,
+            "output_tokens": total_out,
+        }
         if len(_SUBAGENT_TAIL_CACHE) > 256:
             _SUBAGENT_TAIL_CACHE.clear()
         _SUBAGENT_TAIL_CACHE[cache_key] = out
@@ -408,7 +601,244 @@ def _read_subagent_tail(tpath: Path, max_bytes: int = 80_000) -> dict[str, Any]:
     return out
 
 
-def get_subagent_detail(subagent_id: str) -> dict[str, Any]:
+def _get_dsh_telemetry_dir(telemetry_dir: Path | None = None) -> Path:
+    if telemetry_dir is not None:
+        return Path(telemetry_dir)
+    override = os.environ.get("DSH_TELEMETRY_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return APP_DATA_DIR / "review-pane-data"
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _parse_iso_epoch(ts: str) -> float | None:
+    norm = _normalize_timestamp(ts)
+    if not norm:
+        return None
+    try:
+        iso = norm[:-1] + "+00:00" if norm.endswith("Z") else norm
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def dsh_telemetry_fingerprint(telemetry_dir: Path | None = None) -> tuple[tuple[str, int, int], ...]:
+    tdir = _get_dsh_telemetry_dir(telemetry_dir)
+    try:
+        if not tdir.is_dir():
+            return ()
+        entries: list[tuple[str, int, int]] = []
+        for fpath in tdir.glob("dsh_subagents_*.json"):
+            try:
+                st = fpath.stat()
+                entries.append((fpath.name, st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+        entries.sort()
+        return tuple(entries)
+    except OSError:
+        return ()
+
+
+def _iter_live_dsh_payloads(
+    telemetry_dir: Path | None = None,
+    *,
+    prune_dead: bool = True,
+) -> list[dict[str, Any]]:
+    tdir = _get_dsh_telemetry_dir(telemetry_dir)
+    if not tdir.is_dir():
+        return []
+    now = time.time()
+    payloads: list[dict[str, Any]] = []
+    for fpath in sorted(tdir.glob("dsh_subagents_*.json")):
+        try:
+            raw = fpath.read_text(encoding="utf-8", errors="ignore")
+            payload = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        try:
+            pid = int(payload.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        if not _is_pid_alive(pid):
+            if prune_dead:
+                try:
+                    fpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            continue
+        updated_epoch = _parse_iso_epoch(str(payload.get("updated_at") or ""))
+        if updated_epoch is not None and (now - updated_epoch) > _DSH_MAX_STALE_SEC:
+            continue
+        payloads.append(payload)
+    return payloads
+
+
+def list_running_dsh_subagents(telemetry_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Read live dsh-mcp-server telemetry files and return normalized running DSH subagents."""
+    result: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for payload in _iter_live_dsh_payloads(telemetry_dir=telemetry_dir, prune_dead=True):
+        default_model = str(payload.get("model") or "").strip()
+        default_effort = str(payload.get("reasoning_effort") or "").strip()
+        default_updated = str(payload.get("updated_at") or "").strip()
+        for s in payload.get("sessions") or []:
+            if not isinstance(s, dict):
+                continue
+            if str(s.get("status") or "").lower() != "running":
+                continue
+            sid = str(s.get("session_id") or "").strip()
+            if not sid:
+                continue
+            full_id = f"dsh:{sid}"
+            if full_id in seen_ids:
+                continue
+            seen_ids.add(full_id)
+            active_tool = str(s.get("active_tool") or "").strip()
+            active_tool_summary = str(s.get("active_tool_summary") or "").strip()
+            latest_focus = (
+                f"{active_tool}: {active_tool_summary}"
+                if (active_tool and active_tool_summary)
+                else active_tool
+            )
+            raw_usage = s.get("usage") if isinstance(s.get("usage"), dict) else {}
+            usage = {
+                "input_tokens": int(raw_usage.get("inputTokens") or raw_usage.get("input_tokens") or 0),
+                "output_tokens": int(raw_usage.get("outputTokens") or raw_usage.get("output_tokens") or 0),
+                "cache_read_tokens": int(
+                    raw_usage.get("cacheReadTokens") or raw_usage.get("cache_read_tokens") or 0
+                ),
+            }
+            latest_output = str(s.get("latest_output") or "")[:600]
+            prompt_preview = _clean_prompt_preview(str(s.get("prompt_preview") or ""), max_len=160)
+            result.append(
+                {
+                    "id": full_id,
+                    "source": "dsh",
+                    "role": str(s.get("role") or "").strip() or f"DeepSeek {sid[-8:]}",
+                    "type_name": "dsh",
+                    "model": str(s.get("model") or default_model).strip(),
+                    "reasoning_effort": str(s.get("reasoning_effort") or default_effort).strip(),
+                    "prompt": prompt_preview,
+                    "prompt_preview": prompt_preview,
+                    "cwd": str(s.get("cwd") or "").strip(),
+                    "run_state": "RUN_STATE_RUNNING",
+                    "update_time": _normalize_timestamp(str(s.get("updated_at") or default_updated)),
+                    "started_at": _normalize_timestamp(str(s.get("started_at") or "")),
+                    "elapsed_ms": int(s.get("elapsed_ms") or 0),
+                    "step_index": -1,
+                    "steps_count": int(s.get("steps") or 0),
+                    "tool_calls_count": int(s.get("tool_calls_count") or 0),
+                    "active_tool": active_tool,
+                    "active_tool_summary": active_tool_summary,
+                    "latest_focus": latest_focus,
+                    "latest_output": latest_output,
+                    "last_error": "",
+                    "usage": usage,
+                    "has_transcript": bool(s.get("recent_events") or latest_output),
+                }
+            )
+    result.sort(key=lambda item: item.get("update_time") or "", reverse=True)
+    return result
+
+
+def get_dsh_subagent_detail(
+    subagent_id: str,
+    telemetry_dir: Path | None = None,
+) -> dict[str, Any]:
+    target_sid = subagent_id[4:] if subagent_id.startswith("dsh:") else subagent_id
+    for payload in _iter_live_dsh_payloads(telemetry_dir=telemetry_dir, prune_dead=False):
+        default_model = str(payload.get("model") or "").strip()
+        default_effort = str(payload.get("reasoning_effort") or "").strip()
+        default_updated = str(payload.get("updated_at") or "").strip()
+        for s in payload.get("sessions") or []:
+            if not isinstance(s, dict):
+                continue
+            if str(s.get("session_id") or "").strip() != target_sid:
+                continue
+            status = str(s.get("status") or "").lower()
+            meta = {
+                "id": f"dsh:{target_sid}",
+                "title": str(s.get("role") or "").strip() or f"DeepSeek {target_sid[-8:]}",
+                "run_state": "RUN_STATE_RUNNING" if status == "running" else "RUN_STATE_IDLE",
+                "update_time": _normalize_timestamp(str(s.get("updated_at") or default_updated)),
+                "project_id": "",
+                "transcript_bytes": 0,
+                "source": "dsh",
+                "model": str(s.get("model") or default_model).strip(),
+                "reasoning_effort": str(s.get("reasoning_effort") or default_effort).strip(),
+                "cwd": str(s.get("cwd") or "").strip(),
+            }
+            events: list[dict[str, Any]] = []
+            for ev in s.get("recent_events") or []:
+                if not isinstance(ev, dict):
+                    continue
+                tools = [str(t) for t in (ev.get("tools") or []) if t]
+                text = str(ev.get("text") or "").strip()
+                if not text and tools:
+                    text = f"调用工具: {', '.join(tools)}"
+                events.append(
+                    {
+                        "step": int(ev.get("step") or 0),
+                        "time": _normalize_timestamp(str(ev.get("time") or "")),
+                        "kind": str(ev.get("kind") or "agent"),
+                        "tools": tools,
+                        "text": text[:1200],
+                    }
+                )
+            if not events and s.get("latest_output"):
+                events.append(
+                    {
+                        "step": int(s.get("steps") or 0),
+                        "time": meta["update_time"],
+                        "kind": "agent",
+                        "tools": [],
+                        "text": str(s.get("latest_output") or "")[:1200],
+                    }
+                )
+            return {
+                "meta": meta,
+                "events": events[-30:],
+            }
+    return {
+        "meta": {
+            "id": subagent_id,
+            "title": f"DeepSeek {target_sid[-8:]}" if target_sid else "DeepSeek Subagent",
+            "run_state": "RUN_STATE_IDLE",
+            "update_time": "",
+            "project_id": "",
+            "transcript_bytes": 0,
+            "source": "dsh",
+        },
+        "events": [],
+    }
+
+
+def get_subagent_detail(
+    subagent_id: str,
+    telemetry_dir: Path | None = None,
+) -> dict[str, Any]:
+    if subagent_id.startswith("dsh:"):
+        return get_dsh_subagent_detail(subagent_id, telemetry_dir=telemetry_dir)
+
     tpath = get_transcript_path(subagent_id)
     meta = get_session_meta(subagent_id)
     events: list[dict[str, Any]] = []
@@ -428,18 +858,28 @@ def get_subagent_detail(subagent_id: str) -> dict[str, Any]:
                         continue
                     t = obj.get("type")
                     step = obj.get("step_index", 0)
-                    ts = obj.get("created_at", "")
+                    ts = _normalize_timestamp(obj.get("created_at", ""))
                     if t == "PLANNER_RESPONSE":
                         txt = (obj.get("content") or "").strip()
-                        tools = [tc.get("name", "") for tc in (obj.get("tool_calls") or [])]
+                        tool_calls = obj.get("tool_calls") or []
+                        tools = [tc.get("name", "") for tc in tool_calls if tc.get("name")]
                         if txt or tools:
+                            if not txt and tool_calls:
+                                summaries = []
+                                for tc in tool_calls:
+                                    tname = (tc.get("name") or "").strip()
+                                    tsum = _summarize_agy_tool_call(tname, tc.get("args") or {})
+                                    summaries.append(f"{tname}: {tsum}" if tsum else tname)
+                                fallback_txt = " | ".join(summaries)
+                            else:
+                                fallback_txt = f"调用工具: {', '.join(tools)}"
                             events.append(
                                 {
                                     "step": step,
                                     "time": ts,
-                                    "kind": "agent",
+                                    "kind": "tool" if (tools and not txt) else "agent",
                                     "tools": tools,
-                                    "text": txt[:1200] if txt else f"调用工具: {', '.join(tools)}",
+                                    "text": txt[:1200] if txt else fallback_txt[:1200],
                                 }
                             )
                     elif t == "ERROR_MESSAGE":
@@ -469,4 +909,8 @@ def _unquote(val: Any) -> str:
             return str(json.loads(s))
         except Exception:
             return s[1:-1]
+    # Compact transcript.jsonl may truncate long JSON-encoded string args without the closing quote
+    if s.startswith('"'):
+        s = s[1:]
+        s = s.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"').replace("\\\\", "\\")
     return s

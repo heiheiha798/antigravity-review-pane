@@ -374,6 +374,21 @@ select option {
 .pill-warn { background: var(--warn-bg); color: var(--warn-fg); }
 .pill-info { background: var(--info-bg); color: var(--info-fg); }
 .pill-muted { background: var(--bg-3); color: var(--fg-2); }
+.pill-dsh { background: rgba(168, 85, 247, 0.16); color: #c084fc; }
+.pill-model {
+  background: var(--bg-3);
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+}
+.pill-reasoning {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
 
 .count-chip {
   font-size: 10.5px;
@@ -462,6 +477,29 @@ select option {
 }
 .card.card-info {
   border-left: 3px solid var(--info-fg);
+}
+.card.card-dsh {
+  border-left: 3px solid #a855f7;
+}
+
+.subagent-activity {
+  color: var(--fg-1);
+  font-size: 11.5px;
+}
+.subagent-activity code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  background: var(--bg-3);
+  color: var(--info-fg);
+  padding: 0 4px;
+  border-radius: 4px;
+}
+.subagent-prompt {
+  color: var(--fg-3);
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .card-top {

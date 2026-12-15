@@ -10,10 +10,12 @@ from typing import Any, Callable
 
 from server.colab_info import COLAB_KEEPALIVE, COLAB_POLLER, get_live_colab_sessions, stop_colab_session
 from server.conversations import (
+    dsh_telemetry_fingerprint,
     get_session_meta,
     get_subagent_detail,
     get_transcript_path,
     list_running_child_subagents,
+    list_running_dsh_subagents,
     list_sessions,
 )
 from server.git_info import (
@@ -24,6 +26,7 @@ from server.git_info import (
     get_git_status,
 )
 from server.github_info import get_cached_github_data, get_github_data
+from server.pr_state import PRStateTracker
 from server.state import ReviewStateStore
 from server.transcript import TranscriptTailer
 
@@ -46,8 +49,24 @@ _DATA_DIR = os.environ.get(
 )
 STORE = ReviewStateStore(_DATA_DIR)
 TAILER = TranscriptTailer()
+PR_STATE_TRACKER = PRStateTracker(store=STORE)
+_LAST_INGESTED_GH_TS: dict[str, str] = {}
 _PERF_LOCK = threading.Lock()
 _PERF_LOG_PATH = STORE.data_dir / "rpc_perf.log"
+
+
+def _feed_pr_state_from_github(gh_data: dict[str, Any] | None) -> None:
+    if not isinstance(gh_data, dict) or not gh_data.get("ok"):
+        return
+    slug = str(gh_data.get("repo_slug") or "").strip()
+    fetched_at = str(gh_data.get("fetched_at") or "").strip()
+    if not slug:
+        return
+    if fetched_at and _LAST_INGESTED_GH_TS.get(slug) == fetched_at:
+        return
+    PR_STATE_TRACKER.ingest_github_snapshot(gh_data)
+    if fetched_at:
+        _LAST_INGESTED_GH_TS[slug] = fetched_at
 
 
 def log_perf(event: str, ms: float, extra: str = "") -> None:
@@ -136,10 +155,16 @@ def build_local_snapshot(
     )
 
     session_meta = get_session_meta(active_sid) if active_sid else {}
-    running_subagents = (
+    agy_subagents = (
         list_running_child_subagents(active_sid, limit=20)
         if active_sid
         else []
+    )
+    dsh_subagents = list_running_dsh_subagents()
+    running_subagents = sorted(
+        [*agy_subagents, *dsh_subagents],
+        key=lambda s: s.get("update_time") or "",
+        reverse=True,
     )
     git_data = get_git_status(active_repo) if active_repo else {"ok": False, "files": [], "recent_commits": []}
     live_colab = get_live_colab_sessions(
@@ -147,6 +172,8 @@ def build_local_snapshot(
         on_cli_ready=lambda: ENGINE.trigger_refresh(),
     )
     gh_cached, gh_stale = get_cached_github_data(active_repo, store=STORE) if active_repo else (None, True)
+    if gh_cached is not None:
+        _feed_pr_state_from_github(gh_cached)
     watermark = STORE.get_watermark(active_sid) if active_sid else None
 
     wm_step = watermark["last_reviewed_step"] if watermark else -1
@@ -240,6 +267,24 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
         "gh": (snap.get("github_cached") or {}).get("fetched_at"),
         "wm": snap.get("watermark"),
         "counts": snap.get("counts"),
+        "subs": [
+            (
+                s.get("id"),
+                s.get("source"),
+                s.get("role"),
+                s.get("steps_count"),
+                s.get("tool_calls_count"),
+                s.get("active_tool"),
+                s.get("active_tool_summary"),
+                s.get("latest_focus"),
+                s.get("update_time"),
+                len(s.get("latest_output") or ""),
+                (s.get("usage") or {}).get("cache_read_tokens"),
+                (s.get("usage") or {}).get("input_tokens"),
+            )
+            for s in (snap.get("subagents") or [])
+        ],
+        "dsh_fp": dsh_telemetry_fingerprint(),
         "sess_n": [(s.get("id"), s.get("run_state"), s.get("title")) for s in (snap.get("sessions") or [])[:8]],
     }
     raw = json.dumps(sig, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -253,8 +298,11 @@ class BackgroundSnapshotEngine:
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._active_targets: dict[tuple[str, str, int], float] = {("", "", 6): time.monotonic()}
-        # key -> (snap_dict, rev, fingerprint, preencoded_json_bytes, unchanged_json_bytes, transcript_mtime_ns)
-        self._hot: dict[tuple[str, str, int], tuple[dict[str, Any], int, str, bytes, bytes, int]] = {}
+        # key -> (snap_dict, rev, fingerprint, preencoded_json_bytes, unchanged_json_bytes, transcript_mtime_ns, dsh_fp)
+        self._hot: dict[
+            tuple[str, str, int],
+            tuple[dict[str, Any], int, str, bytes, bytes, int, tuple[tuple[str, int, int], ...]],
+        ] = {}
         self._rev_counter = 0
         self._gh_inflight: set[str] = set()
         self._last_disk_save: dict[str, float] = {}
@@ -270,6 +318,7 @@ class BackgroundSnapshotEngine:
     def stop(self) -> None:
         COLAB_KEEPALIVE.stop()
         COLAB_POLLER.stop()
+        PR_STATE_TRACKER.stop()
         self._started = False
 
     def _cache_key_str(self, key: tuple[str, str, int]) -> str:
@@ -302,6 +351,7 @@ class BackgroundSnapshotEngine:
         fp = _snapshot_fingerprint(snap)
         resolved_sid = snap.get("active_session_id") or ""
         _, t_mtime_ns = self._transcript_stat(resolved_sid)
+        dsh_fp = dsh_telemetry_fingerprint()
         changed = False
         with self._lock:
             prev = self._hot.get(key)
@@ -317,7 +367,7 @@ class BackgroundSnapshotEngine:
                 snap["revision"] = rev
                 encoded = json.dumps(snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 unchanged_bytes = f'{{"unchanged":true,"revision":{rev}}}'.encode("ascii")
-            entry = (snap, rev, fp, encoded, unchanged_bytes, t_mtime_ns)
+            entry = (snap, rev, fp, encoded, unchanged_bytes, t_mtime_ns, dsh_fp)
             self._hot[key] = entry
             resolved_repo = snap.get("active_repo_path") or ""
             for alias in (
@@ -358,7 +408,8 @@ class BackgroundSnapshotEngine:
 
         def _worker() -> None:
             try:
-                get_github_data(repo_path=repo_path, force=True, store=STORE)
+                data = get_github_data(repo_path=repo_path, force=True, store=STORE)
+                _feed_pr_state_from_github(data)
                 self._wake.set()
             finally:
                 with self._lock:
@@ -392,25 +443,28 @@ class BackgroundSnapshotEngine:
             hot = self._hot.get(key)
 
         if hot is not None:
-            snap, rev, _, encoded, unchanged_bytes, cached_mtime_ns = hot
-            # Instant stat check (~0.005ms): if transcript.jsonl was written on disk,
+            snap, rev, _, encoded, unchanged_bytes, cached_mtime_ns, cached_dsh_fp = hot
+            # Instant stat check (~0.005ms): if transcript.jsonl or DSH telemetry was written on disk,
             # perform an immediate sub-millisecond incremental refresh instead of waiting for _loop().
             active_sid = snap.get("active_session_id") or key[0]
-            if active_sid:
+            needs_refresh = dsh_telemetry_fingerprint() != cached_dsh_fp
+            if not needs_refresh and active_sid:
                 cur_size, cur_mtime_ns = self._transcript_stat(active_sid)
                 cached_size = (snap.get("transcript") or {}).get("file_size", 0)
                 if cur_size != cached_size or cur_mtime_ns != cached_mtime_ns:
-                    fresh = build_local_snapshot(
-                        session_id=key[0] or None,
-                        repo_path=key[1] or None,
-                        tail_mb=key[2],
-                    )
-                    fresh, encoded = self._store_hot(key, fresh, persist=True)
-                    if fresh.get("github_stale") and fresh.get("active_repo_path"):
-                        self.trigger_github_refresh(fresh["active_repo_path"])
-                    if last_revision is not None and int(last_revision) == fresh.get("revision"):
-                        return f'{{"unchanged":true,"revision":{fresh["revision"]}}}'.encode("ascii")
-                    return encoded
+                    needs_refresh = True
+            if needs_refresh:
+                fresh = build_local_snapshot(
+                    session_id=key[0] or None,
+                    repo_path=key[1] or None,
+                    tail_mb=key[2],
+                )
+                fresh, encoded = self._store_hot(key, fresh, persist=True)
+                if fresh.get("github_stale") and fresh.get("active_repo_path"):
+                    self.trigger_github_refresh(fresh["active_repo_path"])
+                if last_revision is not None and int(last_revision) == fresh.get("revision"):
+                    return f'{{"unchanged":true,"revision":{fresh["revision"]}}}'.encode("ascii")
+                return encoded
             if last_revision is not None and int(last_revision) == rev:
                 return unchanged_bytes
             if snap.get("github_stale") and snap.get("active_repo_path"):
@@ -520,6 +574,7 @@ def _action_github(args: dict[str, Any]) -> dict[str, Any]:
             "errors": [],
         }
     data = get_github_data(repo_path=repo, force=True, store=STORE)
+    _feed_pr_state_from_github(data)
     ENGINE.trigger_refresh()
     return data
 

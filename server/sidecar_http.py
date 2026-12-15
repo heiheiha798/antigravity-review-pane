@@ -11,7 +11,13 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from server import __version__
-from server.engine import ACTIONS, ENGINE, ROOT_DIR, log_perf
+from server.engine import ACTIONS, ENGINE, PR_STATE_TRACKER, ROOT_DIR, log_perf
+from server.pr_state import (
+    DEFAULT_WAIT_TIMEOUT_SEC,
+    MAX_WAIT_TIMEOUT_SEC,
+    PRStateTracker,
+    VALID_PR_STATES,
+)
 
 
 APP_DATA_DIR = Path(
@@ -21,8 +27,79 @@ APP_DATA_DIR = Path(
     )
 ).expanduser()
 
+DEFAULT_SIDECAR_URL_FILE = Path.home() / ".gemini" / "antigravity" / "review-pane-data" / "sidecar_url.txt"
 PRELOAD_JS_PATH = APP_DATA_DIR / "lib" / "node_modules" / "sidecar_sdk" / "preload.js"
 SIDECAR_HTML_PATH = ROOT_DIR / "dist" / "sidecar.html"
+
+
+def get_sidecar_url_file() -> Path:
+    override = os.environ.get("REVIEW_PANE_SIDECAR_URL_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return DEFAULT_SIDECAR_URL_FILE
+
+
+def write_sidecar_url_file(url: str, path: Path | None = None) -> Path:
+    target = path or get_sidecar_url_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(url.strip() + "\n")
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.chmod(str(tmp), 0o600)
+    os.replace(str(tmp), str(target))
+    return target
+
+
+def _parse_pr_numbers_param(raw_values: list[str] | None) -> list[int] | None:
+    if not raw_values:
+        return None
+    nums: list[int] = []
+    for raw in raw_values:
+        for tok in raw.split(","):
+            s = tok.strip()
+            if not s:
+                continue
+            try:
+                val = int(s)
+            except ValueError as exc:
+                raise ValueError(f"Invalid pr number: {s!r}") from exc
+            if val <= 0:
+                raise ValueError(f"PR number must be positive: {val}")
+            nums.append(val)
+    return sorted(set(nums)) if nums else None
+
+
+def _parse_target_states_param(raw_values: list[str] | None) -> list[str] | None:
+    if not raw_values:
+        return None
+    states: list[str] = []
+    for raw in raw_values:
+        for tok in raw.split(","):
+            s = tok.strip().lower()
+            if not s:
+                continue
+            if s not in VALID_PR_STATES:
+                raise ValueError(
+                    f"Unknown target state: {s!r}. Valid states: {', '.join(sorted(VALID_PR_STATES))}"
+                )
+            states.append(s)
+    return states or None
+
+
+def _parse_truthy(val: str | None) -> bool:
+    return (val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+class _SidecarHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
 
 _PRELOAD_BYTES: bytes | None = None
 _HTML_CACHE: tuple[int, bytes] | None = None
@@ -75,7 +152,13 @@ def _exec_agentapi(args: list[str], project_id: str | None = None) -> dict[str, 
     return json.loads(out) if out else {}
 
 
-def create_sidecar_server(port: int = 0, ui_token: str = "") -> ThreadingHTTPServer:
+def create_sidecar_server(
+    port: int = 0,
+    ui_token: str = "",
+    pr_tracker: PRStateTracker | None = None,
+) -> ThreadingHTTPServer:
+    tracker = pr_tracker if pr_tracker is not None else PR_STATE_TRACKER
+
     class SidecarHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -120,6 +203,66 @@ def create_sidecar_server(port: int = 0, ui_token: str = "") -> ThreadingHTTPSer
                 return
             if parsed.path == "/preload.js":
                 self._send_bytes(200, "application/javascript; charset=utf-8", _get_preload_bytes())
+                return
+            if parsed.path == "/api/prs/state":
+                t0 = time.perf_counter()
+                qs = parse_qs(parsed.query)
+                repo = (qs.get("repo", [""])[0] or "").strip() or None
+                refresh = _parse_truthy(qs.get("refresh", [""])[0])
+                try:
+                    pr_nums = _parse_pr_numbers_param(qs.get("pr"))
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                try:
+                    if refresh:
+                        if repo:
+                            tracker.refresh_repo(repo, pr_numbers=pr_nums, force=True)
+                        else:
+                            for known_repo in tracker.known_repos():
+                                tracker.refresh_repo(known_repo, pr_numbers=pr_nums, force=True)
+                    result = tracker.get_state(repo=repo, pr_numbers=pr_nums)
+                    self._send_json(200, result)
+                    log_perf("api/prs_state", (time.perf_counter() - t0) * 1000, f"count={result['count']}")
+                except Exception as exc:
+                    sys.stderr.write(f"[review-pane-sidecar] GET /api/prs/state error: {exc}\n")
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+            if parsed.path == "/api/prs/wait":
+                t0 = time.perf_counter()
+                qs = parse_qs(parsed.query)
+                repo = (qs.get("repo", [""])[0] or "").strip() or None
+                try:
+                    pr_nums = _parse_pr_numbers_param(qs.get("pr"))
+                    target_states = _parse_target_states_param(qs.get("target_states"))
+                    since_raw = (qs.get("since_version", [""])[0] or "").strip()
+                    since_version = int(since_raw) if since_raw else None
+                    timeout_raw = (qs.get("timeout", [""])[0] or "").strip()
+                    timeout_sec = (
+                        max(0.0, min(float(timeout_raw), MAX_WAIT_TIMEOUT_SEC))
+                        if timeout_raw
+                        else DEFAULT_WAIT_TIMEOUT_SEC
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                try:
+                    result = tracker.wait_for_transition(
+                        repo=repo,
+                        pr_numbers=pr_nums,
+                        since_version=since_version,
+                        target_states=target_states,
+                        timeout_sec=timeout_sec,
+                    )
+                    self._send_json(200, result)
+                    log_perf(
+                        "api/prs_wait",
+                        (time.perf_counter() - t0) * 1000,
+                        f"changed={result['changed']} v={result['version']}",
+                    )
+                except Exception as exc:
+                    sys.stderr.write(f"[review-pane-sidecar] GET /api/prs/wait error: {exc}\n")
+                    self._send_json(500, {"ok": False, "error": str(exc)})
                 return
             if parsed.path in ("/", "/index.html"):
                 t0 = time.perf_counter()
@@ -204,7 +347,7 @@ def create_sidecar_server(port: int = 0, ui_token: str = "") -> ThreadingHTTPSer
                 sys.stderr.write(f"[review-pane-sidecar] POST {parsed.path} error: {exc}\n")
                 self._send_json(500, {"error": str(exc)})
 
-    return ThreadingHTTPServer(("127.0.0.1", port), SidecarHandler)
+    return _SidecarHTTPServer(("127.0.0.1", port), SidecarHandler)
 
 
 def run_sidecar_server() -> None:
@@ -220,6 +363,11 @@ def run_sidecar_server() -> None:
 
     httpd = create_sidecar_server(port=port, ui_token=ui_token)
     actual_port = httpd.server_address[1]
+    listen_url = f"http://127.0.0.1:{actual_port}"
+    try:
+        write_sidecar_url_file(listen_url)
+    except Exception as exc:
+        sys.stderr.write(f"[review-pane-sidecar] failed to write sidecar_url.txt: {exc}\n")
     print(f"[sidecar] listening on 127.0.0.1:{actual_port}", flush=True)
     try:
         httpd.serve_forever()
