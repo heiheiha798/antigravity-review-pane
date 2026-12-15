@@ -711,6 +711,9 @@ function renderHeaderBadges(): void {
   const failingPrs = ghSummary.failing_prs || 0;
   const failingRuns = ghSummary.failing_runs || 0;
   const liveColab = counts.live_colab_sessions || 0;
+  const occupiedColab =
+    counts.occupied_colab_sessions ??
+    (snap.colab_live?.active_sessions || []).filter((s: any) => isColabSessionOccupied(s)).length;
   const heldLocalGpus = counts.held_local_gpus || 0;
   const leasedLocalGpus = counts.leased_local_gpus || 0;
   const pendingReholdLocalGpus = counts.pending_rehold_local_gpus || 0;
@@ -752,7 +755,11 @@ function renderHeaderBadges(): void {
   setBadge(
     'badge-colab',
     totalManagedGpus,
-    liveColab > 0 || colabPolling > 0 ? 'warn' : activeLocalGpus > 0 ? 'ok' : undefined,
+    occupiedColab > 0 || leasedLocalGpus > 0 || colabPolling > 0
+      ? 'warn'
+      : totalManagedGpus > 0
+        ? 'ok'
+        : undefined,
   );
 
   document.querySelectorAll<HTMLButtonElement>('#tab-bar .tab').forEach((btn) => {
@@ -1032,18 +1039,25 @@ function renderAttentionTab(): string {
     const colabCards = liveColabSessions.map((s: any) => {
       const stopping = state.colabStoppingSessions.has(s.name);
       const kaSess = kaSessions[s.name];
+      const occupied = isColabSessionOccupied(s);
+      const cardTone = occupied
+        ? 'card-warn card-leased'
+        : kaSess?.last_status === 'error'
+          ? 'card-err'
+          : 'card-ok';
       return `
-      <div class="card card-ok">
+      <div class="card ${cardTone}">
         <div class="card-top">
           <div class="card-title-wrap">
             <div class="card-title">Colab 实例：${esc(s.name)}</div>
             <div class="card-meta">
-              <span class="pill pill-ok">活跃</span>
+              ${renderColabStatusPill(s)}
               ${s.accelerator ? `<span class="pill pill-info">${esc(s.accelerator)}</span>` : ''}
               ${s.machine_shape === 'HIGH_MEM' ? '<span class="pill pill-muted">大内存</span>' : ''}
               ${kaState.enabled ? renderKeepaliveSessionPill(kaSess) : ''}
               ${s.created_at ? `<span>${relTime(s.created_at)}</span>` : ''}
             </div>
+            ${renderColabUsageDetailHtml(s)}
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
@@ -1899,6 +1913,59 @@ function formatKeepaliveInterval(sec?: number): string {
   return `${Math.round(s)}s`;
 }
 
+function isColabSessionOccupied(s: any): boolean {
+  return s?.usage_status === 'occupied' || Boolean(s?.in_use) || Boolean(s?.running);
+}
+
+function renderColabStatusPill(s: any): string {
+  if (isColabSessionOccupied(s)) {
+    const tip = String(s?.in_use_reason || s?.busy_detail || '').trim();
+    return `<span class="pill pill-warn"${tip ? ` title="${esc(tip)}"` : ''}><span class="pill-dot"></span>占用</span>`;
+  }
+  const usage = String(s?.usage_status || 'idle').toLowerCase();
+  if (usage === 'idle' || usage === 'active' || !usage) {
+    return '<span class="pill pill-ok"><span class="pill-dot"></span>空闲</span>';
+  }
+  if (usage === 'starting' || usage === 'connecting') {
+    return '<span class="pill pill-info"><span class="pill-dot"></span>启动中</span>';
+  }
+  return `<span class="pill pill-muted">${esc(usage)}</span>`;
+}
+
+function renderColabUsageDetailHtml(s: any): string {
+  if (!isColabSessionOccupied(s)) return '';
+  const holder = s?.lock_holder || {};
+  const detailLabel = String(s?.busy_detail || holder.command || s?.running || s?.in_use_reason || '').trim();
+  const subParts: string[] = [];
+  if (holder.pid) {
+    subParts.push(`PID ${holder.pid}`);
+  }
+  if (holder.started_at_iso) {
+    subParts.push(`已占用 ${formatHoldDuration(holder.started_at_iso)}`);
+  }
+  if (holder.worktree) {
+    const parts = String(holder.worktree).split(/[\\/]/).filter(Boolean);
+    const base = parts[parts.length - 1] || '';
+    if (base && base !== detailLabel) {
+      subParts.push(base);
+    }
+  }
+  if (typeof s?.gpu_memory_used_mib === 'number' && s.gpu_memory_used_mib > 0) {
+    const totalPart =
+      typeof s?.gpu_memory_total_mib === 'number' && s.gpu_memory_total_mib > 0
+        ? ` / ${formatGib(s.gpu_memory_total_mib)}`
+        : '';
+    subParts.push(`${formatGib(s.gpu_memory_used_mib)}${totalPart} GB`);
+  }
+  if (typeof s?.gpu_utilization === 'number') {
+    subParts.push(`${s.gpu_utilization}% 算力`);
+  }
+  return `
+    ${detailLabel ? `<div class="gpu-lease-label" title="${esc(detailLabel)}">${esc(detailLabel)}</div>` : ''}
+    ${subParts.length > 0 ? `<div class="card-meta"><span>${esc(subParts.join(' · '))}</span></div>` : ''}
+  `;
+}
+
 function renderKeepaliveSessionPill(kaSess: any): string {
   if (!kaSess || !kaSess.last_status) return '';
   if (kaSess.last_status === 'ok') {
@@ -2197,7 +2264,7 @@ function renderColabTab(): string {
             kaEnabled ? `保活中 · 每 ${formatKeepaliveInterval(kaInterval)}` : '已暂停'
           }</span>
           ${keepalive.total_pings > 0 ? `<span class="colab-keepalive-stat">累计 ${keepalive.total_pings} 次</span>` : ''}
-          ${kaEnabled && liveSessions.length === 0 ? '<span class="colab-keepalive-stat">等待活跃实例</span>' : ''}
+          ${kaEnabled && liveSessions.length === 0 ? '<span class="colab-keepalive-stat">等待可用实例</span>' : ''}
         </div>
         <div class="card-actions">
           <select id="colab-keepalive-interval" class="select-mini" title="保活间隔" ${state.colabKeepaliveSubmitting ? 'disabled' : ''}>
@@ -2227,10 +2294,23 @@ function renderColabTab(): string {
         : gpuCandidates[0] || '';
   const sessionInputVal = state.colabSessionName || (selectedGpu ? `colab-${selectedGpu.toLowerCase()}` : 'colab-gpu');
 
+  const occupiedColabCount =
+    typeof live.occupied_count === 'number'
+      ? live.occupied_count
+      : liveSessions.filter((s) => isColabSessionOccupied(s)).length;
+  const idleColabCount =
+    typeof live.idle_count === 'number'
+      ? live.idle_count
+      : Math.max(0, liveSessions.length - occupiedColabCount);
+  const colabSummaryHtml =
+    liveSessions.length > 0
+      ? `<div class="gpu-summary-line">占用 ${occupiedColabCount} 个 · 空闲 ${idleColabCount} 个（共 ${liveSessions.length} 个实例）</div>`
+      : '';
+
   const liveHtml =
     liveSessions.length === 0
       ? `<div class="empty-state">
-          <div>当前无活跃 Colab 实例（0 个有效会话）</div>
+          <div>当前无已连接 Colab 实例（0 个有效会话）</div>
           <div style="margin-top:4px;font-size:11px;color:var(--fg-3)">实时状态来源：<code>~/.config/colab-cli/sessions.json</code></div>
         </div>`
       : `<div class="card-list">${liveSessions
@@ -2238,6 +2318,12 @@ function renderColabTab(): string {
             const stopping = state.colabStoppingSessions.has(s.name);
             const kaSess = kaSessions[s.name];
             const kaPill = renderKeepaliveSessionPill(kaSess);
+            const occupied = isColabSessionOccupied(s);
+            const cardTone = occupied
+              ? 'card-warn card-leased'
+              : kaSess?.last_status === 'error'
+                ? 'card-err'
+                : 'card-ok';
             const kaMetaParts: string[] = [];
             if (kaSess?.last_ping_iso) {
               kaMetaParts.push(`上次保活 ${relTime(kaSess.last_ping_iso)}`);
@@ -2246,18 +2332,18 @@ function renderColabTab(): string {
               kaMetaParts.push(`已保活 ${kaSess.ping_count} 次`);
             }
             return `
-              <div class="card ${kaSess?.last_status === 'error' ? 'card-err' : 'card-ok'}">
+              <div class="card ${cardTone}">
                 <div class="card-top">
                   <div class="card-title-wrap">
                     <div class="card-title">${esc(s.name)}</div>
                     <div class="card-meta">
-                      <span class="pill pill-ok">活跃</span>
+                      ${renderColabStatusPill(s)}
                       ${s.accelerator ? `<span class="pill pill-info">${esc(s.accelerator)}</span>` : ''}
                       ${s.machine_shape === 'HIGH_MEM' ? '<span class="pill pill-muted">大内存</span>' : ''}
-                      ${s.running ? '<span class="pill pill-warn">任务运行中</span>' : ''}
                       ${kaPill}
                       ${s.created_at ? `<span>${relTime(s.created_at)}</span>` : ''}
                     </div>
+                    ${renderColabUsageDetailHtml(s)}
                     ${
                       kaMetaParts.length > 0
                         ? `<div class="card-meta"><span>${esc(kaMetaParts.join(' · '))}</span></div>`
@@ -2361,7 +2447,8 @@ function renderColabTab(): string {
     <hr class="gpu-section-divider" />
     <div class="section-head"><span class="section-title">Colab</span></div>
     ${keepaliveHtml}
-    <div class="section-head"><span class="section-title">当前活跃 Colab 实例（${liveSessions.length}）</span></div>
+    <div class="section-head"><span class="section-title">Colab 实例（${liveSessions.length}）</span></div>
+    ${colabSummaryHtml}
     ${liveHtml}
     <div class="section-head"><span class="section-title">GPU 轮询申请任务</span></div>
     ${pollerHtml}

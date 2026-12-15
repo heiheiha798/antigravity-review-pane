@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import errno
+import fcntl
 import json
 import os
 import re
@@ -15,6 +17,11 @@ from typing import Any, Callable
 COLAB_CONFIG_DIR = Path(
     os.environ.get("COLAB_CLI_CONFIG_DIR", str(Path.home() / ".config" / "colab-cli"))
 ).expanduser()
+
+DEFAULT_GPU_LOCK_DIR = "/tmp/loopserve_gpu_locks"
+COLAB_BUSY_MEM_THRESHOLD_MIB = 500
+COLAB_BUSY_UTIL_THRESHOLD = 5
+_ACTIVE_COLAB_STATUSES = frozenset({"active", "connected", "running", "ready", "online"})
 
 _DEFAULT_COLAB_CANDIDATES = (
     Path.home() / ".local" / "bin" / "colab",
@@ -236,6 +243,310 @@ def _normalize_running_field(raw_running: Any) -> str:
     return str(raw_running).strip()
 
 
+def _parse_optional_nonneg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(round(value)) if value >= 0 else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            num = float(s)
+            return int(round(num)) if num >= 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_gpu_telemetry(info: dict[str, Any]) -> dict[str, int | None]:
+    tel = info.get("gpu_telemetry") if isinstance(info.get("gpu_telemetry"), dict) else {}
+
+    def _pick(*keys: str) -> Any:
+        for k in keys:
+            if k in info and info[k] is not None:
+                return info[k]
+            if k in tel and tel[k] is not None:
+                return tel[k]
+        return None
+
+    mem_used = _parse_optional_nonneg_int(_pick("gpu_memory_used_mib", "memory_used_mib", "mem_used_mib"))
+    mem_total = _parse_optional_nonneg_int(_pick("gpu_memory_total_mib", "memory_total_mib", "mem_total_mib"))
+    gpu_util = _parse_optional_nonneg_int(_pick("gpu_utilization", "utilization_gpu", "gpu_util"))
+    raw_procs = _pick("active_processes", "gpu_processes")
+    if isinstance(raw_procs, (list, tuple)):
+        active_procs: int | None = len(raw_procs)
+    else:
+        active_procs = _parse_optional_nonneg_int(raw_procs)
+    return {
+        "gpu_memory_used_mib": mem_used,
+        "gpu_memory_total_mib": mem_total,
+        "gpu_utilization": gpu_util,
+        "active_processes": active_procs,
+    }
+
+
+def default_gpu_lock_dir(explicit: Path | str | None = None) -> Path:
+    if explicit is not None and str(explicit).strip():
+        return Path(explicit).expanduser()
+    env_dir = os.environ.get("LOOPSERVE_REMOTE_GPU_LOCK_DIR", "").strip()
+    return Path(env_dir or DEFAULT_GPU_LOCK_DIR).expanduser()
+
+
+def default_gpu_backends_config(explicit: Path | str | None = None) -> Path:
+    if explicit is not None and str(explicit).strip():
+        return Path(explicit).expanduser()
+    env_cfg = os.environ.get("LOOPSERVE_GPU_BACKENDS_CONFIG", "").strip()
+    if env_cfg:
+        return Path(env_cfg).expanduser()
+    return Path.home() / ".config" / "loopserve" / "gpu_backends.json"
+
+
+def _safe_lock_name(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
+
+
+def _load_colab_backend_session_map(config_path: Path | str | None = None) -> dict[str, str]:
+    """Return mapping of ``backend_name -> colab_session_name`` from remote_gpu.py config."""
+    builtin_a100_session = os.environ.get("LOOPSERVE_COLAB_SESSION", "bench-a100").strip() or "bench-a100"
+    mapping: dict[str, str] = {"a100": builtin_a100_session}
+    cfg_file = default_gpu_backends_config(config_path)
+    if not cfg_file.is_file():
+        return mapping
+    try:
+        data = json.loads(cfg_file.read_text(encoding="utf-8", errors="ignore") or "{}")
+    except Exception:
+        return mapping
+    if not isinstance(data, dict):
+        return mapping
+    raw_backends = data.get("backends")
+    if raw_backends is None:
+        raw_backends = {
+            k: v for k, v in data.items() if k != "default_backend" and isinstance(v, dict)
+        }
+    if not isinstance(raw_backends, dict):
+        return mapping
+    for bname, entry in raw_backends.items():
+        if not isinstance(entry, dict):
+            continue
+        name_str = str(bname).strip()
+        if not name_str:
+            continue
+        default_kind = "colab" if name_str == "a100" else "ssh"
+        kind = str(entry.get("kind") or default_kind).strip().lower()
+        if kind == "colab":
+            default_sess = builtin_a100_session if name_str == "a100" else name_str
+            sess = str(entry.get("session") or default_sess).strip() or default_sess
+            mapping[name_str] = sess
+        else:
+            mapping.pop(name_str, None)
+    return mapping
+
+
+def _read_lock_meta(meta_path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8", errors="ignore") or "{}")
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _probe_flock_lock(lock_dir: Path, lock_name: str) -> tuple[bool, dict[str, Any]]:
+    """Non-blocking flock probe (<1ms, zero SSH) returning ``(is_busy, meta)``."""
+    safe = _safe_lock_name(lock_name)
+    lock_path = lock_dir / f"{safe}.lock"
+    meta_path = lock_dir / f"{safe}.meta.json"
+    if not lock_path.is_file():
+        return False, {}
+    fd: int | None = None
+    try:
+        try:
+            fd = os.open(str(lock_path), os.O_RDWR)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                fd = os.open(str(lock_path), os.O_RDONLY)
+            else:
+                return False, {}
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                return True, _read_lock_meta(meta_path)
+            return False, {}
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False, {}
+    except OSError:
+        return False, {}
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _normalize_lock_holder(backend_name: str, meta: dict[str, Any]) -> dict[str, Any]:
+    raw_cmd = meta.get("command")
+    if isinstance(raw_cmd, (list, tuple)):
+        cmd_str = " ".join(str(x) for x in raw_cmd if x is not None).strip()
+    elif raw_cmd:
+        cmd_str = str(raw_cmd).strip()
+    else:
+        cmd_str = ""
+    raw_pid = meta.get("pid")
+    pid_val: int | None = None
+    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+        pid_val = raw_pid
+    elif isinstance(raw_pid, str) and raw_pid.strip().isdigit():
+        pid_val = int(raw_pid.strip())
+    started_at = meta.get("started_at")
+    started_at_f: float | None = (
+        float(started_at)
+        if isinstance(started_at, (int, float)) and not isinstance(started_at, bool) and started_at > 0
+        else None
+    )
+    started_at_iso = str(meta.get("started_at_iso") or "").strip()
+    if not started_at_iso and started_at_f is not None:
+        try:
+            started_at_iso = datetime.fromtimestamp(started_at_f).astimezone().isoformat(timespec="seconds")
+        except Exception:
+            started_at_iso = ""
+    return {
+        "backend": str(meta.get("backend") or backend_name).strip() or backend_name,
+        "pid": pid_val,
+        "command": cmd_str,
+        "worktree": str(meta.get("worktree") or "").strip(),
+        "started_at": started_at_f,
+        "started_at_iso": started_at_iso,
+    }
+
+
+def _probe_colab_session_lock(
+    session_name: str,
+    *,
+    lock_dir: Path,
+    backend_session_map: dict[str, str],
+) -> dict[str, Any] | None:
+    """Check if any live remote_gpu flock targets ``session_name``."""
+    if not session_name or not lock_dir.is_dir():
+        return None
+    candidates: list[str] = []
+    for bname, mapped_sess in backend_session_map.items():
+        if mapped_sess == session_name and bname not in candidates:
+            candidates.append(bname)
+    if session_name not in candidates:
+        candidates.append(session_name)
+
+    for cand in candidates:
+        is_busy, meta = _probe_flock_lock(lock_dir, cand)
+        if is_busy:
+            return _normalize_lock_holder(cand, meta)
+
+    try:
+        for meta_path in lock_dir.glob("*.meta.json"):
+            meta = _read_lock_meta(meta_path)
+            if str(meta.get("session") or "").strip() != session_name:
+                continue
+            lock_stem = meta_path.name[: -len(".meta.json")]
+            if lock_stem in candidates:
+                continue
+            is_busy, live_meta = _probe_flock_lock(lock_dir, lock_stem)
+            if is_busy:
+                return _normalize_lock_holder(lock_stem, live_meta or meta)
+    except OSError:
+        pass
+    return None
+
+
+def _enrich_session_usage(
+    sess: dict[str, Any],
+    *,
+    lock_dir: Path | None,
+    backend_session_map: dict[str, str],
+) -> dict[str, Any]:
+    """Attach live occupancy fields (usage_status, in_use, in_use_reason, busy_detail, lock_holder)."""
+    enriched = dict(sess)
+    name = str(enriched.get("name") or "").strip()
+    raw_status = str(enriched.get("status") or "active").strip().lower() or "active"
+    is_connected = raw_status in _ACTIVE_COLAB_STATUSES
+
+    lock_holder = (
+        _probe_colab_session_lock(
+            name,
+            lock_dir=lock_dir,
+            backend_session_map=backend_session_map,
+        )
+        if lock_dir is not None and name
+        else None
+    )
+    running_text = str(enriched.get("running") or "").strip()
+    mem_used = enriched.get("gpu_memory_used_mib")
+    mem_total = enriched.get("gpu_memory_total_mib")
+    gpu_util = enriched.get("gpu_utilization")
+    active_procs = enriched.get("active_processes")
+
+    in_use = False
+    reasons: list[str] = []
+    busy_detail = ""
+
+    if lock_holder is not None:
+        in_use = True
+        backend = lock_holder.get("backend") or name
+        pid = lock_holder.get("pid")
+        reasons.append(f"remote_gpu lock ({backend}, pid {pid})" if pid else f"remote_gpu lock ({backend})")
+        if lock_holder.get("command"):
+            busy_detail = str(lock_holder["command"])[:140]
+        elif lock_holder.get("worktree"):
+            busy_detail = Path(str(lock_holder["worktree"])).name
+        else:
+            busy_detail = f"remote_gpu ({backend})"
+
+    if running_text:
+        in_use = True
+        reasons.append(f"colab running: {running_text[:80]}")
+        if not busy_detail:
+            busy_detail = running_text[:140]
+
+    if isinstance(active_procs, int) and active_procs > 0:
+        in_use = True
+        reasons.append(f"GPU {active_procs} active process" + ("" if active_procs == 1 else "es"))
+        if not busy_detail:
+            busy_detail = f"GPU {active_procs} 个活动进程"
+
+    if isinstance(mem_used, (int, float)) and mem_used > COLAB_BUSY_MEM_THRESHOLD_MIB:
+        in_use = True
+        gib = mem_used / 1024.0
+        reasons.append(f"GPU {gib:.1f} GiB used")
+        if not busy_detail:
+            if isinstance(mem_total, (int, float)) and mem_total > 0:
+                busy_detail = f"显存 {gib:.1f} / {mem_total / 1024.0:.1f} GB"
+            else:
+                busy_detail = f"显存 {gib:.1f} GB 使用中"
+
+    if isinstance(gpu_util, (int, float)) and gpu_util > COLAB_BUSY_UTIL_THRESHOLD:
+        in_use = True
+        reasons.append(f"GPU {int(round(gpu_util))}% util")
+        if not busy_detail:
+            busy_detail = f"GPU 算力 {int(round(gpu_util))}%"
+
+    if is_connected:
+        usage_status = "occupied" if in_use else "idle"
+    else:
+        usage_status = raw_status
+
+    effective_in_use = bool(in_use and is_connected)
+    enriched["usage_status"] = usage_status
+    enriched["in_use"] = effective_in_use
+    enriched["in_use_reason"] = "; ".join(reasons) if effective_in_use else ""
+    enriched["busy_detail"] = busy_detail if effective_in_use else ""
+    enriched["lock_holder"] = lock_holder if effective_in_use else None
+    return enriched
+
+
 def _parse_sessions_payload(raw: Any) -> list[dict[str, Any]]:
     active: list[dict[str, Any]] = []
     if not isinstance(raw, dict):
@@ -251,6 +562,7 @@ def _parse_sessions_payload(raw: Any) -> list[dict[str, Any]]:
             variant = str(info.get("variant") or "").strip()
             machine_shape = str(info.get("machine_shape") or "").strip()
             last_exec_raw = info.get("last_execution")
+            telemetry = _extract_gpu_telemetry(info)
             active.append(
                 {
                     "name": str(info.get("name") or name),
@@ -264,6 +576,7 @@ def _parse_sessions_payload(raw: Any) -> list[dict[str, Any]]:
                     "last_execution_ts": _parse_timestamp(last_exec_raw),
                     "created_at": str(info.get("created_at") or info.get("createdAt") or ""),
                     "status": str(info.get("status") or "active"),
+                    **telemetry,
                 }
             )
     elif isinstance(entries, list):
@@ -273,6 +586,7 @@ def _parse_sessions_payload(raw: Any) -> list[dict[str, Any]]:
                 if accel.upper() == "NONE":
                     accel = ""
                 last_exec_raw = info.get("last_execution")
+                telemetry = _extract_gpu_telemetry(info)
                 active.append(
                     {
                         "name": str(info.get("name") or f"session-{idx + 1}"),
@@ -286,6 +600,7 @@ def _parse_sessions_payload(raw: Any) -> list[dict[str, Any]]:
                         "last_execution_ts": _parse_timestamp(last_exec_raw),
                         "created_at": str(info.get("created_at") or info.get("createdAt") or ""),
                         "status": str(info.get("status") or "active"),
+                        **telemetry,
                     }
                 )
     return active
@@ -307,16 +622,22 @@ def get_live_colab_sessions(
     *,
     blocking_cli_probe: bool = False,
     on_cli_ready: Callable[[], None] | None = None,
+    config_dir: Path | None = None,
+    lock_dir: Path | str | None = None,
+    backends_config: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Read authoritative active Colab sessions from ~/.config/colab-cli/sessions.json."""
+    """Read authoritative active Colab sessions from ~/.config/colab-cli/sessions.json
+    and enrich each session with live idle/occupied status via non-blocking remote_gpu flock + telemetry."""
     cli_opts = get_colab_cli_options(blocking=blocking_cli_probe, on_ready=on_cli_ready)
-    sessions_file, active, exists, err = _read_sessions_file()
+    sessions_file, active, exists, err = _read_sessions_file(config_dir)
     if not exists:
         return {
             "source": str(sessions_file),
             "installed": cli_opts["available"],
             "active_sessions": [],
             "active_count": 0,
+            "occupied_count": 0,
+            "idle_count": 0,
             "cli_options": cli_opts,
         }
     if err:
@@ -326,13 +647,25 @@ def get_live_colab_sessions(
             "error": err,
             "active_sessions": [],
             "active_count": 0,
+            "occupied_count": 0,
+            "idle_count": 0,
             "cli_options": cli_opts,
         }
+    resolved_lock_dir = default_gpu_lock_dir(lock_dir)
+    backend_map = _load_colab_backend_session_map(backends_config)
+    enriched = [
+        _enrich_session_usage(s, lock_dir=resolved_lock_dir, backend_session_map=backend_map)
+        for s in active
+    ]
+    occupied_count = sum(1 for s in enriched if s.get("usage_status") == "occupied")
+    idle_count = sum(1 for s in enriched if s.get("usage_status") == "idle")
     return {
         "source": str(sessions_file),
         "installed": True,
-        "active_sessions": active,
-        "active_count": len(active),
+        "active_sessions": enriched,
+        "active_count": len(enriched),
+        "occupied_count": occupied_count,
+        "idle_count": idle_count,
         "cli_options": cli_opts,
     }
 
@@ -631,12 +964,16 @@ class ColabKeepaliveManager:
         self,
         *,
         config_dir: Path | None = None,
+        lock_dir: Path | str | None = None,
+        backends_config: Path | str | None = None,
         tick_sec: float = _KEEPALIVE_TICK_SECONDS,
     ) -> None:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._config_dir = config_dir
+        self._lock_dir = lock_dir
+        self._backends_config = backends_config
         self._tick_sec = max(0.05, float(tick_sec))
         self._on_change: Callable[[], None] | None = None
         self._retry_after: dict[str, float] = {}
@@ -778,6 +1115,14 @@ class ColabKeepaliveManager:
         active_names = {s["name"] for s in active_sessions if s.get("name")}
         changed = False
         threshold = interval_sec * 0.8
+        probe_lock_dir: Path | None = None
+        backend_map: dict[str, str] = {}
+        if self._lock_dir is not None:
+            probe_lock_dir = default_gpu_lock_dir(self._lock_dir)
+            backend_map = _load_colab_backend_session_map(self._backends_config)
+        elif self._config_dir is None:
+            probe_lock_dir = default_gpu_lock_dir()
+            backend_map = _load_colab_backend_session_map(self._backends_config)
 
         for sess in active_sessions:
             if stop_event is not None and stop_event.is_set():
@@ -785,6 +1130,11 @@ class ColabKeepaliveManager:
             name = str(sess.get("name") or "").strip()
             if not name:
                 continue
+            enriched_sess = (
+                _enrich_session_usage(sess, lock_dir=probe_lock_dir, backend_session_map=backend_map)
+                if probe_lock_dir is not None
+                else sess
+            )
 
             with self._lock:
                 prev = dict(self._state["sessions"].get(name) or {})
@@ -796,7 +1146,7 @@ class ColabKeepaliveManager:
             prev_ping_count = int(prev.get("ping_count") or 0)
 
             # 1. Never interrupt a session currently running a job (e.g. remote_gpu.py)
-            if sess.get("running"):
+            if enriched_sess.get("running") or enriched_sess.get("in_use"):
                 with self._lock:
                     self._state["sessions"][name] = {
                         "last_ping_at": prev_ping_at,

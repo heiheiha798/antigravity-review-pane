@@ -221,6 +221,8 @@ def build_local_snapshot(
             "unread_timeline": unread_running,
             "dirty_files": git_data.get("dirty_count", 0) if git_data.get("ok") else 0,
             "live_colab_sessions": live_colab.get("active_count", 0),
+            "occupied_colab_sessions": live_colab.get("occupied_count", 0),
+            "idle_colab_sessions": live_colab.get("idle_count", 0),
             "held_local_gpus": local_gpu.get("held_count", 0),
             "leased_local_gpus": local_gpu.get("leased_count", 0),
             "pending_rehold_local_gpus": local_gpu.get("pending_rehold_count", 0),
@@ -276,8 +278,22 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
         ),
         "colab": (
             (snap.get("colab_live") or {}).get("active_count"),
+            (snap.get("colab_live") or {}).get("occupied_count"),
+            (snap.get("colab_live") or {}).get("idle_count"),
             [
-                (s.get("name"), bool(s.get("running")))
+                (
+                    s.get("name"),
+                    bool(s.get("running")),
+                    s.get("usage_status"),
+                    bool(s.get("in_use")),
+                    s.get("in_use_reason"),
+                    s.get("busy_detail"),
+                    (s.get("lock_holder") or {}).get("pid"),
+                    (s.get("lock_holder") or {}).get("started_at"),
+                    s.get("gpu_memory_used_mib"),
+                    s.get("gpu_utilization"),
+                    s.get("active_processes"),
+                )
                 for s in ((snap.get("colab_live") or {}).get("active_sessions") or [])
             ],
             ((snap.get("colab_live") or {}).get("cli_options") or {}).get("gpu_candidates"),
@@ -538,6 +554,8 @@ class BackgroundSnapshotEngine:
             snap["colab_poller"] = COLAB_POLLER.get_state()
             snap["colab_keepalive"] = COLAB_KEEPALIVE.get_state()
             snap["counts"]["live_colab_sessions"] = snap["colab_live"].get("active_count", 0)
+            snap["counts"]["occupied_colab_sessions"] = snap["colab_live"].get("occupied_count", 0)
+            snap["counts"]["idle_colab_sessions"] = snap["colab_live"].get("idle_count", 0)
             snap["counts"]["held_local_gpus"] = snap["local_gpu"].get("held_count", 0)
             snap["counts"]["leased_local_gpus"] = snap["local_gpu"].get("leased_count", 0)
             snap["counts"]["pending_rehold_local_gpus"] = snap["local_gpu"].get("pending_rehold_count", 0)

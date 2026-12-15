@@ -22,9 +22,10 @@ from server.colab_info import (
     ColabPollerManager,
     _parse_supported_variants,
     get_colab_cli_options,
+    get_live_colab_sessions,
     stop_colab_session,
 )
-from server.engine import build_local_snapshot
+from server.engine import _snapshot_fingerprint, build_local_snapshot
 from server.git_info import parse_github_slug
 from server.github_info import GITHUB_CACHE_SCHEMA_VERSION, get_github_data
 from server.local_gpu import (
@@ -574,6 +575,234 @@ class TestColabKeepalive(unittest.TestCase):
                 COLAB_KEEPALIVE._config_dir = orig_cfg
                 httpd.shutdown()
                 httpd.server_close()
+
+
+class TestColabUsageStatus(unittest.TestCase):
+    def _write_json(self, path: Path, payload: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_colab_idle_vs_occupied_via_remote_gpu_flock_child(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "colab-cli"
+            lock_dir = root / "locks"
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            backends_cfg = root / "gpu_backends.json"
+
+            self._write_json(
+                cfg_dir / "sessions.json",
+                {
+                    "colab-a100": {
+                        "name": "colab-a100",
+                        "accelerator": "A100",
+                        "running": None,
+                        "status": "active",
+                    }
+                },
+            )
+            self._write_json(
+                backends_cfg,
+                {
+                    "default_backend": "auto",
+                    "backends": {
+                        "a100": {
+                            "kind": "colab",
+                            "session": "colab-a100",
+                            "arch": "sm80",
+                        }
+                    },
+                },
+            )
+
+            # 1. Idle when no lock is held
+            with mock.patch(
+                "server.colab_info.get_colab_cli_options",
+                return_value={"available": True, "colab_bin": "/usr/local/bin/colab", "gpu_candidates": ["A100"], "tpu_candidates": [], "supports_high_mem": True, "error": ""},
+            ):
+                idle_res = get_live_colab_sessions(
+                    config_dir=cfg_dir,
+                    lock_dir=lock_dir,
+                    backends_config=backends_cfg,
+                )
+            self.assertEqual(idle_res["active_count"], 1)
+            self.assertEqual(idle_res["idle_count"], 1)
+            self.assertEqual(idle_res["occupied_count"], 0)
+            s_idle = idle_res["active_sessions"][0]
+            self.assertEqual(s_idle["usage_status"], "idle")
+            self.assertFalse(s_idle["in_use"])
+            self.assertEqual(s_idle["in_use_reason"], "")
+            self.assertEqual(s_idle["busy_detail"], "")
+            self.assertIsNone(s_idle["lock_holder"])
+
+            # 2. Acquire exclusive flock in a real child process + write meta.json
+            lock_path = lock_dir / "a100.lock"
+            meta_path = lock_dir / "a100.meta.json"
+            child_code = (
+                "import fcntl, json, os, sys, time; "
+                "lp, mp = sys.argv[1], sys.argv[2]; "
+                "fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o666); "
+                "fcntl.flock(fd, fcntl.LOCK_EX); "
+                "open(mp, 'w').write(json.dumps({"
+                "'backend': 'a100', 'pid': os.getpid(), "
+                "'command': ['pytest', '-q', 'tests/test_gpu.py'], "
+                "'worktree': '/tmp/LoopServe-wt-demo', "
+                "'started_at': time.time(), "
+                "'started_at_iso': '2026-12-15T12:00:00+00:00'"
+                "})); "
+                "print('LOCKED', flush=True); "
+                "sys.stdin.readline()"
+            )
+            with subprocess.Popen(
+                ["/usr/bin/python3", "-S", "-B", "-c", child_code, str(lock_path), str(meta_path)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as proc:
+                try:
+                    assert proc.stdout is not None
+                    line = proc.stdout.readline().strip()
+                    self.assertEqual(line, "LOCKED")
+
+                    with mock.patch(
+                        "server.colab_info.get_colab_cli_options",
+                        return_value={"available": True, "colab_bin": "/usr/local/bin/colab", "gpu_candidates": ["A100"], "tpu_candidates": [], "supports_high_mem": True, "error": ""},
+                    ):
+                        busy_res = get_live_colab_sessions(
+                            config_dir=cfg_dir,
+                            lock_dir=lock_dir,
+                            backends_config=backends_cfg,
+                        )
+                    self.assertEqual(busy_res["active_count"], 1)
+                    self.assertEqual(busy_res["occupied_count"], 1)
+                    self.assertEqual(busy_res["idle_count"], 0)
+                    s_busy = busy_res["active_sessions"][0]
+                    self.assertEqual(s_busy["usage_status"], "occupied")
+                    self.assertTrue(s_busy["in_use"])
+                    self.assertIn("remote_gpu lock", s_busy["in_use_reason"])
+                    self.assertIn(str(proc.pid), s_busy["in_use_reason"])
+                    self.assertIn("pytest -q tests/test_gpu.py", s_busy["busy_detail"])
+                    self.assertIsNotNone(s_busy["lock_holder"])
+                    self.assertEqual(s_busy["lock_holder"]["pid"], proc.pid)
+                    self.assertEqual(s_busy["lock_holder"]["backend"], "a100")
+
+                    # Snapshot fingerprint must change between idle and occupied
+                    fp_idle = _snapshot_fingerprint({"colab_live": idle_res})
+                    fp_busy = _snapshot_fingerprint({"colab_live": busy_res})
+                    self.assertNotEqual(fp_idle, fp_busy)
+
+                    # Keepalive must skip pinging while flock is held
+                    ka = ColabKeepaliveManager(
+                        config_dir=cfg_dir,
+                        lock_dir=lock_dir,
+                        backends_config=backends_cfg,
+                        tick_sec=0.05,
+                    )
+                    with (
+                        mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
+                        mock.patch("server.colab_info.subprocess.run") as run_mock,
+                    ):
+                        ka_state = ka.tick_once(now=1_750_000_000.0)
+                        run_mock.assert_not_called()
+                        self.assertEqual(ka_state["sessions"]["colab-a100"]["last_status"], "skipped_busy")
+                finally:
+                    if proc.stdin is not None:
+                        try:
+                            proc.stdin.write("\n")
+                            proc.stdin.flush()
+                        except OSError:
+                            pass
+                    proc.wait(timeout=5)
+
+            # 3. Immediately back to idle after child exits (even with stale meta.json left on disk)
+            self.assertTrue(meta_path.exists())
+            with mock.patch(
+                "server.colab_info.get_colab_cli_options",
+                return_value={"available": True, "colab_bin": "/usr/local/bin/colab", "gpu_candidates": ["A100"], "tpu_candidates": [], "supports_high_mem": True, "error": ""},
+            ):
+                after_res = get_live_colab_sessions(
+                    config_dir=cfg_dir,
+                    lock_dir=lock_dir,
+                    backends_config=backends_cfg,
+                )
+            self.assertEqual(after_res["occupied_count"], 0)
+            self.assertEqual(after_res["idle_count"], 1)
+            s_after = after_res["active_sessions"][0]
+            self.assertEqual(s_after["usage_status"], "idle")
+            self.assertFalse(s_after["in_use"])
+            self.assertIsNone(s_after["lock_holder"])
+
+    def test_colab_occupied_via_gpu_telemetry_running_and_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "colab-cli"
+            lock_dir = root / "locks"
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            backends_cfg = root / "gpu_backends.json"
+
+            self._write_json(
+                cfg_dir / "sessions.json",
+                {
+                    "colab-idle": {
+                        "name": "colab-idle",
+                        "accelerator": "A100",
+                        "running": None,
+                        "gpu_memory_used_mib": 128,
+                        "gpu_memory_total_mib": 40960,
+                        "gpu_utilization": 0,
+                        "active_processes": 0,
+                    },
+                    "colab-vram": {
+                        "name": "colab-vram",
+                        "accelerator": "A100",
+                        "running": None,
+                        "gpu_telemetry": {
+                            "memory_used_mib": 14540,
+                            "memory_total_mib": 40960,
+                            "utilization_gpu": 0,
+                        },
+                    },
+                    "colab-running": {
+                        "name": "colab-running",
+                        "accelerator": "L4",
+                        "running": "python train.py",
+                    },
+                    "colab-offline": {
+                        "name": "colab-offline",
+                        "accelerator": "T4",
+                        "status": "offline",
+                        "gpu_memory_used_mib": 8192,
+                    },
+                },
+            )
+            with mock.patch(
+                "server.colab_info.get_colab_cli_options",
+                return_value={"available": True, "colab_bin": "/usr/local/bin/colab", "gpu_candidates": ["A100"], "tpu_candidates": [], "supports_high_mem": True, "error": ""},
+            ):
+                res = get_live_colab_sessions(
+                    config_dir=cfg_dir,
+                    lock_dir=lock_dir,
+                    backends_config=backends_cfg,
+                )
+            by_name = {s["name"]: s for s in res["active_sessions"]}
+            self.assertEqual(res["active_count"], 4)
+            self.assertEqual(res["idle_count"], 1)
+            self.assertEqual(res["occupied_count"], 2)
+
+            self.assertEqual(by_name["colab-idle"]["usage_status"], "idle")
+            self.assertFalse(by_name["colab-idle"]["in_use"])
+
+            self.assertEqual(by_name["colab-vram"]["usage_status"], "occupied")
+            self.assertTrue(by_name["colab-vram"]["in_use"])
+            self.assertIn("14.2 GiB used", by_name["colab-vram"]["in_use_reason"])
+
+            self.assertEqual(by_name["colab-running"]["usage_status"], "occupied")
+            self.assertTrue(by_name["colab-running"]["in_use"])
+            self.assertIn("python train.py", by_name["colab-running"]["busy_detail"])
+
+            self.assertEqual(by_name["colab-offline"]["usage_status"], "offline")
+            self.assertFalse(by_name["colab-offline"]["in_use"])
 
 
 class TestPRStateMachineAndMCP(unittest.TestCase):
