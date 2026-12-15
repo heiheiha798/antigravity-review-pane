@@ -1,0 +1,320 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from server.git_info import _read_git_meta_fast, parse_github_slug
+
+if TYPE_CHECKING:
+    from server.state import ReviewStateStore
+
+
+_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CACHE_TTL_SECONDS = 45.0
+
+
+def _run_gh(repo_path: str, args: list[str], timeout: float = 14.0) -> tuple[bool, Any, str]:
+    try:
+        proc = subprocess.run(
+            ["gh", *args],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            return False, None, (proc.stderr or proc.stdout or f"gh exited {proc.returncode}").strip()
+        raw = proc.stdout.strip()
+        if not raw:
+            return True, [], ""
+        return True, json.loads(raw), ""
+    except FileNotFoundError:
+        return False, None, "未安装 gh CLI"
+    except subprocess.TimeoutExpired:
+        return False, None, "gh 命令超时"
+    except Exception as exc:
+        return False, None, str(exc)
+
+
+def _summarize_checks(rollup: list[dict[str, Any]] | None) -> dict[str, Any]:
+    checks_out: list[dict[str, Any]] = []
+    passed = 0
+    failed = 0
+    pending = 0
+    skipped = 0
+
+    for item in rollup or []:
+        typename = item.get("__typename") or ""
+        if typename == "StatusContext":
+            name = item.get("context") or "status"
+            state = (item.get("state") or "").upper()
+            url = item.get("targetUrl") or ""
+            workflow = ""
+            if state == "SUCCESS":
+                bucket = "passed"
+                passed += 1
+            elif state in ("FAILURE", "ERROR"):
+                bucket = "failed"
+                failed += 1
+            else:
+                bucket = "pending"
+                pending += 1
+            raw_status = state
+        else:
+            name = item.get("name") or "check"
+            status = (item.get("status") or "").upper()
+            conclusion = (item.get("conclusion") or "").upper()
+            url = item.get("detailsUrl") or ""
+            workflow = item.get("workflowName") or ""
+            if status != "COMPLETED":
+                bucket = "pending"
+                pending += 1
+                raw_status = status or "PENDING"
+            elif conclusion == "SUCCESS":
+                bucket = "passed"
+                passed += 1
+                raw_status = conclusion
+            elif conclusion in ("SKIPPED", "NEUTRAL"):
+                bucket = "skipped"
+                skipped += 1
+                raw_status = conclusion
+            else:
+                bucket = "failed"
+                failed += 1
+                raw_status = conclusion or "FAILURE"
+
+        checks_out.append(
+            {
+                "name": name,
+                "workflow": workflow,
+                "bucket": bucket,
+                "status": raw_status,
+                "url": url,
+            }
+        )
+
+    order = {"failed": 0, "pending": 1, "passed": 2, "skipped": 3}
+    checks_out.sort(key=lambda c: (order.get(c["bucket"], 9), c["name"].lower()))
+
+    if failed > 0:
+        overall = "failure"
+    elif pending > 0:
+        overall = "pending"
+    elif passed > 0:
+        overall = "success"
+    else:
+        overall = "none"
+
+    return {
+        "overall": overall,
+        "total": len(checks_out),
+        "passed": passed,
+        "failed": failed,
+        "pending": pending,
+        "skipped": skipped,
+        "checks": checks_out[:40],
+    }
+
+
+def get_cached_github_data(
+    repo_path: str,
+    store: ReviewStateStore | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Return (cached_data, is_stale) in <1ms from RAM or SQLite without blocking on network."""
+    if not repo_path:
+        return None, True
+    now = time.time()
+    mem = _CACHE.get(repo_path)
+    if mem is not None:
+        data = dict(mem[1])
+        data["from_cache"] = True
+        return data, (now - mem[0]) >= _CACHE_TTL_SECONDS
+
+    if store is not None:
+        disk = store.get_cached_github(repo_path)
+        if disk is not None:
+            payload, updated_at = disk
+            _CACHE[repo_path] = (updated_at, payload)
+            data = dict(payload)
+            data["from_cache"] = True
+            return data, (now - updated_at) >= _CACHE_TTL_SECONDS
+
+    return None, True
+
+
+def get_github_data(
+    repo_path: str,
+    force: bool = False,
+    store: ReviewStateStore | None = None,
+) -> dict[str, Any]:
+    """Fetch remote repo Issues, PRs (with CI rollup), and Workflow Runs via `gh` CLI."""
+    if not repo_path or not os.path.isdir(repo_path):
+        return {"ok": False, "error": "未选择 Git 仓库", "prs": [], "issues": [], "runs": []}
+
+    now = time.time()
+    if not force:
+        cached, is_stale = get_cached_github_data(repo_path, store=store)
+        if cached is not None and not is_stale:
+            return cached
+
+    fast_meta = _read_git_meta_fast(Path(repo_path).resolve())
+    current_branch = fast_meta[0] if fast_meta else ""
+    remote_slug = parse_github_slug(fast_meta[1]) if fast_meta else ""
+
+    if not remote_slug:
+        return {
+            "ok": False,
+            "error": "该仓库未检测到 GitHub origin 远端地址",
+            "repo_path": repo_path,
+            "branch": current_branch,
+            "prs": [],
+            "issues": [],
+            "runs": [],
+        }
+
+    pr_fields = (
+        "number,title,state,isDraft,author,headRefName,baseRefName,updatedAt,"
+        "url,reviewDecision,mergeable,statusCheckRollup,labels,additions,deletions,changedFiles"
+    )
+    issue_fields = "number,title,state,author,labels,assignees,updatedAt,comments,url"
+    run_fields = (
+        "databaseId,displayTitle,name,headBranch,status,conclusion,event,createdAt,updatedAt,url"
+    )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_prs = pool.submit(
+            _run_gh,
+            repo_path,
+            ["pr", "list", "--state", "all", "--limit", "20", "--json", pr_fields],
+        )
+        f_issues = pool.submit(
+            _run_gh,
+            repo_path,
+            ["issue", "list", "--state", "all", "--limit", "25", "--json", issue_fields],
+        )
+        f_runs = pool.submit(
+            _run_gh,
+            repo_path,
+            ["run", "list", "--limit", "15", "--json", run_fields],
+        )
+        ok_prs, raw_prs, err_prs = f_prs.result()
+        ok_issues, raw_issues, err_issues = f_issues.result()
+        ok_runs, raw_runs, err_runs = f_runs.result()
+
+    prs: list[dict[str, Any]] = []
+    if ok_prs and isinstance(raw_prs, list):
+        for pr in raw_prs:
+            pr_state = pr.get("state") or "OPEN"
+            ci = _summarize_checks(pr.get("statusCheckRollup"))
+            if pr_state != "OPEN":
+                # Keep CI counts on closed/merged PRs without bloating payload with 40 historical checks each
+                ci["checks"] = ci["checks"][:5]
+            head_branch = pr.get("headRefName") or ""
+            prs.append(
+                {
+                    "number": pr.get("number"),
+                    "title": pr.get("title") or "",
+                    "state": pr_state,
+                    "is_draft": bool(pr.get("isDraft")),
+                    "author": (pr.get("author") or {}).get("login") or "",
+                    "head_branch": head_branch,
+                    "base_branch": pr.get("baseRefName") or "",
+                    "is_current_branch": bool(current_branch and head_branch == current_branch),
+                    "updated_at": pr.get("updatedAt") or "",
+                    "url": pr.get("url") or "",
+                    "review_decision": pr.get("reviewDecision") or "",
+                    "mergeable": pr.get("mergeable") or "",
+                    "additions": pr.get("additions") or 0,
+                    "deletions": pr.get("deletions") or 0,
+                    "changed_files": pr.get("changedFiles") or 0,
+                    "labels": [lb.get("name", "") for lb in (pr.get("labels") or [])],
+                    "ci": ci,
+                }
+            )
+        prs.sort(
+            key=lambda p: (
+                0 if p["state"] == "OPEN" else 1,
+                not p["is_current_branch"],
+                0 if p["ci"]["overall"] == "failure" else (1 if p["ci"]["overall"] == "pending" else 2),
+                p["updated_at"],
+            )
+        )
+
+    issues: list[dict[str, Any]] = []
+    if ok_issues and isinstance(raw_issues, list):
+        for iss in raw_issues:
+            issues.append(
+                {
+                    "number": iss.get("number"),
+                    "title": iss.get("title") or "",
+                    "state": (iss.get("state") or "OPEN").upper(),
+                    "author": (iss.get("author") or {}).get("login") or "",
+                    "labels": [lb.get("name", "") for lb in (iss.get("labels") or [])],
+                    "assignees": [a.get("login", "") for a in (iss.get("assignees") or [])],
+                    "comments_count": len(iss.get("comments") or []),
+                    "updated_at": iss.get("updatedAt") or "",
+                    "url": iss.get("url") or "",
+                }
+            )
+        # Keep OPEN first, each group newest-first
+        open_iss = sorted([i for i in issues if i["state"] == "OPEN"], key=lambda x: x["updated_at"], reverse=True)
+        closed_iss = sorted([i for i in issues if i["state"] != "OPEN"], key=lambda x: x["updated_at"], reverse=True)
+        issues = open_iss + closed_iss
+
+    runs: list[dict[str, Any]] = []
+    if ok_runs and isinstance(raw_runs, list):
+        for run in raw_runs:
+            runs.append(
+                {
+                    "id": run.get("databaseId"),
+                    "title": run.get("displayTitle") or "",
+                    "workflow": run.get("name") or "",
+                    "branch": run.get("headBranch") or "",
+                    "is_current_branch": bool(current_branch and run.get("headBranch") == current_branch),
+                    "status": (run.get("status") or "").lower(),
+                    "conclusion": (run.get("conclusion") or "").lower(),
+                    "event": run.get("event") or "",
+                    "created_at": run.get("createdAt") or "",
+                    "updated_at": run.get("updatedAt") or "",
+                    "url": run.get("url") or "",
+                }
+            )
+
+    errors = [e for e in (err_prs, err_issues, err_runs) if e]
+    result = {
+        "ok": ok_prs or ok_issues or ok_runs,
+        "repo_slug": remote_slug,
+        "repo_path": repo_path,
+        "branch": current_branch,
+        "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "from_cache": False,
+        "errors": errors,
+        "prs": prs,
+        "issues": issues,
+        "runs": runs,
+        "summary": {
+            "open_prs": sum(1 for p in prs if p["state"] == "OPEN"),
+            "total_prs": len(prs),
+            "failing_prs": sum(1 for p in prs if p["state"] == "OPEN" and p["ci"]["overall"] == "failure"),
+            "pending_prs": sum(1 for p in prs if p["state"] == "OPEN" and p["ci"]["overall"] == "pending"),
+            "open_issues": sum(1 for i in issues if i["state"] == "OPEN"),
+            "total_issues": len(issues),
+            "failing_runs": sum(1 for r in runs if r["conclusion"] == "failure"),
+            "active_runs": sum(
+                1
+                for r in runs
+                if r["status"] != "completed"
+                or r["conclusion"] not in ("success", "cancelled", "skipped", "neutral", "stale")
+            ),
+            "total_runs": len(runs),
+        },
+    }
+    _CACHE[repo_path] = (now, result)
+    if store is not None and result["ok"]:
+        store.save_cached_github(repo_path, result)
+    return result

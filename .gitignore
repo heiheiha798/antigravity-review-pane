@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+ui/node_modules/
+.DS_Store
+*.db
+*.sqlite
+*.sqlite3
+dist/*.map

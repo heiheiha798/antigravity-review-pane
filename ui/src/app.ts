@@ -1,0 +1,1799 @@
+declare global {
+  interface Window {
+    sidecar?: {
+      conversationId?: string | null;
+      fetch: (url: string, options?: RequestInit) => Promise<Response>;
+      ui?: {
+        toggleAuxPane: (req: { tabType: string; uri: string }) => void;
+      };
+    };
+  }
+}
+
+type TabKey = 'attention' | 'github' | 'activity' | 'diff' | 'colab';
+
+interface AppState {
+  snapshot: any | null;
+  github: any | null;
+  githubLoading: boolean;
+  githubRepoLoaded: string;
+  activeTab: TabKey;
+  unreadOnly: boolean;
+  paused: boolean;
+  stepsExpanded: boolean;
+  ghSection: 'prs' | 'issues' | 'runs';
+  ghShowAll: boolean;
+  selectedSessionId: string;
+  selectedRepoPath: string;
+  tailMb: number;
+  expandedIds: Set<string>;
+  diffCache: Map<string, any>;
+  commitFilesCache: Map<string, any>;
+  commitDiffCache: Map<string, any>;
+  subagentDetailCache: Map<string, any>;
+  colabGpu: string;
+  colabSessionName: string;
+  colabSessionDirty: boolean;
+  colabHighMem: boolean;
+  colabPollSubmitting: boolean;
+  colabStoppingSessions: Set<string>;
+  pollInFlight: boolean;
+  lastRevision: number | null;
+}
+
+const state: AppState = {
+  snapshot: null,
+  github: null,
+  githubLoading: false,
+  githubRepoLoaded: '',
+  activeTab: 'attention',
+  unreadOnly: false,
+  paused: false,
+  stepsExpanded: false,
+  ghSection: 'prs',
+  ghShowAll: false,
+  selectedSessionId: '',
+  selectedRepoPath: '',
+  tailMb: 6,
+  expandedIds: new Set(),
+  diffCache: new Map(),
+  commitFilesCache: new Map(),
+  commitDiffCache: new Map(),
+  subagentDetailCache: new Map(),
+  colabGpu: '',
+  colabSessionName: '',
+  colabSessionDirty: false,
+  colabHighMem: false,
+  colabPollSubmitting: false,
+  colabStoppingSessions: new Set(),
+  pollInFlight: false,
+  lastRevision: null,
+};
+
+let pollTimer: number | null = null;
+let toastTimer: number | null = null;
+const perfT0: number = (window as any).__RP_T0 ?? performance.now();
+const perfBootStart = performance.now();
+let perfConnectEnd = 0;
+let perfReported = false;
+
+// --- Helpers ---
+function esc(val: unknown): string {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function relTime(iso?: string): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 10) return '刚刚';
+  if (diffSec < 60) return `${diffSec}秒前`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前`;
+  return `${Math.floor(diffSec / 86400)}天前`;
+}
+
+function catLabel(cat?: string): string {
+  const m: Record<string, string> = {
+    test: '测试',
+    colab: 'Colab',
+    ci: 'CI',
+    git: 'Git',
+    cmd: '命令',
+    error: '错误',
+    subagent: '子 Agent',
+  };
+  return m[(cat || '').toLowerCase()] || (cat || '任务');
+}
+
+function ciOverallLabel(overall?: string): string {
+  const m: Record<string, string> = {
+    success: '通过',
+    failure: '失败',
+    pending: '运行中',
+    none: '无检查',
+  };
+  return m[(overall || '').toLowerCase()] || (overall || '未知');
+}
+
+function showToast(msg: string, isError = false): void {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.toggle('toast-err', isError);
+  el.classList.remove('hidden');
+  if (toastTimer) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => el.classList.add('hidden'), 3200);
+}
+
+// --- Server Calls ---
+async function callTool(name: string, args: Record<string, unknown> = {}): Promise<any> {
+  const fetcher = window.sidecar?.fetch
+    ? window.sidecar.fetch
+    : (u: string, opts?: RequestInit) =>
+        fetch(u, {
+          ...opts,
+          headers: { 'Content-Type': 'application/json', ...(opts?.headers || {}) },
+        });
+  const res = await fetcher('/api/action', {
+    method: 'POST',
+    body: JSON.stringify({ name, arguments: args }),
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  }
+  return res.json();
+}
+
+async function pollLocal(force = false): Promise<void> {
+  if (state.pollInFlight) return;
+  state.pollInFlight = true;
+  try {
+    const data = await callTool('poll_local_state', {
+      session_id: state.selectedSessionId || null,
+      repo_path: state.selectedRepoPath || null,
+      tail_mb: state.tailMb,
+      last_revision: force ? null : state.lastRevision,
+      force,
+    });
+    if (data && !data.unchanged) {
+      applySnapshot(data);
+    }
+  } catch (err) {
+    console.error('poll_local_state failed:', err);
+  } finally {
+    state.pollInFlight = false;
+  }
+}
+
+async function loadGitHub(force = false): Promise<void> {
+  const repoPath = state.selectedRepoPath || state.snapshot?.active_repo_path || '';
+  if (!repoPath) return;
+  if (state.githubLoading && !force) return;
+  state.githubLoading = true;
+  if (state.activeTab === 'github') renderMain();
+  try {
+    const data = await callTool('get_github_data', { repo_path: repoPath, force });
+    if (data) {
+      state.github = data;
+      state.githubRepoLoaded = repoPath;
+    }
+  } catch (err: any) {
+    state.github = { ok: false, errors: [String(err?.message || err)], prs: [], issues: [], runs: [] };
+  } finally {
+    state.githubLoading = false;
+    renderHeaderBadges();
+    renderMain();
+  }
+}
+
+function applySnapshot(snap: any, source = 'poll'): void {
+  const tRender0 = performance.now();
+  const prevRepo = state.selectedRepoPath;
+  state.snapshot = snap;
+  if (typeof snap.revision === 'number') {
+    state.lastRevision = snap.revision;
+  }
+  if (!state.selectedSessionId && snap.active_session_id) {
+    state.selectedSessionId = snap.active_session_id;
+  }
+  if (!state.selectedRepoPath && snap.active_repo_path) {
+    state.selectedRepoPath = snap.active_repo_path;
+  }
+
+  const activeRepo = state.selectedRepoPath || snap.active_repo_path || '';
+  if (snap.github_cached && activeRepo && snap.github_cached.repo_path === activeRepo) {
+    state.github = snap.github_cached;
+    state.githubRepoLoaded = activeRepo;
+  }
+
+  // Initialize default Colab GPU from CLI candidates if not yet chosen
+  const cliGpus: string[] = snap.colab_live?.cli_options?.gpu_candidates || [];
+  if (!state.colabGpu && cliGpus.length > 0) {
+    state.colabGpu = cliGpus.includes('A100') ? 'A100' : cliGpus[0];
+    if (!state.colabSessionDirty) {
+      state.colabSessionName = `colab-${state.colabGpu.toLowerCase()}`;
+    }
+  }
+  const poller = snap.colab_poller;
+  if (poller?.status === 'running') {
+    if (poller.gpu) state.colabGpu = poller.gpu;
+    if (poller.session_name && !state.colabSessionDirty) state.colabSessionName = poller.session_name;
+    state.colabHighMem = Boolean(poller.high_mem);
+  }
+
+  renderSelectors();
+  renderHeaderStatus();
+  renderHeaderBadges();
+  renderMain();
+
+  if (!perfReported) {
+    perfReported = true;
+    const now = performance.now();
+    const jsMs = Math.round(perfBootStart - perfT0);
+    const connectMs = perfConnectEnd ? Math.round(perfConnectEnd - perfBootStart) : 0;
+    const dataMs = perfConnectEnd ? Math.max(0, Math.round(tRender0 - perfConnectEnd)) : 0;
+    const renderMs = Math.round(now - tRender0);
+    const totalMs = Math.round(now - perfT0);
+    const readout = document.getElementById('perf-readout');
+    if (readout) {
+      readout.textContent = `首屏 ${totalMs}ms (JS ${jsMs} · 握手 ${connectMs} · 数据 ${dataMs} · 渲染 ${renderMs})`;
+    }
+    void callTool('report_perf', {
+      total_ms: totalMs,
+      js_ms: jsMs,
+      connect_ms: connectMs,
+      data_ms: dataMs,
+      render_ms: renderMs,
+      source,
+    }).catch(() => {});
+  }
+
+  if (
+    activeRepo &&
+    activeRepo !== state.githubRepoLoaded &&
+    (!prevRepo || activeRepo !== prevRepo)
+  ) {
+    void loadGitHub(false);
+  }
+}
+
+async function openFileInIde(absPath: string): Promise<void> {
+  if (!absPath) return;
+  const sc = window.sidecar;
+  if (!sc?.ui?.toggleAuxPane) {
+    showToast('当前视图不支持在侧边栏打开文件', true);
+    return;
+  }
+  const uri = absPath.startsWith('file://') ? absPath : `file://${absPath}`;
+  sc.ui.toggleAuxPane({ tabType: 'fileView', uri });
+  showToast(`已打开 ${absPath.split('/').pop()}`);
+}
+
+async function openExternalUrl(url: string): Promise<void> {
+  if (!url) return;
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+// --- Rendering ---
+function renderSelectors(): void {
+  const snap = state.snapshot;
+  if (!snap) return;
+
+  const selSession = document.getElementById('sel-session') as HTMLSelectElement | null;
+  if (selSession) {
+    const curVal = state.selectedSessionId || snap.active_session_id || '';
+    const opts = (snap.sessions || [])
+      .map((s: any) => {
+        const running = s.run_state === 'RUN_STATE_RUNNING' ? '● ' : '';
+        const label = `${running}${s.title || `会话 ${s.id.slice(0, 8)}`}`;
+        return `<option value="${esc(s.id)}" ${s.id === curVal ? 'selected' : ''}>${esc(label)}</option>`;
+      })
+      .join('');
+    if (selSession.innerHTML !== opts) {
+      selSession.innerHTML = opts;
+    }
+    selSession.value = curVal;
+  }
+
+  const selRepo = document.getElementById('sel-repo') as HTMLSelectElement | null;
+  if (selRepo) {
+    const curRepo = state.selectedRepoPath || snap.active_repo_path || '';
+    const inferredSet = new Set(snap.transcript?.inferred_repos || []);
+    const opts = (snap.repos || [])
+      .map((r: any) => {
+        const star = inferredSet.has(r.path) ? '★ ' : '';
+        const br = r.branch ? ` (${r.branch})` : '';
+        return `<option value="${esc(r.path)}" ${r.path === curRepo ? 'selected' : ''}>${esc(star + r.name + br)}</option>`;
+      })
+      .join('');
+    const finalOpts = opts || '<option value="">未发现 Git 仓库</option>';
+    if (selRepo.innerHTML !== finalOpts) {
+      selRepo.innerHTML = finalOpts;
+    }
+    selRepo.value = curRepo;
+  }
+}
+
+function renderHeaderStatus(): void {
+  const snap = state.snapshot;
+  if (!snap) return;
+  const runState = snap.session_meta?.run_state || 'RUN_STATE_IDLE';
+  const isRunning = runState === 'RUN_STATE_RUNNING';
+
+  const dot = document.getElementById('live-dot');
+  const badge = document.getElementById('run-badge');
+  if (dot) {
+    dot.className = `dot ${state.paused ? 'dot-paused' : isRunning ? 'dot-running' : 'dot-idle'}`;
+  }
+  if (badge) {
+    badge.textContent = state.paused ? '已暂停' : isRunning ? '运行中' : '空闲';
+    badge.className = `pill ${state.paused ? 'pill-warn' : isRunning ? 'pill-ok' : 'pill-muted'}`;
+  }
+
+  const btnPause = document.getElementById('btn-pause');
+  if (btnPause) btnPause.textContent = state.paused ? '▶' : '⏸';
+
+  const unreadBtn = document.getElementById('btn-unread');
+  const unreadCountEl = document.getElementById('unread-count');
+  const unreadTotal = snap.counts?.unread_timeline || 0;
+  if (unreadCountEl) unreadCountEl.textContent = String(unreadTotal);
+  if (unreadBtn) unreadBtn.classList.toggle('btn-active', state.unreadOnly);
+
+  // Focus & Steps
+  const focusStrip = document.getElementById('focus-strip');
+  const focusText = document.getElementById('focus-text');
+  const btnSteps = document.getElementById('btn-toggle-steps');
+  const stepsList = document.getElementById('steps-list');
+  const focus = snap.transcript?.focus || '';
+  const steps: any[] = snap.transcript?.steps || [];
+
+  if (focusStrip && focusText && btnSteps && stepsList) {
+    if (focus || steps.length > 0) {
+      focusStrip.classList.remove('hidden');
+      focusText.textContent = focus || `已完成 ${steps.filter((s) => s.status === 'done').length}/${steps.length} 个步骤`;
+      if (steps.length > 0) {
+        btnSteps.classList.remove('hidden');
+        const doneCount = steps.filter((s) => s.status === 'done').length;
+        btnSteps.textContent = `步骤 ${doneCount}/${steps.length} ${state.stepsExpanded ? '▴' : '▾'}`;
+        stepsList.classList.toggle('hidden', !state.stepsExpanded);
+        if (state.stepsExpanded) {
+          stepsList.innerHTML = steps
+            .map((s) => {
+              const icon =
+                s.status === 'done'
+                  ? '✓'
+                  : s.status === 'in_progress'
+                    ? '●'
+                    : s.status === 'failed'
+                      ? '✗'
+                      : '○';
+              return `<div class="step-row"><span>${icon}</span><span>${esc(s.title)}</span></div>`;
+            })
+            .join('');
+        }
+      } else {
+        btnSteps.classList.add('hidden');
+        stepsList.classList.add('hidden');
+      }
+    } else {
+      focusStrip.classList.add('hidden');
+    }
+  }
+
+  // Watermark bar
+  const wmBar = document.getElementById('watermark-bar');
+  const wmText = document.getElementById('watermark-text');
+  if (wmBar && wmText) {
+    if (snap.watermark) {
+      wmBar.classList.remove('hidden');
+      wmText.textContent = `已审阅至步骤 #${snap.watermark.last_reviewed_step}（${relTime(snap.watermark.last_reviewed_at)}）`;
+    } else {
+      wmBar.classList.add('hidden');
+    }
+  }
+}
+
+function renderHeaderBadges(): void {
+  const snap = state.snapshot;
+  if (!snap) return;
+  const counts = snap.counts || {};
+  const ghSummary = state.github?.summary || {};
+
+  const failingPrs = ghSummary.failing_prs || 0;
+  const failingRuns = ghSummary.failing_runs || 0;
+  const liveColab = counts.live_colab_sessions || 0;
+  const colabPolling = snap.colab_poller?.status === 'running' ? 1 : 0;
+  const runningTasks = (counts.running_tasks || 0) + colabPolling;
+  const runningSubs = counts.running_subagents || 0;
+  const activeWork = runningTasks + runningSubs;
+  const attentionTotal = failingPrs + failingRuns + activeWork + liveColab;
+
+  const setBadge = (id: string, val: number, tone?: 'err' | 'warn') => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = String(val);
+    el.className = `tab-badge ${val > 0 && tone === 'err' ? 'has-err' : val > 0 && tone === 'warn' ? 'has-warn' : ''}`;
+  };
+
+  setBadge(
+    'badge-attention',
+    attentionTotal,
+    failingPrs + failingRuns > 0 ? 'err' : activeWork + liveColab > 0 ? 'warn' : undefined,
+  );
+  setBadge(
+    'badge-github',
+    (ghSummary.open_prs || 0) + (ghSummary.open_issues || 0),
+    failingPrs > 0 || failingRuns > 0 ? 'err' : ghSummary.pending_prs > 0 ? 'warn' : undefined,
+  );
+  setBadge('badge-activity', activeWork, activeWork > 0 ? 'warn' : undefined);
+  setBadge('badge-diff', counts.dirty_files || 0);
+  setBadge('badge-colab', liveColab, liveColab > 0 || colabPolling > 0 ? 'warn' : undefined);
+
+  document.querySelectorAll<HTMLButtonElement>('#tab-bar .tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === state.activeTab);
+  });
+}
+
+function renderMain(): void {
+  const container = document.getElementById('content');
+  if (!container) return;
+  if (!state.snapshot) {
+    container.innerHTML = '<div class="empty-state">正在加载会话状态...</div>';
+    return;
+  }
+
+  const activeEl = document.activeElement as HTMLInputElement | null;
+  const activeId = activeEl?.id || '';
+  const selStart = activeId === 'colab-session-input' ? activeEl?.selectionStart : null;
+  const selEnd = activeId === 'colab-session-input' ? activeEl?.selectionEnd : null;
+
+  let html = '';
+  switch (state.activeTab) {
+    case 'attention':
+      html = renderAttentionTab();
+      break;
+    case 'github':
+      html = renderGitHubTab();
+      break;
+    case 'activity':
+      html = renderActivityTab();
+      break;
+    case 'diff':
+      html = renderDiffTab();
+      break;
+    case 'colab':
+      html = renderColabTab();
+      break;
+  }
+  container.innerHTML = html;
+
+  if (activeId === 'colab-session-input') {
+    const restored = document.getElementById('colab-session-input') as HTMLInputElement | null;
+    if (restored) {
+      restored.focus();
+      if (selStart !== null && selEnd !== null) {
+        try {
+          restored.setSelectionRange(selStart, selEnd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+}
+
+function renderAttentionTab(): string {
+  const snap = state.snapshot;
+  const counts = snap.counts || {};
+  const ghSummary = state.github?.summary || {};
+  const sessionTitle = snap.session_meta?.title || snap.active_session_id?.slice(0, 8) || '当前会话';
+  const isSessionRunning = snap.session_meta?.run_state === 'RUN_STATE_RUNNING';
+
+  const runningTasks: any[] = snap.transcript?.running_tasks || [];
+  const runningSubs: any[] = (snap.subagents || []).filter((s: any) => s.run_state === 'RUN_STATE_RUNNING');
+  const liveColabSessions: any[] = snap.colab_live?.active_sessions || [];
+  const colabPoller: any = snap.colab_poller || { status: 'idle' };
+  const isColabPolling = colabPoller.status === 'running';
+  const totalRunningTasks = runningTasks.length + (isColabPolling ? 1 : 0);
+
+  const openPrs: any[] = (state.github?.prs || []).filter((p: any) => p.state === 'OPEN');
+  const failingPrs: any[] = openPrs.filter((p: any) => p.ci?.overall === 'failure');
+  const failingRuns: any[] = (state.github?.runs || [])
+    .filter((r: any) => r.conclusion === 'failure')
+    .slice(0, 3);
+  const ciFailCount = failingPrs.length + failingRuns.length;
+
+  const kpis = `
+    <div class="kpi-grid">
+      <button class="kpi" data-action="goto-tab" data-tab="github" data-gh-section="prs">
+        <div class="kpi-val" style="color:${failingPrs.length > 0 ? 'var(--err-fg)' : 'var(--info-fg)'}">${ghSummary.open_prs ?? '–'} / ${ghSummary.open_issues ?? '–'}</div>
+        <div class="kpi-lbl">PR / Issue</div>
+      </button>
+      <button class="kpi" data-action="goto-tab" data-tab="github" data-gh-section="runs">
+        <div class="kpi-val" style="color:${ciFailCount > 0 ? 'var(--err-fg)' : 'var(--ok-fg)'}">${ciFailCount}</div>
+        <div class="kpi-lbl">CI 失败项</div>
+      </button>
+      <button class="kpi" data-action="goto-tab" data-tab="activity">
+        <div class="kpi-val" style="color:${totalRunningTasks + runningSubs.length > 0 ? 'var(--warn-fg)' : 'var(--fg-1)'}">${totalRunningTasks} / ${runningSubs.length}</div>
+        <div class="kpi-lbl">运行任务 / 子Agent</div>
+      </button>
+      <button class="kpi" data-action="goto-tab" data-tab="diff">
+        <div class="kpi-val">${counts.dirty_files || 0}</div>
+        <div class="kpi-lbl">未提交变更</div>
+      </button>
+    </div>
+  `;
+
+  const blocks: string[] = [kpis];
+
+  // 1. 当前会话高层进展摘要（不展示底层命令报错）
+  const latestMsg: string = snap.transcript?.latest_agent_message || '';
+  const latestMsgTime: string = snap.transcript?.latest_agent_message_time || snap.session_meta?.update_time || '';
+  const steps: any[] = snap.transcript?.steps || [];
+  const doneSteps = steps.filter((s) => s.status === 'done').length;
+  const msgExp = state.expandedIds.has('latest-agent-msg');
+  blocks.push(`
+    <div class="section-head">
+      <span class="section-title">会话高层进展</span>
+    </div>
+    <div class="card card-info">
+      <div class="card-top">
+        <div class="card-title-wrap">
+          <div class="card-title">${esc(sessionTitle)}</div>
+          <div class="card-meta">
+            <span class="pill ${isSessionRunning ? 'pill-ok' : 'pill-muted'}">${isSessionRunning ? '运行中' : '空闲'}</span>
+            ${steps.length > 0 ? `<span class="pill pill-info">步骤 ${doneSteps}/${steps.length}</span>` : ''}
+            ${latestMsgTime ? `<span>最近更新 ${relTime(latestMsgTime)}</span>` : ''}
+          </div>
+        </div>
+      </div>
+      ${snap.transcript?.focus ? `<div class="card-meta">当前焦点：<strong>${esc(snap.transcript.focus)}</strong></div>` : ''}
+      ${
+        latestMsg
+          ? `<div class="code-block">${esc(msgExp ? latestMsg : latestMsg.slice(0, 320))}${
+              latestMsg.length > 320
+                ? ` <button class="btn-link" data-action="toggle-expand" data-id="latest-agent-msg">${msgExp ? '收起' : '展开全文'}</button>`
+                : ''
+            }</div>`
+          : '<div class="card-meta">暂无近期总结输出。</div>'
+      }
+    </div>
+  `);
+
+  // 2. 活跃 Colab 实例（仅在真实存在活跃实例时显示，带独立停止按钮）
+  if (liveColabSessions.length > 0) {
+    const colabCards = liveColabSessions
+      .map((s: any) => {
+        const stopping = state.colabStoppingSessions.has(s.name);
+        return `
+      <div class="card card-ok">
+        <div class="card-top">
+          <div class="card-title-wrap">
+            <div class="card-title">Colab 实例：${esc(s.name)}</div>
+            <div class="card-meta">
+              <span class="pill pill-ok">活跃</span>
+              ${s.accelerator ? `<span class="pill pill-info">${esc(s.accelerator)}</span>` : ''}
+              ${s.machine_shape === 'HIGH_MEM' ? '<span class="pill pill-muted">大内存</span>' : ''}
+              ${s.created_at ? `<span>${relTime(s.created_at)}</span>` : ''}
+            </div>
+          </div>
+          <div class="card-actions">
+            <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 Colab →</button>
+            <button class="btn btn-sm btn-danger-soft" data-action="colab-stop" data-session="${esc(s.name)}" ${stopping ? 'disabled' : ''}>${stopping ? '停止中...' : '停止实例'}</button>
+          </div>
+        </div>
+      </div>
+    `;
+      })
+      .join('');
+    blocks.push(`<div class="section-head"><span class="section-title">活跃 Colab 实例（${liveColabSessions.length}）</span></div><div class="card-list">${colabCards}</div>`);
+  }
+
+  // 3. 正在进行的子 Agent 与长任务（全部支持直接跳转）
+  if (runningSubs.length > 0 || runningTasks.length > 0 || isColabPolling) {
+    const colabPollCard = isColabPolling
+      ? `
+        <div class="card card-warn">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">Colab GPU 轮询申请：${esc(colabPoller.gpu)}（${esc(colabPoller.session_name)}）</div>
+              <div class="card-meta">
+                <span class="pill pill-warn">每 ${colabPoller.interval_sec || 60}s 轮询中</span>
+                <span>第 ${colabPoller.attempt || 0} 次尝试</span>
+                <span data-colab-countdown="${colabPoller.next_attempt_at || 0}">${formatPollerCountdown(colabPoller.next_attempt_at)}</span>
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 Colab →</button>
+              <button class="btn btn-sm btn-danger-soft" data-action="colab-poll-stop">停止轮询</button>
+            </div>
+          </div>
+        </div>
+      `
+      : '';
+    const cards = [
+      colabPollCard,
+      ...runningSubs.map((s: any) => `
+        <div class="card card-info">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">${esc(s.role || `子 Agent ${s.id.slice(0, 8)}`)}</div>
+              <div class="card-meta">
+                <span class="pill pill-ok">子 Agent 运行中</span>
+                <span>所属会话：${esc(sessionTitle)}</span>
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm" data-action="goto-tab" data-tab="activity" data-inspect-subagent="${esc(s.id)}">查看详情 →</button>
+            </div>
+          </div>
+          ${s.latest_focus ? `<div class="card-meta">${esc(s.latest_focus)}</div>` : ''}
+        </div>
+      `),
+      ...runningTasks.map((t: any) => `
+        <div class="card card-warn">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">${esc(t.summary)}</div>
+              <div class="card-meta">
+                <span class="pill pill-warn">运行中</span>
+                <span class="pill pill-muted">${esc(catLabel(t.category))}</span>
+                <span>${esc(sessionTitle)} · ${relTime(t.updated_at)}</span>
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm" data-action="goto-tab" data-tab="activity">查看任务 →</button>
+            </div>
+          </div>
+        </div>
+      `),
+    ].join('');
+    blocks.push(`<div class="section-head"><span class="section-title">正在进行</span></div><div class="card-list">${cards}</div>`);
+  }
+
+  // 4. 远端 PR 与 CI 状态（带直接跳转到 PR 与 Issue 对应子页）
+  if (openPrs.length > 0 || failingRuns.length > 0) {
+    const ciCards = [
+      ...openPrs.slice(0, 4).map((pr: any) => {
+        const ci = pr.ci || { overall: 'none', failed: 0, passed: 0, pending: 0, total: 0, checks: [] };
+        const tone = ci.overall === 'failure' ? 'err' : ci.overall === 'pending' ? 'warn' : ci.overall === 'success' ? 'ok' : 'info';
+        const failedNames = (ci.checks || [])
+          .filter((c: any) => c.bucket === 'failed')
+          .map((c: any) => c.name)
+          .join(', ');
+        return `
+          <div class="card card-${tone}">
+            <div class="card-top">
+              <div class="card-title-wrap">
+                <div class="card-title">PR #${pr.number}: ${esc(pr.title)}</div>
+                <div class="card-meta">
+                  <span class="pill pill-${tone === 'info' ? 'muted' : tone}">CI ${esc(ciOverallLabel(ci.overall))} (${ci.passed}✓ ${ci.failed}✗ ${ci.pending}◷)</span>
+                  ${pr.is_current_branch ? '<span class="pill pill-info">当前分支</span>' : ''}
+                  <span>${esc(pr.head_branch)}</span>
+                </div>
+              </div>
+              <div class="card-actions">
+                <button class="btn btn-sm" data-action="goto-tab" data-tab="github" data-gh-section="prs">查看 PR →</button>
+                <button class="btn btn-sm" data-action="open-url" data-url="${esc(pr.url)}" title="在 GitHub 打开">↗</button>
+              </div>
+            </div>
+            ${failedNames ? `<div class="card-meta" style="color:var(--err-fg)">失败检查：${esc(failedNames)}</div>` : ''}
+          </div>
+        `;
+      }),
+      ...failingRuns.map((run: any) => `
+          <div class="card card-err">
+            <div class="card-top">
+              <div class="card-title-wrap">
+                <div class="card-title">${esc(run.workflow)}: ${esc(run.title)}</div>
+                <div class="card-meta">
+                  <span class="pill pill-err">CI 失败</span>
+                  <span>${esc(state.github?.repo_slug || '')} · ${esc(run.branch)} · ${relTime(run.updated_at)}</span>
+                </div>
+              </div>
+              <div class="card-actions">
+                <button class="btn btn-sm" data-action="goto-tab" data-tab="github" data-gh-section="runs">查看 CI →</button>
+                <button class="btn btn-sm" data-action="open-url" data-url="${esc(run.url)}" title="在 GitHub 打开">↗</button>
+              </div>
+            </div>
+          </div>
+        `),
+    ].join('');
+    blocks.push(`<div class="section-head"><span class="section-title">远端 PR 与 CI 状态</span><button class="btn-link" data-action="goto-tab" data-tab="github" data-gh-section="issues">查看 ${ghSummary.open_issues ?? 0} 个 Issue →</button></div><div class="card-list">${ciCards}</div>`);
+  }
+
+  // 5. 代码变更概览（一键跳转代码变更）
+  const git = snap.git;
+  if (git?.ok && git.dirty_count > 0) {
+    const latestCommit = (git.recent_commits || [])[0];
+    blocks.push(`
+      <div class="section-head"><span class="section-title">工作区代码变更</span></div>
+      <div class="card">
+        <div class="card-top">
+          <div class="card-title-wrap">
+            <div class="card-title">${esc(git.repo_name)} <span class="pill pill-info">${esc(git.branch)}</span></div>
+            <div class="card-meta">
+              <span>${git.dirty_count} 个未提交文件</span>
+              <span style="color:var(--ok-fg)">+${git.total_additions}</span>
+              <span style="color:var(--err-fg)">-${git.total_deletions}</span>
+            </div>
+            ${latestCommit ? `<div class="card-meta">最新提交：<code>${esc(latestCommit.hash)}</code> ${esc(latestCommit.subject)}</div>` : ''}
+          </div>
+          <div class="card-actions">
+            <button class="btn btn-sm" data-action="goto-tab" data-tab="diff">查看 Diff →</button>
+          </div>
+        </div>
+      </div>
+    `);
+  }
+
+  return blocks.join('');
+}
+
+const HIDDEN_RUN_CONCLUSIONS = new Set(['success', 'cancelled', 'canceled', 'skipped', 'neutral', 'stale']);
+
+function isRunActiveOrFailing(r: any): boolean {
+  if (r.status !== 'completed') return true;
+  return !HIDDEN_RUN_CONCLUSIONS.has((r.conclusion || '').toLowerCase());
+}
+
+function renderGitHubTab(): string {
+  const gh = state.github;
+  const repoSlug = gh?.repo_slug || state.snapshot?.git?.remote_slug || '';
+
+  const allPrs: any[] = gh?.prs || [];
+  const allIssues: any[] = gh?.issues || [];
+  const allRuns: any[] = gh?.runs || [];
+
+  const activePrs = allPrs.filter((p) => (p.state || '').toUpperCase() === 'OPEN');
+  const activeIssues = allIssues.filter((i) => (i.state || 'OPEN').toUpperCase() === 'OPEN');
+  const activeRuns = allRuns.filter(isRunActiveOrFailing);
+
+  const visiblePrs = state.ghShowAll ? allPrs : activePrs;
+  const visibleIssues = state.ghShowAll ? allIssues : activeIssues;
+  const visibleRuns = state.ghShowAll ? allRuns : activeRuns;
+
+  const hiddenTotal =
+    (allPrs.length - activePrs.length) +
+    (allIssues.length - activeIssues.length) +
+    (allRuns.length - activeRuns.length);
+
+  const header = `
+    <div class="section-head">
+      <div class="filter-bar">
+        <button class="chip-filter ${state.ghSection === 'prs' ? 'active' : ''}" data-action="gh-section" data-section="prs">
+          PR 与 CI（${visiblePrs.length}）
+        </button>
+        <button class="chip-filter ${state.ghSection === 'issues' ? 'active' : ''}" data-action="gh-section" data-section="issues">
+          Issue（${visibleIssues.length}）
+        </button>
+        <button class="chip-filter ${state.ghSection === 'runs' ? 'active' : ''}" data-action="gh-section" data-section="runs">
+          CI 记录（${visibleRuns.length}）
+        </button>
+      </div>
+      <div class="card-actions">
+        <button class="btn btn-sm ${state.ghShowAll ? 'btn-active' : ''}" data-action="gh-toggle-all" title="默认隐藏 merged / closed / success / cancelled 等已结束项，点击切换显示全部">
+          ${state.ghShowAll ? '✓ 显示全部' : `显示全部${hiddenTotal > 0 ? ` (+${hiddenTotal})` : ''}`}
+        </button>
+        <button class="btn btn-sm" data-action="refresh-gh" ${state.githubLoading ? 'disabled' : ''}>
+          ${state.githubLoading ? '拉取中...' : '↻ 刷新'}
+        </button>
+      </div>
+    </div>
+    <div class="card-meta">
+      <span>远端仓库：<strong>${esc(repoSlug || '未检测到')}</strong></span>
+      ${gh?.branch ? `<span>· 当前分支：<code>${esc(gh.branch)}</code></span>` : ''}
+      ${gh?.fetched_at ? `<span>· 更新于 ${relTime(gh.fetched_at)}${gh.from_cache ? '（缓存）' : ''}</span>` : ''}
+      ${!state.ghShowAll ? '<span>· 默认隐藏已结束项</span>' : ''}
+    </div>
+  `;
+
+  if ((!gh && state.githubLoading) || gh?.loading) {
+    return `${header}<div class="empty-state">正在后台拉取远端 Issue、PR 与 CI 状态，完成后自动刷新...</div>`;
+  }
+  if (!gh) {
+    return `${header}<div class="empty-state">点击「刷新」拉取远端仓库的 Issue、PR 与 CI 检查状态。</div>`;
+  }
+
+  const errBanner =
+    gh.errors && gh.errors.length > 0
+      ? `<div class="banner-warn">${esc(gh.errors.join(' | '))}</div>`
+      : '';
+
+  if (state.ghSection === 'prs') {
+    const hiddenPrs = allPrs.length - activePrs.length;
+    if (visiblePrs.length === 0) {
+      return `${header}${errBanner}<div class="empty-state">${
+        !state.ghShowAll && hiddenPrs > 0
+          ? `当前无开启中的 PR（已隐藏 ${hiddenPrs} 个已合并/已关闭 PR）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 PR</button></div>`
+          : '当前仓库暂无 PR 记录。'
+      }</div>`;
+    }
+
+    const cards = visiblePrs
+      .map((pr: any) => {
+        const ci = pr.ci || { overall: 'none', passed: 0, failed: 0, pending: 0, total: 0, checks: [] };
+        const ciTone =
+          ci.overall === 'failure'
+            ? 'err'
+            : ci.overall === 'pending'
+              ? 'warn'
+              : ci.overall === 'success'
+                ? 'ok'
+                : 'muted';
+        const ciLabel =
+          ci.total > 0
+            ? `CI ${ciOverallLabel(ci.overall)} (${ci.passed}✓ ${ci.failed}✗ ${ci.pending}◷)`
+            : '无 CI 检查';
+        const statePill =
+          pr.state === 'OPEN'
+            ? pr.is_draft
+              ? '<span class="pill pill-muted">草稿</span>'
+              : '<span class="pill pill-ok">开启中</span>'
+            : pr.state === 'MERGED'
+              ? '<span class="pill pill-info">已合并</span>'
+              : '<span class="pill pill-muted">已关闭</span>';
+
+        const expKey = `pr-checks-${pr.number}`;
+        const manuallyExpanded = state.expandedIds.has(expKey);
+        const autoExpandedFailure = ci.overall === 'failure';
+        const showChecks = manuallyExpanded || autoExpandedFailure;
+        const displayedChecks =
+          !state.ghShowAll && autoExpandedFailure && !manuallyExpanded
+            ? (ci.checks || []).filter((c: any) => c.bucket === 'failed' || c.bucket === 'pending')
+            : (ci.checks || []);
+        const hiddenChecksCount = (ci.checks || []).length - displayedChecks.length;
+        const checksHtml =
+          displayedChecks.length > 0 && showChecks
+            ? `<div class="check-list">${displayedChecks
+                .map((c: any) => {
+                  const icon =
+                    c.bucket === 'failed'
+                      ? '✗'
+                      : c.bucket === 'pending'
+                        ? '◷'
+                        : c.bucket === 'passed'
+                          ? '✓'
+                          : '–';
+                  const pTone =
+                    c.bucket === 'failed'
+                      ? 'pill-err'
+                      : c.bucket === 'pending'
+                        ? 'pill-warn'
+                        : c.bucket === 'passed'
+                          ? 'pill-ok'
+                          : 'pill-muted';
+                  return `
+                    <div class="check-row">
+                      <span class="pill ${pTone}">${icon}</span>
+                      <span class="check-name" title="${esc(c.workflow ? `${c.workflow} / ${c.name}` : c.name)}">${esc(c.name)}</span>
+                      <span style="color:var(--fg-3);font-size:10.5px">${esc(c.status)}</span>
+                      ${c.url ? `<button class="btn-link" data-action="open-url" data-url="${esc(c.url)}">日志 ↗</button>` : ''}
+                    </div>
+                  `;
+                })
+                .join('')}</div>`
+            : '';
+
+        return `
+          <div class="card card-${ciTone === 'muted' ? 'info' : ciTone}">
+            <div class="card-top">
+              <div class="card-title-wrap">
+                <div class="card-title">#${pr.number} ${esc(pr.title)}</div>
+                <div class="card-meta">
+                  ${statePill}
+                  ${pr.is_current_branch ? '<span class="pill pill-info">当前分支</span>' : ''}
+                  <span class="pill pill-${ciTone}">${esc(ciLabel)}</span>
+                  <span>+${pr.additions}/-${pr.deletions}</span>
+                  <span>@${esc(pr.author)} · ${relTime(pr.updated_at)}</span>
+                </div>
+                <div class="card-meta">
+                  <code>${esc(pr.head_branch)}</code> → <code>${esc(pr.base_branch)}</code>
+                  ${pr.review_decision ? `<span class="label-tag">${esc(pr.review_decision)}</span>` : ''}
+                  ${(pr.labels || []).map((lb: string) => `<span class="label-tag">${esc(lb)}</span>`).join('')}
+                </div>
+              </div>
+              <div class="card-actions">
+                <button class="btn btn-sm" data-action="open-url" data-url="${esc(pr.url)}" title="在 GitHub 打开 PR">↗</button>
+              </div>
+            </div>
+            ${
+              ci.checks && ci.checks.length > 0 && (!autoExpandedFailure || hiddenChecksCount > 0 || manuallyExpanded)
+                ? `<div><button class="btn-link" data-action="toggle-expand" data-id="${esc(expKey)}">${
+                    manuallyExpanded
+                      ? '收起检查项 ▴'
+                      : autoExpandedFailure && hiddenChecksCount > 0
+                        ? `展开全部 ${ci.checks.length} 项检查（已隐藏 ${hiddenChecksCount} 项通过/跳过）▾`
+                        : `展开 ${ci.checks.length} 项 CI 检查 ▾`
+                  }</button></div>`
+                : ''
+            }
+            ${checksHtml}
+          </div>
+        `;
+      })
+      .join('');
+    return `${header}${errBanner}<div class="card-list">${cards}</div>`;
+  }
+
+  if (state.ghSection === 'issues') {
+    const hiddenIssues = allIssues.length - activeIssues.length;
+    if (visibleIssues.length === 0) {
+      return `${header}${errBanner}<div class="empty-state">${
+        !state.ghShowAll && hiddenIssues > 0
+          ? `${esc(repoSlug)} 当前无开启中的 Issue（已隐藏 ${hiddenIssues} 个已关闭 Issue）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 Issue</button></div>`
+          : `${esc(repoSlug)} 暂无开启中的 Issue。`
+      }</div>`;
+    }
+    const cards = visibleIssues
+      .map((iss: any) => {
+        const isOpen = (iss.state || 'OPEN').toUpperCase() === 'OPEN';
+        return `
+          <div class="card">
+            <div class="card-top">
+              <div class="card-title-wrap">
+                <div class="card-title">#${iss.number} ${esc(iss.title)}</div>
+                <div class="card-meta">
+                  <span class="pill ${isOpen ? 'pill-ok' : 'pill-muted'}">${isOpen ? '开启中' : '已关闭'}</span>
+                  <span>@${esc(iss.author)} · ${iss.comments_count} 条评论 · ${relTime(iss.updated_at)}</span>
+                  ${(iss.labels || []).map((lb: string) => `<span class="label-tag">${esc(lb)}</span>`).join('')}
+                </div>
+              </div>
+              <div class="card-actions">
+                <button class="btn btn-sm" data-action="open-url" data-url="${esc(iss.url)}" title="在 GitHub 打开 Issue">↗</button>
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+    return `${header}${errBanner}<div class="card-list">${cards}</div>`;
+  }
+
+  // CI Workflow Runs
+  const hiddenRuns = allRuns.length - activeRuns.length;
+  if (visibleRuns.length === 0) {
+    return `${header}${errBanner}<div class="empty-state">${
+      !state.ghShowAll && hiddenRuns > 0
+        ? `当前无运行中或失败的 CI 记录（已隐藏 ${hiddenRuns} 条成功/已取消记录）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 CI 记录</button></div>`
+        : '暂无近期 GitHub Actions 工作流记录。'
+    }</div>`;
+  }
+  const runCards = visibleRuns
+    .map((r: any) => {
+      const tone =
+        r.conclusion === 'failure'
+          ? 'err'
+          : r.status !== 'completed'
+            ? 'warn'
+            : r.conclusion === 'success'
+              ? 'ok'
+              : 'muted';
+      const label =
+        r.status !== 'completed'
+          ? '运行中'
+          : r.conclusion === 'success'
+            ? '成功'
+            : r.conclusion === 'failure'
+              ? '失败'
+              : r.conclusion === 'cancelled'
+                ? '已取消'
+                : (r.conclusion || '完成');
+      return `
+        <div class="card card-${tone === 'muted' ? 'info' : tone}">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">${esc(r.workflow)} — ${esc(r.title)}</div>
+              <div class="card-meta">
+                <span class="pill pill-${tone}">${esc(label)}</span>
+                ${r.is_current_branch ? '<span class="pill pill-info">当前分支</span>' : ''}
+                <code>${esc(r.branch)}</code>
+                <span>${esc(r.event)} · ${relTime(r.updated_at || r.created_at)}</span>
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm" data-action="open-url" data-url="${esc(r.url)}" title="在 GitHub 查看">↗</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+  return `${header}${errBanner}<div class="card-list">${runCards}</div>`;
+}
+
+function renderActivityTab(): string {
+  const snap = state.snapshot;
+  const runningTasks: any[] = snap.transcript?.running_tasks || [];
+  const colabPoller: any = snap.colab_poller || { status: 'idle' };
+  const isColabPolling = colabPoller.status === 'running';
+  const runningSubs: any[] = (snap.subagents || []).filter(
+    (s: any) => s.run_state === 'RUN_STATE_RUNNING',
+  );
+  const totalRunningTasks = runningTasks.length + (isColabPolling ? 1 : 0);
+
+  const pollerCard = isColabPolling
+    ? `
+      <div class="card card-warn">
+        <div class="card-top">
+          <div class="card-title-wrap">
+            <div class="card-title">Colab GPU 轮询申请：${esc(colabPoller.gpu)}（${esc(colabPoller.session_name)}）</div>
+            <div class="card-meta">
+              <span class="pill pill-warn">运行中</span>
+              <span class="pill pill-info">Colab</span>
+              <span>第 ${colabPoller.attempt || 0} 次尝试 · 每 ${colabPoller.interval_sec || 60}s</span>
+              <span data-colab-countdown="${colabPoller.next_attempt_at || 0}">${formatPollerCountdown(colabPoller.next_attempt_at)}</span>
+            </div>
+          </div>
+          <div class="card-actions">
+            <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">Colab →</button>
+            <button class="btn btn-sm btn-danger-soft" data-action="colab-poll-stop">停止轮询</button>
+          </div>
+        </div>
+        ${colabPoller.last_message ? `<div class="card-meta">${esc(colabPoller.last_message)}</div>` : ''}
+      </div>
+    `
+    : '';
+
+  const tasksHtml =
+    totalRunningTasks === 0
+      ? '<div class="empty-state">当前无运行中任务。</div>'
+      : `<div class="card-list">${pollerCard}${runningTasks
+          .map((t) => {
+            const exp = state.expandedIds.has(t.id);
+            return `
+              <div class="card card-warn">
+                <div class="card-top">
+                  <div class="card-title-wrap">
+                    <div class="card-title">${esc(t.summary)}</div>
+                    <div class="card-meta">
+                      <span class="pill pill-warn">运行中</span>
+                      <span class="pill pill-muted">${esc(catLabel(t.category))}</span>
+                      <span>步骤 #${t.step_index} · ${relTime(t.updated_at || t.created_at)}</span>
+                    </div>
+                  </div>
+                  <div class="card-actions">
+                    <button class="btn btn-sm" data-action="toggle-expand" data-id="${esc(t.id)}">${exp ? '收起' : '命令'}</button>
+                  </div>
+                </div>
+                ${exp && t.command ? `<div class="code-block">$ ${esc(t.command)}</div>` : ''}
+              </div>
+            `;
+          })
+          .join('')}</div>`;
+
+  const subCards =
+    runningSubs.length === 0
+      ? '<div class="empty-state">当前无运行中子 Agent。</div>'
+      : `<div class="card-list">${runningSubs
+          .map((s) => {
+            const detail = state.subagentDetailCache.get(s.id);
+            const exp = state.expandedIds.has(`sub-${s.id}`);
+            return `
+              <div class="card card-ok">
+                <div class="card-top">
+                  <div class="card-title-wrap">
+                    <div class="card-title">${esc(s.role || `子 Agent ${s.id.slice(0, 12)}`)}</div>
+                    <div class="card-meta">
+                      <span class="pill pill-ok">运行中</span>
+                      ${s.type_name ? `<span class="pill pill-info">${esc(s.type_name)}</span>` : ''}
+                      <span>${s.steps_count} 步 · ${relTime(s.update_time)}</span>
+                    </div>
+                  </div>
+                  <div class="card-actions">
+                    <button class="btn btn-sm" data-action="inspect-subagent" data-id="${esc(s.id)}">${exp ? '收起' : '详情'}</button>
+                  </div>
+                </div>
+                ${s.latest_focus ? `<div class="card-meta">当前焦点：${esc(s.latest_focus)}</div>` : ''}
+                ${s.last_error ? `<div class="code-block" style="color:var(--err-fg)">${esc(s.last_error)}</div>` : ''}
+                ${s.latest_output ? `<div class="code-block">${esc(s.latest_output)}</div>` : ''}
+                ${
+                  exp
+                    ? `<div class="code-block">${
+                        detail
+                          ? (detail.events || [])
+                              .slice(-8)
+                              .map((ev: any) => `[#${ev.step} ${ev.kind === 'error' ? '错误' : '输出'}] ${ev.text}`)
+                              .join('\n\n') || '暂无输出步骤'
+                          : '正在加载详情...'
+                      }</div>`
+                    : ''
+                }
+              </div>
+            `;
+          })
+          .join('')}</div>`;
+
+  return `
+    <div class="section-head"><span class="section-title">运行中任务（${totalRunningTasks}）</span></div>
+    ${tasksHtml}
+    <div class="section-head"><span class="section-title">运行中子 Agent（${runningSubs.length}）</span></div>
+    ${subCards}
+  `;
+}
+
+function formatDiffLines(diffText: string): string {
+  return diffText
+    .split('\n')
+    .map((line) => {
+      const escaped = esc(line);
+      if (line.startsWith('+') && !line.startsWith('+++')) {
+        return `<span class="diff-line-add">${escaped}</span>`;
+      }
+      if (line.startsWith('-') && !line.startsWith('---')) {
+        return `<span class="diff-line-del">${escaped}</span>`;
+      }
+      if (line.startsWith('@@')) {
+        return `<span class="diff-line-hunk">${escaped}</span>`;
+      }
+      return escaped;
+    })
+    .join('\n');
+}
+
+function renderDiffTab(): string {
+  const git = state.snapshot?.git;
+  if (!git || !git.ok) {
+    return `<div class="empty-state">${esc(git?.error || '请先在顶部选择一个 Git 仓库以查看代码变更。')}</div>`;
+  }
+
+  const summary = `
+    <div class="card">
+      <div class="card-top">
+        <div class="card-title-wrap">
+          <div class="card-title">${esc(git.repo_name)} <span class="pill pill-info">${esc(git.branch)}</span></div>
+          <div class="card-meta">
+            <span>${git.dirty_count} 个变更文件</span>
+            <span style="color:var(--ok-fg)">+${git.total_additions}</span>
+            <span style="color:var(--err-fg)">-${git.total_deletions}</span>
+            ${git.ahead || git.behind ? `<span>领先 ${git.ahead} / 落后 ${git.behind}</span>` : ''}
+            ${git.remote_slug ? `<span>· ${esc(git.remote_slug)}</span>` : ''}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const files: any[] = git.files || [];
+  const filesHtml =
+    files.length === 0
+      ? '<div class="empty-state">工作区干净，暂无未提交修改。</div>'
+      : `<div class="card-list">${files
+          .map((f) => {
+            const diffKey = `${git.repo_path}::${f.path}`;
+            const exp = state.expandedIds.has(diffKey);
+            const cachedDiff = state.diffCache.get(diffKey);
+            const statusPill = f.untracked
+              ? '<span class="pill pill-warn">未跟踪</span>'
+              : f.staged && f.unstaged
+                ? '<span class="pill pill-info">暂存+修改</span>'
+                : f.staged
+                  ? '<span class="pill pill-ok">已暂存</span>'
+                  : '<span class="pill pill-muted">已修改</span>';
+            return `
+              <div class="card">
+                <div class="card-top">
+                  <div class="card-title-wrap">
+                    <div class="card-title" style="font-family:var(--font-mono);font-size:12px">${esc(f.path)}</div>
+                    <div class="card-meta">
+                      ${statusPill}
+                      <span style="color:var(--ok-fg)">+${f.additions}</span>
+                      <span style="color:var(--err-fg)">-${f.deletions}</span>
+                    </div>
+                  </div>
+                  <div class="card-actions">
+                    <button class="btn btn-sm" data-action="open-file" data-path="${esc(f.abs_path)}" title="在 Antigravity 中打开文件">打开</button>
+                    <button class="btn btn-sm" data-action="toggle-diff" data-repo="${esc(git.repo_path)}" data-file="${esc(f.path)}">${exp ? '收起' : 'Diff'}</button>
+                  </div>
+                </div>
+                ${
+                  exp
+                    ? `<div class="code-block">${
+                        cachedDiff ? formatDiffLines(cachedDiff.diff || '') : '正在加载 Diff...'
+                      }</div>`
+                    : ''
+                }
+              </div>
+            `;
+          })
+          .join('')}</div>`;
+
+  const commits: any[] = git.recent_commits || [];
+  const commitStatusBadge = (st: string): string => {
+    if (st === 'A') return '<span class="pill pill-ok">新增</span>';
+    if (st === 'D') return '<span class="pill pill-err">删除</span>';
+    if (st === 'R') return '<span class="pill pill-info">重命名</span>';
+    return '<span class="pill pill-muted">修改</span>';
+  };
+  const commitsHtml =
+    commits.length > 0
+      ? `
+        <div class="section-head"><span class="section-title">近期提交（点击展开文件与 Diff）</span></div>
+        <div class="card-list">
+          ${commits
+            .map((c) => {
+              const commitKey = `commit::${git.repo_path}::${c.hash}`;
+              const commitExp = state.expandedIds.has(commitKey);
+              const cachedCommit = state.commitFilesCache.get(`${git.repo_path}::${c.hash}`);
+
+              let detailHtml = '';
+              if (commitExp) {
+                if (!cachedCommit) {
+                  detailHtml = '<div class="commit-detail"><div class="card-meta">正在加载提交文件列表...</div></div>';
+                } else if (!cachedCommit.ok) {
+                  detailHtml = `<div class="commit-detail"><div class="card-meta" style="color:var(--err-fg)">${esc(cachedCommit.error || '加载失败')}</div></div>`;
+                } else {
+                  const cFiles: any[] = cachedCommit.files || [];
+                  const filesTree =
+                    cFiles.length === 0
+                      ? '<div class="card-meta">该提交无文件变更。</div>'
+                      : `<div class="commit-files">${cFiles
+                          .map((cf) => {
+                            const cfKey = `cdiff::${git.repo_path}::${c.hash}::${cf.path}`;
+                            const cfExp = state.expandedIds.has(cfKey);
+                            const cachedCfDiff = state.commitDiffCache.get(`${git.repo_path}::${c.hash}::${cf.path}`);
+                            return `
+                              <div class="commit-file-item">
+                                <div class="commit-file-row">
+                                  ${commitStatusBadge(cf.status)}
+                                  <span class="commit-file-path">${esc(cf.path)}</span>
+                                  <span style="font-size:11px;white-space:nowrap">
+                                    ${
+                                      cf.binary
+                                        ? '<span style="color:var(--fg-3)">二进制</span>'
+                                        : `<span style="color:var(--ok-fg)">+${cf.additions}</span> <span style="color:var(--err-fg)">-${cf.deletions}</span>`
+                                    }
+                                  </span>
+                                  <div class="card-actions">
+                                    ${
+                                      cf.status !== 'D'
+                                        ? `<button class="btn btn-sm" data-action="open-file" data-path="${esc(cf.abs_path)}" title="在 Antigravity 中打开文件">打开</button>`
+                                        : ''
+                                    }
+                                    <button class="btn btn-sm" data-action="toggle-commit-diff" data-repo="${esc(git.repo_path)}" data-hash="${esc(c.hash)}" data-file="${esc(cf.path)}">${cfExp ? '收起' : 'Diff ▾'}</button>
+                                  </div>
+                                </div>
+                                ${
+                                  cfExp
+                                    ? `<div class="code-block">${
+                                        cachedCfDiff
+                                          ? cachedCfDiff.ok
+                                            ? formatDiffLines(cachedCfDiff.diff || '')
+                                            : esc(cachedCfDiff.error || '加载失败')
+                                          : '正在加载文件 Diff...'
+                                      }</div>`
+                                    : ''
+                                }
+                              </div>
+                            `;
+                          })
+                          .join('')}</div>`;
+                  detailHtml = `
+                    <div class="commit-detail">
+                      ${cachedCommit.body ? `<div class="commit-body">${esc(cachedCommit.body)}</div>` : ''}
+                      <div class="card-meta">
+                        <span>共 ${cachedCommit.file_count} 个文件</span>
+                        <span style="color:var(--ok-fg)">+${cachedCommit.total_additions}</span>
+                        <span style="color:var(--err-fg)">-${cachedCommit.total_deletions}</span>
+                      </div>
+                      ${filesTree}
+                    </div>
+                  `;
+                }
+              }
+
+              return `
+                <div class="card">
+                  <div class="card-top">
+                    <div class="card-title-wrap">
+                      <div class="card-title">
+                        <code style="color:var(--info-fg);margin-right:4px">${esc(c.hash)}</code>${esc(c.subject)}
+                      </div>
+                      <div class="card-meta">
+                        <span>${esc(c.author)} · ${esc(c.rel_time)}</span>
+                      </div>
+                    </div>
+                    <div class="card-actions">
+                      <button class="btn btn-sm" data-action="toggle-commit" data-repo="${esc(git.repo_path)}" data-hash="${esc(c.hash)}">${commitExp ? '收起 ▴' : '展开文件 ▾'}</button>
+                    </div>
+                  </div>
+                  ${detailHtml}
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      `
+      : '';
+
+  return `${summary}<div class="section-head"><span class="section-title">变更文件（${files.length}）</span></div>${filesHtml}${commitsHtml}`;
+}
+
+function formatPollerCountdown(nextAttemptAt?: number): string {
+  if (!nextAttemptAt || nextAttemptAt <= 0) return '';
+  const rem = Math.max(0, Math.ceil(nextAttemptAt - Date.now() / 1000));
+  return rem > 0 ? `下次尝试：${rem}s 后` : '正在请求...';
+}
+
+function updateColabCountdowns(): void {
+  document.querySelectorAll<HTMLElement>('[data-colab-countdown]').forEach((el) => {
+    const ts = Number(el.dataset.colabCountdown || 0);
+    el.textContent = formatPollerCountdown(ts);
+  });
+}
+
+function renderColabTab(): string {
+  const snap = state.snapshot;
+  const live = snap.colab_live || { active_sessions: [], active_count: 0, cli_options: {} };
+  const liveSessions: any[] = live.active_sessions || [];
+  const cliOpts = live.cli_options || { available: false, gpu_candidates: [], supports_high_mem: false };
+  const gpuCandidates: string[] = cliOpts.gpu_candidates || [];
+  const poller = snap.colab_poller || { status: 'idle', logs: [] };
+  const isPolling = poller.status === 'running';
+
+  const selectedGpu =
+    state.colabGpu && gpuCandidates.includes(state.colabGpu)
+      ? state.colabGpu
+      : gpuCandidates.includes('A100')
+        ? 'A100'
+        : gpuCandidates[0] || '';
+  const sessionInputVal = state.colabSessionName || (selectedGpu ? `colab-${selectedGpu.toLowerCase()}` : 'colab-gpu');
+
+  const liveHtml =
+    liveSessions.length === 0
+      ? `<div class="empty-state">
+          <div>当前无活跃 Colab 实例（0 个有效会话）</div>
+          <div style="margin-top:4px;font-size:11px;color:var(--fg-3)">实时状态来源：<code>~/.config/colab-cli/sessions.json</code></div>
+        </div>`
+      : `<div class="card-list">${liveSessions
+          .map((s) => {
+            const stopping = state.colabStoppingSessions.has(s.name);
+            return `
+              <div class="card card-ok">
+                <div class="card-top">
+                  <div class="card-title-wrap">
+                    <div class="card-title">${esc(s.name)}</div>
+                    <div class="card-meta">
+                      <span class="pill pill-ok">活跃</span>
+                      ${s.accelerator ? `<span class="pill pill-info">${esc(s.accelerator)}</span>` : ''}
+                      ${s.machine_shape === 'HIGH_MEM' ? '<span class="pill pill-muted">大内存</span>' : ''}
+                      ${s.created_at ? `<span>${relTime(s.created_at)}</span>` : ''}
+                    </div>
+                    ${s.endpoint ? `<div class="card-meta"><code>${esc(s.endpoint)}</code></div>` : ''}
+                  </div>
+                  <div class="card-actions">
+                    <button class="btn btn-sm btn-danger-soft" data-action="colab-stop" data-session="${esc(s.name)}" ${stopping ? 'disabled' : ''}>${stopping ? '停止中...' : '停止实例'}</button>
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join('')}</div>`;
+
+  const pollerStatusPill =
+    poller.status === 'running'
+      ? `<span class="pill pill-warn">轮询中 · 第 ${poller.attempt || 0} 次</span>`
+      : poller.status === 'acquired'
+        ? '<span class="pill pill-ok">已申请成功</span>'
+        : poller.status === 'cancelled'
+          ? '<span class="pill pill-muted">已停止</span>'
+          : poller.status === 'error'
+            ? '<span class="pill pill-err">异常</span>'
+            : '<span class="pill pill-muted">空闲</span>';
+
+  const gpuOptionsHtml =
+    gpuCandidates.length > 0
+      ? gpuCandidates
+          .map((g) => `<option value="${esc(g)}" ${g === selectedGpu ? 'selected' : ''}>${esc(g)}</option>`)
+          .join('')
+      : cliOpts.loading
+        ? '<option value="">正在读取 colab CLI 型号...</option>'
+        : '<option value="">未检测到可用型号</option>';
+
+  const pollerLogs: string[] = poller.logs || [];
+  const pollerHtml = `
+    <div class="card ${isPolling ? 'card-warn' : poller.status === 'acquired' ? 'card-ok' : ''}">
+      <div class="card-top">
+        <div class="card-title-wrap">
+          <div class="card-title">自动轮询申请 Colab GPU</div>
+          <div class="card-meta">
+            ${pollerStatusPill}
+            <span>间隔 1 分钟 · 单次请求防限流</span>
+            ${
+              isPolling && poller.next_attempt_at
+                ? `<span data-colab-countdown="${poller.next_attempt_at}">${formatPollerCountdown(poller.next_attempt_at)}</span>`
+                : ''
+            }
+          </div>
+        </div>
+      </div>
+
+      ${!cliOpts.available && cliOpts.error ? `<div class="banner-warn">${esc(cliOpts.error)}</div>` : ''}
+
+      <div class="colab-form-grid">
+        <label class="input-wrap" title="候选型号透传自 colab new --help">
+          <span class="select-label">GPU 型号</span>
+          <select id="colab-gpu-select" ${isPolling || gpuCandidates.length === 0 ? 'disabled' : ''}>
+            ${gpuOptionsHtml}
+          </select>
+        </label>
+        <label class="input-wrap grow" title="分配到的 Colab 会话名称（colab new -s）">
+          <span class="select-label">会话名</span>
+          <input id="colab-session-input" class="input-text" type="text" value="${esc(sessionInputVal)}" placeholder="colab-a100" ${isPolling ? 'disabled' : ''} />
+        </label>
+        ${
+          cliOpts.supports_high_mem
+            ? `<label class="checkbox-label" title="透传 --high-mem 参数">
+                <input id="colab-high-mem" type="checkbox" ${state.colabHighMem ? 'checked' : ''} ${isPolling ? 'disabled' : ''} />
+                <span>高内存 (--high-mem)</span>
+              </label>`
+            : ''
+        }
+      </div>
+
+      <div class="colab-action-row">
+        <div class="card-actions">
+          ${
+            isPolling
+              ? `<button class="btn btn-sm btn-danger-soft" data-action="colab-poll-stop" ${state.colabPollSubmitting ? 'disabled' : ''}>停止轮询任务</button>`
+              : `<button class="btn btn-sm btn-primary-soft" data-action="colab-poll-start" ${state.colabPollSubmitting || !cliOpts.available || gpuCandidates.length === 0 ? 'disabled' : ''}>启动 1 分钟轮询申请</button>`
+          }
+        </div>
+        <span style="font-size:11px;color:var(--fg-3)">可选型号透传自 <code>colab new --help</code></span>
+      </div>
+
+      ${poller.probe_output ? `<div class="code-block">${esc(poller.probe_output)}</div>` : ''}
+      ${pollerLogs.length > 0 ? `<div class="code-block">${esc(pollerLogs.slice(-10).join('\n'))}</div>` : ''}
+    </div>
+  `;
+
+  return `
+    <div class="section-head"><span class="section-title">当前活跃 Colab 实例（${liveSessions.length}）</span></div>
+    ${liveHtml}
+    <div class="section-head"><span class="section-title">GPU 轮询申请任务</span></div>
+    ${pollerHtml}
+  `;
+}
+
+// --- Event Wiring ---
+function setupListeners(): void {
+  document.getElementById('tab-bar')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('.tab');
+    if (!btn || !btn.dataset.tab) return;
+    state.activeTab = btn.dataset.tab as TabKey;
+    renderHeaderBadges();
+    renderMain();
+    if (state.activeTab === 'github' && !state.github) {
+      void loadGitHub(false);
+    }
+  });
+
+  document.getElementById('sel-session')?.addEventListener('change', async (ev) => {
+    const val = (ev.target as HTMLSelectElement).value;
+    state.selectedSessionId = val;
+    state.selectedRepoPath = '';
+    state.lastRevision = null;
+    state.github = null;
+    state.githubRepoLoaded = '';
+    void callTool('save_preferences', { session_id: val, repo_path: '' });
+    await pollLocal(false);
+  });
+
+  document.getElementById('sel-repo')?.addEventListener('change', async (ev) => {
+    const val = (ev.target as HTMLSelectElement).value;
+    state.selectedRepoPath = val;
+    state.lastRevision = null;
+    state.github = null;
+    state.githubRepoLoaded = '';
+    void callTool('save_preferences', { repo_path: val });
+    await pollLocal(false);
+    await loadGitHub(false);
+  });
+
+  document.getElementById('sel-tail')?.addEventListener('change', async (ev) => {
+    state.tailMb = Number((ev.target as HTMLSelectElement).value) || 6;
+    state.lastRevision = null;
+    await pollLocal(true);
+  });
+
+  document.getElementById('btn-unread')?.addEventListener('click', () => {
+    state.unreadOnly = !state.unreadOnly;
+    renderHeaderStatus();
+    renderHeaderBadges();
+    renderMain();
+  });
+
+  document.getElementById('btn-mark-reviewed')?.addEventListener('click', async () => {
+    const snap = state.snapshot;
+    if (!snap?.active_session_id) return;
+    const step = snap.transcript?.latest_step ?? 0;
+    const ts = snap.transcript?.latest_timestamp || undefined;
+    await callTool('mark_reviewed', {
+      session_id: snap.active_session_id,
+      step_index: step,
+      timestamp: ts,
+    });
+    showToast(`已标记审阅至步骤 #${step}`);
+    await pollLocal(true);
+  });
+
+  document.getElementById('btn-clear-watermark')?.addEventListener('click', async () => {
+    const sid = state.snapshot?.active_session_id;
+    if (!sid) return;
+    await callTool('clear_watermark', { session_id: sid });
+    state.unreadOnly = false;
+    showToast('已重置审阅水位线');
+    await pollLocal(true);
+  });
+
+  document.getElementById('btn-pause')?.addEventListener('click', () => {
+    state.paused = !state.paused;
+    renderHeaderStatus();
+  });
+
+  document.getElementById('btn-refresh')?.addEventListener('click', () => {
+    void pollLocal(true);
+    void loadGitHub(true);
+    showToast('正在刷新本地与 GitHub 数据...');
+  });
+
+  document.getElementById('btn-toggle-steps')?.addEventListener('click', () => {
+    state.stepsExpanded = !state.stepsExpanded;
+    renderHeaderStatus();
+  });
+
+  // Delegated form inputs inside main content (Colab GPU poller controls)
+  document.getElementById('content')?.addEventListener('change', (ev) => {
+    const target = ev.target as HTMLElement;
+    if (target.id === 'colab-gpu-select') {
+      const val = (target as HTMLSelectElement).value;
+      state.colabGpu = val;
+      if (!state.colabSessionDirty && val) {
+        state.colabSessionName = `colab-${val.toLowerCase()}`;
+        const inp = document.getElementById('colab-session-input') as HTMLInputElement | null;
+        if (inp) inp.value = state.colabSessionName;
+      }
+    } else if (target.id === 'colab-high-mem') {
+      state.colabHighMem = (target as HTMLInputElement).checked;
+    }
+  });
+
+  document.getElementById('content')?.addEventListener('input', (ev) => {
+    const target = ev.target as HTMLElement;
+    if (target.id === 'colab-session-input') {
+      state.colabSessionName = (target as HTMLInputElement).value;
+      state.colabSessionDirty = true;
+    }
+  });
+
+  // Delegated clicks inside main content
+  document.getElementById('content')?.addEventListener('click', async (ev) => {
+    const el = (ev.target as HTMLElement).closest<HTMLElement>('[data-action]');
+    if (!el) return;
+    const action = el.dataset.action;
+
+    if (action === 'goto-tab' && el.dataset.tab) {
+      state.activeTab = el.dataset.tab as TabKey;
+      if (el.dataset.ghSection) {
+        state.ghSection = el.dataset.ghSection as AppState['ghSection'];
+      }
+      if (el.dataset.inspectSubagent) {
+        const sid = el.dataset.inspectSubagent;
+        state.expandedIds.add(`sub-${sid}`);
+        void callTool('get_subagent_detail', { subagent_id: sid }).then((data) => {
+          if (data) {
+            state.subagentDetailCache.set(sid, data);
+            renderMain();
+          }
+        });
+      }
+      renderHeaderBadges();
+      renderMain();
+      const contentEl = document.getElementById('content');
+      if (contentEl) contentEl.scrollTop = 0;
+      if (state.activeTab === 'github' && !state.github) void loadGitHub(false);
+    } else if (action === 'toggle-expand' && el.dataset.id) {
+      if (state.expandedIds.has(el.dataset.id)) state.expandedIds.delete(el.dataset.id);
+      else state.expandedIds.add(el.dataset.id);
+      renderMain();
+    } else if (action === 'dismiss' && el.dataset.id) {
+      const sid = state.snapshot?.active_session_id;
+      if (sid) {
+        await callTool('dismiss_item', { session_id: sid, item_id: el.dataset.id });
+        await pollLocal();
+      }
+    } else if (action === 'clear-dismissed') {
+      const sid = state.snapshot?.active_session_id;
+      if (sid) {
+        await callTool('clear_dismissed', { session_id: sid });
+        await pollLocal();
+      }
+    } else if (action === 'gh-section' && el.dataset.section) {
+      state.ghSection = el.dataset.section as AppState['ghSection'];
+      renderMain();
+    } else if (action === 'gh-toggle-all') {
+      state.ghShowAll = !state.ghShowAll;
+      renderMain();
+    } else if (action === 'refresh-gh') {
+      await loadGitHub(true);
+    } else if (action === 'open-url' && el.dataset.url) {
+      await openExternalUrl(el.dataset.url);
+    } else if (action === 'open-file' && el.dataset.path) {
+      await openFileInIde(el.dataset.path);
+    } else if (action === 'toggle-diff' && el.dataset.repo && el.dataset.file) {
+      const key = `${el.dataset.repo}::${el.dataset.file}`;
+      if (state.expandedIds.has(key)) {
+        state.expandedIds.delete(key);
+        renderMain();
+      } else {
+        state.expandedIds.add(key);
+        renderMain();
+        const data = await callTool('get_file_diff', {
+          repo_path: el.dataset.repo,
+          file_path: el.dataset.file,
+        });
+        if (data) {
+          state.diffCache.set(key, data);
+          renderMain();
+        }
+      }
+    } else if (action === 'toggle-commit' && el.dataset.repo && el.dataset.hash) {
+      const repo = el.dataset.repo;
+      const hash = el.dataset.hash;
+      const expKey = `commit::${repo}::${hash}`;
+      const cacheKey = `${repo}::${hash}`;
+      if (state.expandedIds.has(expKey)) {
+        state.expandedIds.delete(expKey);
+        renderMain();
+      } else {
+        state.expandedIds.add(expKey);
+        renderMain();
+        if (!state.commitFilesCache.has(cacheKey)) {
+          const data = await callTool('get_commit_files', {
+            repo_path: repo,
+            commit_hash: hash,
+          });
+          if (data) {
+            state.commitFilesCache.set(cacheKey, data);
+            renderMain();
+          }
+        }
+      }
+    } else if (action === 'toggle-commit-diff' && el.dataset.repo && el.dataset.hash && el.dataset.file) {
+      const repo = el.dataset.repo;
+      const hash = el.dataset.hash;
+      const file = el.dataset.file;
+      const expKey = `cdiff::${repo}::${hash}::${file}`;
+      const cacheKey = `${repo}::${hash}::${file}`;
+      if (state.expandedIds.has(expKey)) {
+        state.expandedIds.delete(expKey);
+        renderMain();
+      } else {
+        state.expandedIds.add(expKey);
+        renderMain();
+        if (!state.commitDiffCache.has(cacheKey)) {
+          const data = await callTool('get_commit_file_diff', {
+            repo_path: repo,
+            commit_hash: hash,
+            file_path: file,
+          });
+          if (data) {
+            state.commitDiffCache.set(cacheKey, data);
+            renderMain();
+          }
+        }
+      }
+    } else if (action === 'colab-poll-start') {
+      if (state.colabPollSubmitting) return;
+      const gpuSel = document.getElementById('colab-gpu-select') as HTMLSelectElement | null;
+      const sessInp = document.getElementById('colab-session-input') as HTMLInputElement | null;
+      const hmInp = document.getElementById('colab-high-mem') as HTMLInputElement | null;
+      const gpu = gpuSel?.value || state.colabGpu;
+      const sessionName = (sessInp?.value || state.colabSessionName || '').trim();
+      const highMem = hmInp ? hmInp.checked : state.colabHighMem;
+      if (!gpu) {
+        showToast('请先选择要申请的 GPU 型号', true);
+        return;
+      }
+      state.colabGpu = gpu;
+      state.colabSessionName = sessionName || `colab-${gpu.toLowerCase()}`;
+      state.colabHighMem = highMem;
+      state.colabPollSubmitting = true;
+      renderMain();
+      try {
+        const res = await callTool('colab_poll_start', {
+          gpu,
+          session_name: state.colabSessionName,
+          high_mem: highMem,
+          interval_sec: 60,
+        });
+        if (!res?.ok) {
+          showToast(`启动轮询失败：${res?.error || '未知错误'}`, true);
+        } else {
+          showToast(`已启动 ${gpu} 轮询申请（每 1 分钟）`);
+        }
+      } catch (err: any) {
+        showToast(`启动轮询失败：${err?.message || err}`, true);
+      } finally {
+        state.colabPollSubmitting = false;
+        await pollLocal(true);
+      }
+    } else if (action === 'colab-poll-stop') {
+      if (state.colabPollSubmitting) return;
+      state.colabPollSubmitting = true;
+      renderMain();
+      try {
+        await callTool('colab_poll_stop', {});
+        showToast('已停止 Colab GPU 轮询任务');
+      } catch (err: any) {
+        showToast(`停止轮询失败：${err?.message || err}`, true);
+      } finally {
+        state.colabPollSubmitting = false;
+        await pollLocal(true);
+      }
+    } else if (action === 'colab-stop' && el.dataset.session) {
+      const sess = el.dataset.session;
+      if (state.colabStoppingSessions.has(sess)) return;
+      state.colabStoppingSessions.add(sess);
+      renderMain();
+      showToast(`正在停止 Colab 实例 ${sess}...`);
+      try {
+        const res = await callTool('colab_stop', { session_name: sess });
+        if (!res?.ok) {
+          showToast(`停止失败：${res?.error || '未知错误'}`, true);
+        } else {
+          showToast(`已停止 Colab 实例 ${sess}`);
+        }
+      } catch (err: any) {
+        showToast(`停止失败：${err?.message || err}`, true);
+      } finally {
+        state.colabStoppingSessions.delete(sess);
+        await pollLocal(true);
+      }
+    } else if (action === 'inspect-subagent' && el.dataset.id) {
+      const sid = el.dataset.id;
+      const key = `sub-${sid}`;
+      if (state.expandedIds.has(key)) {
+        state.expandedIds.delete(key);
+        renderMain();
+      } else {
+        state.expandedIds.add(key);
+        const data = await callTool('get_subagent_detail', { subagent_id: sid });
+        if (data) state.subagentDetailCache.set(sid, data);
+        renderMain();
+      }
+    }
+  });
+}
+
+// --- Bootstrap ---
+async function boot(): Promise<void> {
+  setupListeners();
+  perfConnectEnd = performance.now();
+
+  await pollLocal(false);
+
+  pollTimer = window.setInterval(() => {
+    if (!state.paused) {
+      void pollLocal(false);
+    }
+  }, 2500);
+
+  window.setInterval(() => {
+    updateColabCountdowns();
+  }, 1000);
+}
+
+boot().catch((err) => {
+  console.error('Review Pane boot error:', err);
+  const el = document.getElementById('content');
+  if (el) {
+    el.innerHTML = `<div class="empty-state">初始化失败：${esc(err?.message || err)}</div>`;
+  }
+});

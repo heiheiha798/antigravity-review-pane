@@ -1,0 +1,50 @@
+name: Publish GitHub Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Create or Update GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate versions and render release notes from CHANGELOG.md
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 scripts/create_release.py \
+            --tag "${TAG_NAME}" \
+            --check-versions \
+            --render-only \
+            --out-notes /tmp/release_notes_curated.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            echo "Release ${TAG_NAME} already exists; updating notes."
+            gh release edit "${TAG_NAME}" \
+              --title "Review Pane ${TAG_NAME}" \
+              --notes-file /tmp/release_notes_curated.md
+          else
+            gh release create "${TAG_NAME}" \
+              --title "Review Pane ${TAG_NAME}" \
+              --notes-file /tmp/release_notes_curated.md
+          fi

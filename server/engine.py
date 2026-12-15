@@ -1,0 +1,512 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from server.colab_info import COLAB_POLLER, get_live_colab_sessions, stop_colab_session
+from server.conversations import (
+    get_session_meta,
+    get_subagent_detail,
+    get_transcript_path,
+    list_running_child_subagents,
+    list_sessions,
+)
+from server.git_info import (
+    discover_repos,
+    get_commit_file_diff,
+    get_commit_files,
+    get_file_diff,
+    get_git_status,
+)
+from server.github_info import get_cached_github_data, get_github_data
+from server.state import ReviewStateStore
+from server.transcript import TranscriptTailer
+
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+_DATA_DIR = os.environ.get(
+    "REVIEW_PANE_DATA_DIR",
+    str(Path.home() / ".gemini" / "antigravity" / "plugin_data" / "review-pane"),
+)
+STORE = ReviewStateStore(_DATA_DIR)
+TAILER = TranscriptTailer()
+_PERF_LOCK = threading.Lock()
+_PERF_LOG_PATH = STORE.data_dir / "rpc_perf.log"
+
+
+def log_perf(event: str, ms: float, extra: str = "") -> None:
+    try:
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] {event} {ms:.2f}ms {extra}\n"
+        with _PERF_LOCK:
+            if _PERF_LOG_PATH.exists() and _PERF_LOG_PATH.stat().st_size > 200_000:
+                _PERF_LOG_PATH.write_text("", encoding="utf-8")
+            with _PERF_LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+    except Exception:
+        pass
+
+
+def _resolve_session_and_repo(
+    session_id: str | None,
+    repo_path: str | None,
+    tail_bytes: int = 6_000_000,
+) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]], str, dict[str, Any]]:
+    sessions = list_sessions(limit=25)
+    active_sid = (
+        (session_id or "").strip()
+        or (STORE.get_pref("last_session_id") or "").strip()
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    )
+    session_ids = {s["id"] for s in sessions}
+    if active_sid and active_sid not in session_ids:
+        if not get_transcript_path(active_sid).exists():
+            active_sid = ""
+    if not active_sid and sessions:
+        active_sid = sessions[0]["id"]
+
+    transcript_data = (
+        TAILER.poll(active_sid, get_transcript_path(active_sid), tail_bytes=tail_bytes)
+        if active_sid
+        else TAILER._empty_snapshot("")
+    )
+
+    inferred_repos = transcript_data.get("inferred_repos") or []
+    repos = discover_repos(extra_paths=inferred_repos)
+    repo_paths = {r["path"] for r in repos}
+
+    active_repo = (repo_path or "").strip() or (STORE.get_pref("last_repo_path") or "").strip()
+    if active_repo and not os.path.isdir(active_repo):
+        active_repo = ""
+    if not active_repo:
+        if inferred_repos:
+            active_repo = inferred_repos[0]
+        elif repos:
+            active_repo = repos[0]["path"]
+    if active_repo and active_repo not in repo_paths and os.path.isdir(active_repo):
+        repos = discover_repos(extra_paths=[active_repo, *inferred_repos])
+
+    return sessions, active_sid, repos, active_repo, transcript_data
+
+
+def build_local_snapshot(
+    session_id: str | None = None,
+    repo_path: str | None = None,
+    tail_mb: int = 6,
+    fast_cold_bytes: int | None = None,
+) -> dict[str, Any]:
+    tail_bytes = fast_cold_bytes if fast_cold_bytes else max(1, min(int(tail_mb), 16)) * 1_000_000
+    sessions, active_sid, repos, active_repo, transcript_data = _resolve_session_and_repo(
+        session_id, repo_path, tail_bytes=tail_bytes
+    )
+
+    session_meta = get_session_meta(active_sid) if active_sid else {}
+    running_subagents = (
+        list_running_child_subagents(active_sid, limit=20)
+        if active_sid
+        else []
+    )
+    git_data = get_git_status(active_repo) if active_repo else {"ok": False, "files": [], "recent_commits": []}
+    live_colab = get_live_colab_sessions(
+        blocking_cli_probe=False,
+        on_cli_ready=lambda: ENGINE.trigger_refresh(),
+    )
+    gh_cached, gh_stale = get_cached_github_data(active_repo, store=STORE) if active_repo else (None, True)
+    watermark = STORE.get_watermark(active_sid) if active_sid else None
+    dismissed = STORE.list_dismissed(active_sid) if active_sid else []
+
+    wm_step = watermark["last_reviewed_step"] if watermark else -1
+    unread_running = sum(
+        1 for t in transcript_data.get("running_tasks", []) if t.get("step_index", 0) > wm_step
+    )
+
+    return {
+        "sessions": sessions,
+        "active_session_id": active_sid,
+        "session_meta": session_meta,
+        "repos": repos,
+        "active_repo_path": active_repo,
+        "transcript": {
+            "file_size": transcript_data["file_size"],
+            "latest_step": transcript_data["latest_step"],
+            "latest_timestamp": transcript_data["latest_timestamp"],
+            "focus": transcript_data["focus"],
+            "focus_time": transcript_data["focus_time"],
+            "steps": transcript_data["steps"],
+            "latest_agent_message": transcript_data.get("latest_agent_message", ""),
+            "latest_agent_message_step": transcript_data.get("latest_agent_message_step", -1),
+            "latest_agent_message_time": transcript_data.get("latest_agent_message_time", ""),
+            "running_tasks": transcript_data["running_tasks"],
+            "inferred_repos": transcript_data["inferred_repos"],
+        },
+        "colab_live": live_colab,
+        "colab_poller": COLAB_POLLER.get_state(),
+        "github_cached": gh_cached,
+        "github_stale": gh_stale,
+        "subagents": running_subagents,
+        "git": git_data,
+        "watermark": watermark,
+        "dismissed": dismissed,
+        "counts": {
+            "running_tasks": len(transcript_data["running_tasks"]),
+            "running_subagents": len(running_subagents),
+            "unread_timeline": unread_running,
+            "dirty_files": git_data.get("dirty_count", 0) if git_data.get("ok") else 0,
+            "live_colab_sessions": live_colab.get("active_count", 0),
+        },
+    }
+
+
+def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
+    sig = {
+        "sid": snap.get("active_session_id"),
+        "repo": snap.get("active_repo_path"),
+        "run": (snap.get("session_meta") or {}).get("run_state"),
+        "step": (snap.get("transcript") or {}).get("latest_step"),
+        "fsize": (snap.get("transcript") or {}).get("file_size"),
+        "focus": (snap.get("transcript") or {}).get("focus"),
+        "steps": (snap.get("transcript") or {}).get("steps"),
+        "msg": (snap.get("transcript") or {}).get("latest_agent_message_step"),
+        "git": (
+            (snap.get("git") or {}).get("branch"),
+            (snap.get("git") or {}).get("dirty_count"),
+            (snap.get("git") or {}).get("total_additions"),
+            (snap.get("git") or {}).get("total_deletions"),
+            ((snap.get("git") or {}).get("recent_commits") or [{}])[0].get("hash"),
+        ),
+        "colab": (
+            (snap.get("colab_live") or {}).get("active_count"),
+            [s.get("name") for s in ((snap.get("colab_live") or {}).get("active_sessions") or [])],
+            ((snap.get("colab_live") or {}).get("cli_options") or {}).get("gpu_candidates"),
+            (snap.get("colab_poller") or {}).get("status"),
+            (snap.get("colab_poller") or {}).get("attempt"),
+            (snap.get("colab_poller") or {}).get("updated_at"),
+        ),
+        "gh": (snap.get("github_cached") or {}).get("fetched_at"),
+        "wm": snap.get("watermark"),
+        "dis": snap.get("dismissed"),
+        "counts": snap.get("counts"),
+        "sess_n": [(s.get("id"), s.get("run_state"), s.get("title")) for s in (snap.get("sessions") or [])[:8]],
+    }
+    raw = json.dumps(sig, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.blake2b(raw, digest_size=8).hexdigest()
+
+
+class BackgroundSnapshotEngine:
+    """Pre-warms and continuously refreshes active snapshots & GitHub cache off the request path."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._target: tuple[str, str, int] = ("", "", 6)
+        self._hot: dict[tuple[str, str, int], tuple[dict[str, Any], int, str]] = {}
+        self._rev_counter = 0
+        self._gh_inflight: set[str] = set()
+        self._last_disk_save: dict[str, float] = {}
+        self._started = False
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        threading.Thread(target=self._loop, name="review-pane-warmer", daemon=True).start()
+
+    def _cache_key_str(self, key: tuple[str, str, int]) -> str:
+        return f"{key[0]}|{key[1]}|{key[2]}"
+
+    def _store_hot(self, key: tuple[str, str, int], snap: dict[str, Any], persist: bool = True) -> dict[str, Any]:
+        fp = _snapshot_fingerprint(snap)
+        changed = False
+        with self._lock:
+            prev = self._hot.get(key)
+            if prev is not None and prev[2] == fp:
+                rev = prev[1]
+            else:
+                changed = True
+                self._rev_counter += 1
+                rev = self._rev_counter
+            snap["revision"] = rev
+            self._hot[key] = (snap, rev, fp)
+            resolved_sid = snap.get("active_session_id") or ""
+            resolved_repo = snap.get("active_repo_path") or ""
+            for alias in (
+                (resolved_sid, resolved_repo, key[2]),
+                (resolved_sid, "", key[2]),
+                ("", "", key[2]),
+            ):
+                if alias != key:
+                    self._hot[alias] = (snap, rev, fp)
+        if persist and changed:
+            now_s = time.time()
+            ck = self._cache_key_str(key)
+            if (now_s - self._last_disk_save.get(ck, 0.0)) >= 25.0:
+                self._last_disk_save[ck] = now_s
+                STORE.save_cached_snapshot(ck, snap)
+                if key != ("", "", 6):
+                    STORE.save_cached_snapshot("||6", snap)
+        return snap
+
+    def trigger_refresh(
+        self,
+        session_id: str | None = None,
+        repo_path: str | None = None,
+        tail_mb: int = 6,
+    ) -> None:
+        key = ((session_id or "").strip(), (repo_path or "").strip(), int(tail_mb))
+        with self._lock:
+            self._target = key
+        self._wake.set()
+
+    def trigger_github_refresh(self, repo_path: str) -> None:
+        if not repo_path or not os.path.isdir(repo_path):
+            return
+        with self._lock:
+            if repo_path in self._gh_inflight:
+                return
+            self._gh_inflight.add(repo_path)
+
+        def _worker() -> None:
+            try:
+                get_github_data(repo_path=repo_path, force=True, store=STORE)
+                self._wake.set()
+            finally:
+                with self._lock:
+                    self._gh_inflight.discard(repo_path)
+
+        threading.Thread(target=_worker, name="review-pane-gh", daemon=True).start()
+
+    def invalidate_and_refresh_now(
+        self,
+        session_id: str | None = None,
+        repo_path: str | None = None,
+        tail_mb: int = 6,
+    ) -> dict[str, Any]:
+        key = ((session_id or "").strip(), (repo_path or "").strip(), int(tail_mb))
+        snap = build_local_snapshot(session_id=key[0] or None, repo_path=key[1] or None, tail_mb=key[2])
+        return self._store_hot(key, snap, persist=True)
+
+    def get_instant(
+        self,
+        session_id: str | None = None,
+        repo_path: str | None = None,
+        tail_mb: int = 6,
+        last_revision: int | None = None,
+    ) -> dict[str, Any]:
+        key = ((session_id or "").strip(), (repo_path or "").strip(), int(tail_mb))
+        with self._lock:
+            self._target = key
+            hot = self._hot.get(key)
+
+        if hot is not None:
+            snap, rev, _ = hot
+            if last_revision is not None and int(last_revision) == rev:
+                return {"unchanged": True, "revision": rev}
+            if snap.get("github_stale") and snap.get("active_repo_path"):
+                self.trigger_github_refresh(snap["active_repo_path"])
+            return snap
+
+        disk = STORE.get_cached_snapshot(self._cache_key_str(key))
+        if disk is None and key[0]:
+            disk = STORE.get_cached_snapshot(f"{key[0]}||{key[2]}")
+        if disk is None and key == ("", "", 6):
+            disk = STORE.get_cached_snapshot("||6")
+        if disk is not None:
+            snap, _ = disk
+            sid = snap.get("active_session_id") or ""
+            snap["colab_live"] = get_live_colab_sessions(
+                blocking_cli_probe=False,
+                on_cli_ready=self.trigger_refresh,
+            )
+            snap["colab_poller"] = COLAB_POLLER.get_state()
+            snap["counts"]["live_colab_sessions"] = snap["colab_live"].get("active_count", 0)
+            if sid:
+                snap["watermark"] = STORE.get_watermark(sid)
+                snap["dismissed"] = STORE.list_dismissed(sid)
+            repo = snap.get("active_repo_path") or ""
+            if repo:
+                gh_cached, gh_stale = get_cached_github_data(repo, store=STORE)
+                if gh_cached is not None:
+                    snap["github_cached"] = gh_cached
+                    snap["github_stale"] = gh_stale
+                if gh_stale:
+                    self.trigger_github_refresh(repo)
+            snap["from_disk_cache"] = True
+            stored = self._store_hot(key, snap, persist=False)
+            self._wake.set()
+            return stored
+
+        snap = build_local_snapshot(
+            session_id=key[0] or None,
+            repo_path=key[1] or None,
+            tail_mb=key[2],
+            fast_cold_bytes=512_000,
+        )
+        stored = self._store_hot(key, snap, persist=True)
+        if stored.get("active_repo_path") and stored.get("github_stale"):
+            self.trigger_github_refresh(stored["active_repo_path"])
+        self._wake.set()
+        return stored
+
+    def _loop(self) -> None:
+        while True:
+            with self._lock:
+                key = self._target
+            try:
+                snap = build_local_snapshot(
+                    session_id=key[0] or None,
+                    repo_path=key[1] or None,
+                    tail_mb=key[2],
+                )
+                self._store_hot(key, snap, persist=True)
+                repo = snap.get("active_repo_path") or ""
+                if repo and snap.get("github_stale"):
+                    self.trigger_github_refresh(repo)
+            except Exception:
+                pass
+            self._wake.wait(timeout=2.0)
+            self._wake.clear()
+
+
+ENGINE = BackgroundSnapshotEngine()
+
+
+# --- Direct API action handlers (called by Sidecar HTTP server) ---
+def _action_poll(args: dict[str, Any]) -> dict[str, Any]:
+    sid = args.get("session_id")
+    repo = args.get("repo_path")
+    tail_mb = int(args.get("tail_mb") or 6)
+    last_rev = args.get("last_revision")
+    if args.get("force"):
+        return ENGINE.invalidate_and_refresh_now(session_id=sid, repo_path=repo, tail_mb=tail_mb)
+    return ENGINE.get_instant(
+        session_id=sid,
+        repo_path=repo,
+        tail_mb=tail_mb,
+        last_revision=last_rev,
+    )
+
+
+def _action_github(args: dict[str, Any]) -> dict[str, Any]:
+    repo = str(args.get("repo_path") or "")
+    force = bool(args.get("force", False))
+    if not force:
+        cached, is_stale = get_cached_github_data(repo, store=STORE)
+        if cached is not None:
+            if is_stale:
+                ENGINE.trigger_github_refresh(repo)
+            return cached
+        ENGINE.trigger_github_refresh(repo)
+        return {
+            "ok": True,
+            "loading": True,
+            "repo_path": repo,
+            "prs": [],
+            "issues": [],
+            "runs": [],
+            "errors": [],
+        }
+    data = get_github_data(repo_path=repo, force=True, store=STORE)
+    ENGINE.trigger_refresh()
+    return data
+
+
+def _action_mark_reviewed(args: dict[str, Any]) -> dict[str, Any]:
+    sid = str(args.get("session_id") or "")
+    wm = STORE.set_watermark(
+        session_id=sid,
+        last_reviewed_step=int(args.get("step_index") or 0),
+        last_reviewed_at=args.get("timestamp"),
+    )
+    ENGINE.trigger_refresh(session_id=sid)
+    return {"ok": True, "watermark": wm}
+
+
+def _action_clear_watermark(args: dict[str, Any]) -> dict[str, Any]:
+    sid = str(args.get("session_id") or "")
+    STORE.clear_watermark(sid)
+    ENGINE.trigger_refresh(session_id=sid)
+    return {"ok": True}
+
+
+def _action_dismiss(args: dict[str, Any]) -> dict[str, Any]:
+    sid = str(args.get("session_id") or "")
+    STORE.dismiss_item(sid, str(args.get("item_id") or ""))
+    ENGINE.trigger_refresh(session_id=sid)
+    return {"ok": True, "dismissed": STORE.list_dismissed(sid)}
+
+
+def _action_clear_dismissed(args: dict[str, Any]) -> dict[str, Any]:
+    sid = str(args.get("session_id") or "")
+    STORE.clear_dismissed(sid)
+    ENGINE.trigger_refresh(session_id=sid)
+    return {"ok": True, "dismissed": []}
+
+
+def _action_save_prefs(args: dict[str, Any]) -> dict[str, Any]:
+    if "session_id" in args and args["session_id"] is not None:
+        STORE.set_pref("last_session_id", str(args["session_id"]))
+    if "repo_path" in args and args["repo_path"] is not None:
+        STORE.set_pref("last_repo_path", str(args["repo_path"]))
+    ENGINE.trigger_refresh(
+        session_id=args.get("session_id"),
+        repo_path=args.get("repo_path"),
+    )
+    return {"ok": True}
+
+
+def _action_report_perf(args: dict[str, Any]) -> dict[str, Any]:
+    log_perf(
+        "client/boot",
+        float(args.get("total_ms") or 0),
+        f"js={args.get('js_ms')}ms connect={args.get('connect_ms')}ms data={args.get('data_ms')}ms render={args.get('render_ms')}ms src={args.get('source')}",
+    )
+    return {"ok": True}
+
+
+def _action_colab_poll_start(args: dict[str, Any]) -> dict[str, Any]:
+    return COLAB_POLLER.start(
+        gpu=str(args.get("gpu") or ""),
+        session_name=str(args.get("session_name") or ""),
+        high_mem=bool(args.get("high_mem", False)),
+        interval_sec=float(args.get("interval_sec") or 60.0),
+        on_change=ENGINE.trigger_refresh,
+    )
+
+
+def _action_colab_poll_stop(args: dict[str, Any]) -> dict[str, Any]:
+    return COLAB_POLLER.stop(on_change=ENGINE.trigger_refresh)
+
+
+def _action_colab_stop(args: dict[str, Any]) -> dict[str, Any]:
+    res = stop_colab_session(str(args.get("session_name") or ""))
+    ENGINE.trigger_refresh()
+    return res
+
+
+ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+    "poll_local_state": _action_poll,
+    "get_github_data": _action_github,
+    "get_file_diff": lambda a: get_file_diff(str(a.get("repo_path") or ""), str(a.get("file_path") or "")),
+    "get_commit_files": lambda a: get_commit_files(str(a.get("repo_path") or ""), str(a.get("commit_hash") or "")),
+    "get_commit_file_diff": lambda a: get_commit_file_diff(
+        str(a.get("repo_path") or ""),
+        str(a.get("commit_hash") or ""),
+        str(a.get("file_path") or ""),
+    ),
+    "get_subagent_detail": lambda a: get_subagent_detail(str(a.get("subagent_id") or "")),
+    "colab_poll_start": _action_colab_poll_start,
+    "colab_poll_stop": _action_colab_poll_stop,
+    "colab_stop": _action_colab_stop,
+    "mark_reviewed": _action_mark_reviewed,
+    "clear_watermark": _action_clear_watermark,
+    "dismiss_item": _action_dismiss,
+    "clear_dismissed": _action_clear_dismissed,
+    "save_preferences": _action_save_prefs,
+    "report_perf": _action_report_perf,
+}

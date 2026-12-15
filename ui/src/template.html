@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>审阅面板</title>
+  <script>window.__RP_T0 = performance.now();</script>
+  <script src="/preload.js"></script>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body>
+  <div id="app" class="shell">
+    <header class="topbar">
+      <div class="topbar-row">
+        <div class="brand">
+          <span id="live-dot" class="dot dot-idle"></span>
+          <span class="brand-title">审阅面板</span>
+          <span id="run-badge" class="pill pill-muted">空闲</span>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-unread" class="btn btn-sm" title="只看上次标记已读之后的新增动态">
+            仅看未读 <span id="unread-count" class="count-chip">0</span>
+          </button>
+          <button id="btn-mark-reviewed" class="btn btn-sm btn-primary-soft" title="将当前步骤之前的内容标记为已审阅">
+            标记已读
+          </button>
+          <button id="btn-pause" class="btn btn-sm btn-icon" title="暂停 / 恢复自动刷新">⏸</button>
+          <button id="btn-refresh" class="btn btn-sm btn-icon" title="立即刷新本地与 GitHub 数据">↻</button>
+        </div>
+      </div>
+
+      <div class="selectors-row">
+        <label class="select-wrap" title="选择要监控的 Antigravity 会话">
+          <span class="select-label">会话</span>
+          <select id="sel-session"></select>
+        </label>
+        <label class="select-wrap" title="选择目标 Git 仓库">
+          <span class="select-label">仓库</span>
+          <select id="sel-repo"></select>
+        </label>
+        <select id="sel-tail" class="select-mini" title="日志回溯窗口大小">
+          <option value="3">3MB</option>
+          <option value="6" selected>6MB</option>
+          <option value="16">16MB</option>
+        </select>
+      </div>
+
+      <div id="focus-strip" class="focus-strip hidden">
+        <div class="focus-main">
+          <span class="focus-tag">当前焦点</span>
+          <span id="focus-text" class="focus-text"></span>
+          <button id="btn-toggle-steps" class="btn-link hidden">步骤</button>
+        </div>
+        <div id="steps-list" class="steps-list hidden"></div>
+      </div>
+
+      <div id="watermark-bar" class="watermark-bar hidden">
+        <span id="watermark-text"></span>
+        <button id="btn-clear-watermark" class="btn-link">重置水位</button>
+      </div>
+
+      <nav class="tabs" id="tab-bar">
+        <button class="tab active" data-tab="attention">
+          待关注 <span class="tab-badge" id="badge-attention">0</span>
+        </button>
+        <button class="tab" data-tab="github">
+          PR 与 Issue <span class="tab-badge" id="badge-github">0</span>
+        </button>
+        <button class="tab" data-tab="activity">
+          任务与子 Agent <span class="tab-badge" id="badge-activity">0</span>
+        </button>
+        <button class="tab" data-tab="diff">
+          代码变更 <span class="tab-badge" id="badge-diff">0</span>
+        </button>
+        <button class="tab" data-tab="colab">
+          Colab <span class="tab-badge" id="badge-colab">0</span>
+        </button>
+      </nav>
+    </header>
+
+    <main id="content" class="content">
+      <div class="empty-state">正在连接审阅面板...</div>
+    </main>
+
+    <footer class="statusbar">
+      <span id="perf-readout" class="perf-readout"></span>
+      <div id="toast" class="toast hidden"></div>
+    </footer>
+  </div>
+  <script>/*__INLINE_JS__*/</script>
+</body>
+</html>

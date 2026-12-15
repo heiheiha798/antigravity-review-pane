@@ -1,0 +1,21 @@
+{
+  "command": "bash",
+  "args": ["../../bin/review-pane-sidecar"],
+  "restart_policy": "always",
+  "display_name": "审阅面板",
+  "description": "实时审阅控制台：聚合会话高层进展、远端 GitHub PR/Issue/CI、运行中任务与子 Agent、代码变更两级 Commit Diff，以及实时 Colab GPU 轮询申请与停止控制。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": true
+  },
+  "ui_config": {
+    "display_name": "审阅面板",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "审阅面板"
+      }
+    ]
+  }
+}
