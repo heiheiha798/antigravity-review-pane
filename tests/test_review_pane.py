@@ -241,9 +241,13 @@ class TestGitHubSupersededRuns(unittest.TestCase):
 
         def fake_run_gh(_repo: str, args: list[str], timeout: float = 14.0):
             if args[0] == "pr":
-                return True, fake_prs, ""
+                if "open" in args:
+                    return True, [p for p in fake_prs if p["state"] == "OPEN"], ""
+                return True, [p for p in fake_prs if p["state"] != "OPEN"], ""
             if args[0] == "issue":
-                return True, [], ""
+                if "open" in args:
+                    return True, [{"number": 42, "title": "Old open issue", "state": "OPEN", "author": {"login": "dev"}, "labels": [], "assignees": [], "updatedAt": "2026-12-01T00:00:00Z", "comments": [], "url": "https://github.com/org/repo/issues/42"}], ""
+                return True, [{"number": 99, "title": "Recent closed issue", "state": "CLOSED", "author": {"login": "dev"}, "labels": [], "assignees": [], "updatedAt": "2026-12-15T00:00:00Z", "comments": [], "url": "https://github.com/org/repo/issues/99"}], ""
             return True, fake_runs, ""
 
         with tempfile.TemporaryDirectory() as td:
@@ -255,6 +259,8 @@ class TestGitHubSupersededRuns(unittest.TestCase):
 
         self.assertTrue(res["ok"])
         self.assertEqual(res["schema_version"], GITHUB_CACHE_SCHEMA_VERSION)
+        self.assertEqual(res["summary"]["open_issues"], 1)
+        self.assertEqual(res["summary"]["total_issues"], 2)
         self.assertEqual(res["summary"]["failing_runs"], 1)
         by_id = {r["id"]: r for r in res["runs"]}
         self.assertFalse(by_id[105]["superseded"])

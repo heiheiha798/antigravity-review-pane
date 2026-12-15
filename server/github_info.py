@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _CACHE_TTL_SECONDS = 45.0
-GITHUB_CACHE_SCHEMA_VERSION = 2
+GITHUB_CACHE_SCHEMA_VERSION = 3
 
 
 def _run_gh(repo_path: str, args: list[str], timeout: float = 14.0) -> tuple[bool, Any, str]:
@@ -189,25 +189,59 @@ def get_github_data(
         "databaseId,displayTitle,name,headBranch,headSha,status,conclusion,event,createdAt,updatedAt,url"
     )
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        f_prs = pool.submit(
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        f_open_prs = pool.submit(
             _run_gh,
             repo_path,
-            ["pr", "list", "--state", "all", "--limit", "20", "--json", pr_fields],
+            ["pr", "list", "--state", "open", "--limit", "50", "--json", pr_fields],
         )
-        f_issues = pool.submit(
+        f_recent_prs = pool.submit(
             _run_gh,
             repo_path,
-            ["issue", "list", "--state", "all", "--limit", "25", "--json", issue_fields],
+            ["pr", "list", "--state", "closed", "--limit", "20", "--json", pr_fields],
+        )
+        f_open_issues = pool.submit(
+            _run_gh,
+            repo_path,
+            ["issue", "list", "--state", "open", "--limit", "50", "--json", issue_fields],
+        )
+        f_closed_issues = pool.submit(
+            _run_gh,
+            repo_path,
+            ["issue", "list", "--state", "closed", "--limit", "15", "--json", issue_fields],
         )
         f_runs = pool.submit(
             _run_gh,
             repo_path,
             ["run", "list", "--limit", "15", "--json", run_fields],
         )
-        ok_prs, raw_prs, err_prs = f_prs.result()
-        ok_issues, raw_issues, err_issues = f_issues.result()
+        ok_open_prs, raw_open_prs, err_open_prs = f_open_prs.result()
+        ok_recent_prs, raw_recent_prs, err_recent_prs = f_recent_prs.result()
+        ok_open_issues, raw_open_issues, err_open_issues = f_open_issues.result()
+        ok_closed_issues, raw_closed_issues, err_closed_issues = f_closed_issues.result()
         ok_runs, raw_runs, err_runs = f_runs.result()
+
+    ok_prs = ok_open_prs or ok_recent_prs
+    err_prs = err_open_prs if not ok_open_prs else (err_recent_prs if not ok_recent_prs else "")
+    raw_prs_by_num: dict[Any, dict[str, Any]] = {}
+    for batch in (raw_open_prs, raw_recent_prs):
+        if isinstance(batch, list):
+            for pr in batch:
+                num = pr.get("number")
+                if num not in raw_prs_by_num:
+                    raw_prs_by_num[num] = pr
+    raw_prs = list(raw_prs_by_num.values())
+
+    ok_issues = ok_open_issues or ok_closed_issues
+    err_issues = err_open_issues if not ok_open_issues else (err_closed_issues if not ok_closed_issues else "")
+    raw_issues_by_num: dict[Any, dict[str, Any]] = {}
+    for batch in (raw_open_issues, raw_closed_issues):
+        if isinstance(batch, list):
+            for iss in batch:
+                num = iss.get("number")
+                if num not in raw_issues_by_num:
+                    raw_issues_by_num[num] = iss
+    raw_issues = list(raw_issues_by_num.values())
 
     prs: list[dict[str, Any]] = []
     if ok_prs and isinstance(raw_prs, list):
