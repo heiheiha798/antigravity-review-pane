@@ -29,6 +29,7 @@ APP_DATA_DIR = Path(
 ).expanduser()
 
 DEFAULT_SIDECAR_URL_FILE = Path.home() / ".gemini" / "antigravity" / "review-pane-data" / "sidecar_url.txt"
+DEFAULT_SIDECAR_TOKEN_FILE = Path.home() / ".gemini" / "antigravity" / "review-pane-data" / "sidecar_token.txt"
 PRELOAD_JS_PATH = APP_DATA_DIR / "lib" / "node_modules" / "sidecar_sdk" / "preload.js"
 SIDECAR_HTML_PATH = ROOT_DIR / "dist" / "sidecar.html"
 
@@ -40,6 +41,13 @@ def get_sidecar_url_file() -> Path:
     return DEFAULT_SIDECAR_URL_FILE
 
 
+def get_sidecar_token_file() -> Path:
+    override = os.environ.get("REVIEW_PANE_SIDECAR_TOKEN_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return DEFAULT_SIDECAR_TOKEN_FILE
+
+
 def write_sidecar_url_file(url: str, path: Path | None = None) -> Path:
     target = path or get_sidecar_url_file()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -48,6 +56,32 @@ def write_sidecar_url_file(url: str, path: Path | None = None) -> Path:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(url.strip() + "\n")
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.chmod(str(tmp), 0o600)
+    os.replace(str(tmp), str(target))
+    return target
+
+
+def write_sidecar_token_file(token: str, path: Path | None = None) -> Path:
+    target = path or get_sidecar_token_file()
+    clean = (token or "").strip()
+    if not clean:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(clean + "\n")
     except Exception:
         try:
             tmp.unlink()
@@ -398,16 +432,45 @@ def create_sidecar_server(
                         except (ValueError, TypeError):
                             self._send_json(400, {"ok": False, "error": f"Invalid gpu_index: {raw_idx!r}"})
                             return
+                    raw_pid = data.get("owner_pid")
+                    owner_pid_opt: int | None = None
+                    if raw_pid is not None and raw_pid != "":
+                        try:
+                            owner_pid_opt = int(raw_pid)
+                        except (ValueError, TypeError):
+                            self._send_json(400, {"ok": False, "error": f"Invalid owner_pid: {raw_pid!r}"})
+                            return
                     lease_id = data.get("lease_id")
-                    rehold_on_release = bool(data.get("rehold_on_release", True))
+                    label = str(data.get("label") or "").strip()
+                    worktree = str(data.get("worktree") or "").strip()
+                    if "held_only" in data and data["held_only"] is not None:
+                        held_only = bool(data["held_only"])
+                    elif "allow_idle" in data and data["allow_idle"] is not None:
+                        held_only = not bool(data["allow_idle"])
+                    else:
+                        held_only = True
+                    raw_rehold = data.get("rehold_on_release")
+                    rehold_opt: bool | None = None if raw_rehold is None else bool(raw_rehold)
                     result = local_gpu.acquire_lease(
                         lease_id=str(lease_id) if lease_id is not None else None,
                         gpu_index=gpu_index_opt,
-                        rehold_on_release=rehold_on_release,
+                        owner_pid=owner_pid_opt,
+                        label=label,
+                        worktree=worktree,
+                        held_only=held_only,
+                        rehold_on_release=rehold_opt,
                         on_change=ENGINE.trigger_refresh,
                     )
-                    self._send_json(200, result)
-                    log_perf("api/gpu_local_acquire", (time.perf_counter() - t0) * 1000)
+                    if result.get("ok"):
+                        status_code = 200
+                    elif result.get("reason") == "invalid_pid":
+                        status_code = 400
+                    elif result.get("reason") == "unavailable":
+                        status_code = 503
+                    else:
+                        status_code = 409
+                    self._send_json(status_code, result)
+                    log_perf("api/gpu_local_acquire", (time.perf_counter() - t0) * 1000, f"status={status_code}")
                     return
 
                 if parsed.path == "/api/gpu/local/release_lease":
@@ -415,8 +478,10 @@ def create_sidecar_server(
                     if not lease_id:
                         self._send_json(400, {"ok": False, "error": "Missing lease_id"})
                         return
+                    auto_reaped = bool(data.get("auto_reaped", False))
                     result = local_gpu.release_lease(
                         lease_id=lease_id,
+                        auto_reaped=auto_reaped,
                         on_change=ENGINE.trigger_refresh,
                     )
                     self._send_json(200, result)
@@ -466,6 +531,7 @@ def run_sidecar_server() -> None:
     ui_token = os.environ.get("ANTIGRAVITY_SIDECAR_UI_TOKEN", "").strip()
 
     ENGINE.start()
+    LOCAL_GPU_MANAGER.set_on_state_change(ENGINE.trigger_refresh)
     _get_preload_bytes()
     _get_sidecar_html_bytes()
 
@@ -476,6 +542,10 @@ def run_sidecar_server() -> None:
         write_sidecar_url_file(listen_url)
     except Exception as exc:
         sys.stderr.write(f"[review-pane-sidecar] failed to write sidecar_url.txt: {exc}\n")
+    try:
+        write_sidecar_token_file(ui_token)
+    except Exception as exc:
+        sys.stderr.write(f"[review-pane-sidecar] failed to write sidecar_token.txt: {exc}\n")
     print(f"[sidecar] listening on 127.0.0.1:{actual_port}", flush=True)
     try:
         httpd.serve_forever()

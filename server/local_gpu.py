@@ -12,6 +12,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,10 +28,21 @@ DEFAULT_MAX_HOLD_CARDS: int | None = None
 DEFAULT_CACHE_TTL_SEC = 3.0
 DEFAULT_SPAWN_TIMEOUT_SEC = 8.0
 DEFAULT_TERMINATE_TIMEOUT_SEC = 3.0
+DEFAULT_WATCHDOG_INTERVAL_SEC = 2.0
+DEFAULT_DRAIN_TIMEOUT_SEC = 3.0
+DEFAULT_DRAIN_POLL_SEC = 0.25
 
 DEFAULT_REGISTRY_PATH = (
     Path.home() / ".gemini" / "antigravity" / "review-pane-data" / "local_gpu_holders.json"
 )
+DEFAULT_SIDECAR_URL_FILE = (
+    Path.home() / ".gemini" / "antigravity" / "review-pane-data" / "sidecar_url.txt"
+)
+DEFAULT_SIDECAR_TOKEN_FILE = (
+    Path.home() / ".gemini" / "antigravity" / "review-pane-data" / "sidecar_token.txt"
+)
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 CUDART_CANDIDATES: tuple[str, ...] = (
     "/usr/local/cuda/lib64/libcudart.so",
@@ -75,6 +88,35 @@ def _resolve_python_bin() -> str:
     return sys.executable or "python3"
 
 
+def _pid_is_alive_non_zombie(pid: int) -> bool:
+    """Return True if PID exists and is not a zombie/dead process."""
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Process exists, owned by another user; still check /proc/<pid>/stat if readable.
+        pass
+    except OSError:
+        return False
+
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            stat_text = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                rest = stat_text[rparen + 2 :].split()
+                if rest and rest[0] in ("Z", "X"):
+                    return False
+        except OSError:
+            return False
+
+    return True
+
+
 def is_holder_pid_alive(pid: int) -> bool:
     """Verify PID is alive, not a zombie, and belongs to our local_gpu hold-worker."""
     if not isinstance(pid, int) or pid <= 1:
@@ -88,18 +130,8 @@ def is_holder_pid_alive(pid: int) -> bool:
     except OSError:
         return False
 
-    # Check zombie state via /proc/<pid>/stat on Linux
-    stat_path = Path(f"/proc/{pid}/stat")
-    if stat_path.exists():
-        try:
-            stat_text = stat_path.read_text(encoding="utf-8", errors="replace")
-            rparen = stat_text.rfind(")")
-            if rparen != -1:
-                rest = stat_text[rparen + 2 :].split()
-                if rest and rest[0] == "Z":
-                    return False
-        except OSError:
-            return False
+    if not _pid_is_alive_non_zombie(pid):
+        return False
 
     cmdline_path = Path(f"/proc/{pid}/cmdline")
     if cmdline_path.exists():
@@ -242,6 +274,11 @@ class LocalGPUManager:
         registry_path: str | Path | None = None,
         spawn_timeout_sec: float = DEFAULT_SPAWN_TIMEOUT_SEC,
         terminate_timeout_sec: float = DEFAULT_TERMINATE_TIMEOUT_SEC,
+        watchdog_interval_sec: float = DEFAULT_WATCHDOG_INTERVAL_SEC,
+        drain_timeout_sec: float = DEFAULT_DRAIN_TIMEOUT_SEC,
+        drain_poll_sec: float = DEFAULT_DRAIN_POLL_SEC,
+        enable_watchdog: bool = True,
+        on_state_change: Callable[[], None] | None = None,
     ) -> None:
         raw_max = max_hold_cards if max_hold_cards is not None else _env_max_hold_cards()
         self.max_hold_cards: int | None = max(1, int(raw_max)) if raw_max is not None else None
@@ -251,74 +288,156 @@ class LocalGPUManager:
         self._registry_path = Path(registry_path).expanduser() if registry_path else _env_registry_path()
         self.spawn_timeout_sec = max(0.5, float(spawn_timeout_sec))
         self.terminate_timeout_sec = max(0.2, float(terminate_timeout_sec))
+        self.watchdog_interval_sec = max(0.01, float(watchdog_interval_sec))
+        self.drain_timeout_sec = max(0.0, float(drain_timeout_sec))
+        self.drain_poll_sec = max(0.01, float(drain_poll_sec))
+        self._enable_watchdog = bool(enable_watchdog)
+        self._on_state_change = on_state_change
 
         self._lock = threading.RLock()
-        self._entries: dict[str, dict[str, Any]] = {}
+        self._holders: dict[str, dict[str, Any]] = {}
+        # Backward-compatible alias for holders map
+        self._entries: dict[str, dict[str, Any]] = self._holders
+        self._leases: dict[str, dict[str, Any]] = {}
         self._procs: dict[int, subprocess.Popen[Any]] = {}
         self._cached_raw: tuple[float, bool, list[dict[str, Any]], list[dict[str, Any]], str] | None = None
 
+        self._watchdog_wake = threading.Event()
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+
         self._load_registry()
+
+    def set_on_state_change(self, callback: Callable[[], None] | None) -> None:
+        self._on_state_change = callback
+
+    def _normalize_lease_record(self, lid: str, raw_entry: dict[str, Any], default_idx: int = -1) -> dict[str, Any] | None:
+        idx = _safe_int(raw_entry.get("gpu_index", default_idx), -1)
+        if idx < 0:
+            return None
+        was_held = bool(raw_entry.get("was_held", True))
+        raw_rehold = raw_entry.get("rehold_on_release")
+        rehold_on_release = bool(was_held) if raw_rehold is None else (bool(raw_rehold) and was_held)
+        raw_owner_pid = raw_entry.get("owner_pid")
+        owner_pid = int(raw_owner_pid) if isinstance(raw_owner_pid, int) and raw_owner_pid > 1 else None
+        raw_mib = raw_entry.get("hold_mib", raw_entry.get("mib"))
+        hold_mib = max(64, _safe_int(raw_mib, self.default_hold_mib)) if was_held else 0
+        acquired_at = str(raw_entry.get("acquired_at") or raw_entry.get("leased_at") or _utc_now_iso())
+        return {
+            "lease_id": lid,
+            "gpu_index": idx,
+            "uuid": str(raw_entry.get("uuid") or ""),
+            "was_held": was_held,
+            "hold_mib": hold_mib,
+            "rehold_on_release": rehold_on_release,
+            "owner_pid": owner_pid,
+            "label": str(raw_entry.get("label") or "").strip(),
+            "worktree": str(raw_entry.get("worktree") or "").strip(),
+            "acquired_at": acquired_at,
+            "started_at": str(raw_entry.get("started_at") or acquired_at),
+        }
 
     def _load_registry(self) -> None:
         with self._lock:
+            self._holders.clear()
+            self._leases.clear()
             if not self._registry_path.exists():
-                self._entries = {}
                 return
             try:
                 raw = json.loads(self._registry_path.read_text(encoding="utf-8"))
             except Exception:
-                self._entries = {}
                 return
             if not isinstance(raw, dict):
-                self._entries = {}
                 return
 
-            loaded: dict[str, dict[str, Any]] = {}
+            loaded_holders: dict[str, dict[str, Any]] = {}
+            loaded_leases: dict[str, dict[str, Any]] = {}
             changed = False
-            for k, v in raw.items():
-                if not isinstance(v, dict):
-                    changed = True
-                    continue
-                idx = _safe_int(k, -1)
-                if idx < 0:
-                    changed = True
-                    continue
-                leased_to = v.get("leased_to") or None
-                pid = v.get("pid")
-                pid_int = int(pid) if isinstance(pid, int) and pid > 0 else None
-                if leased_to:
-                    loaded[str(idx)] = {
-                        "gpu_index": idx,
-                        "pid": None,
-                        "uuid": str(v.get("uuid") or ""),
-                        "mib": max(64, _safe_int(v.get("mib"), self.default_hold_mib)),
-                        "started_at": str(v.get("started_at") or _utc_now_iso()),
-                        "leased_to": str(leased_to),
-                        "leased_at": str(v.get("leased_at") or _utc_now_iso()),
-                        "rehold_on_release": bool(v.get("rehold_on_release", True)),
-                    }
-                elif pid_int is not None and self._is_holder_alive(pid_int):
-                    loaded[str(idx)] = {
-                        "gpu_index": idx,
-                        "pid": pid_int,
-                        "uuid": str(v.get("uuid") or ""),
-                        "mib": max(64, _safe_int(v.get("mib"), self.default_hold_mib)),
-                        "started_at": str(v.get("started_at") or _utc_now_iso()),
-                        "leased_to": None,
-                        "leased_at": None,
-                        "rehold_on_release": True,
-                    }
-                else:
-                    changed = True
-            self._entries = loaded
+
+            is_new_format = (
+                ("holders" in raw and isinstance(raw.get("holders"), dict))
+                or ("leases" in raw and isinstance(raw.get("leases"), dict))
+            )
+
+            if is_new_format:
+                raw_holders = raw.get("holders") if isinstance(raw.get("holders"), dict) else {}
+                raw_leases = raw.get("leases") if isinstance(raw.get("leases"), dict) else {}
+
+                for k, v in raw_holders.items():
+                    if not isinstance(v, dict):
+                        changed = True
+                        continue
+                    idx = _safe_int(k, -1)
+                    if idx < 0:
+                        changed = True
+                        continue
+                    pid = v.get("pid")
+                    pid_int = int(pid) if isinstance(pid, int) and pid > 0 else None
+                    if pid_int is not None and self._is_holder_alive(pid_int):
+                        loaded_holders[str(idx)] = {
+                            "gpu_index": idx,
+                            "pid": pid_int,
+                            "uuid": str(v.get("uuid") or ""),
+                            "mib": max(64, _safe_int(v.get("mib"), self.default_hold_mib)),
+                            "started_at": str(v.get("started_at") or _utc_now_iso()),
+                        }
+                    else:
+                        changed = True
+
+                for k, v in raw_leases.items():
+                    if not isinstance(v, dict):
+                        changed = True
+                        continue
+                    lid = str(v.get("lease_id") or k or "").strip()
+                    if not lid:
+                        changed = True
+                        continue
+                    norm = self._normalize_lease_record(lid, v)
+                    if norm is None:
+                        changed = True
+                        continue
+                    loaded_leases[lid] = norm
+            else:
+                # Backward-compatible flat registry format: {"0": {...}, ...}
+                changed = True
+                for k, v in raw.items():
+                    if not isinstance(v, dict):
+                        continue
+                    idx = _safe_int(k, -1)
+                    if idx < 0:
+                        continue
+                    leased_to = str(v.get("leased_to") or "").strip()
+                    pid = v.get("pid")
+                    pid_int = int(pid) if isinstance(pid, int) and pid > 0 else None
+                    if leased_to:
+                        norm = self._normalize_lease_record(leased_to, v, default_idx=idx)
+                        if norm is not None:
+                            loaded_leases[leased_to] = norm
+                    elif pid_int is not None and self._is_holder_alive(pid_int):
+                        loaded_holders[str(idx)] = {
+                            "gpu_index": idx,
+                            "pid": pid_int,
+                            "uuid": str(v.get("uuid") or ""),
+                            "mib": max(64, _safe_int(v.get("mib"), self.default_hold_mib)),
+                            "started_at": str(v.get("started_at") or _utc_now_iso()),
+                        }
+
+            self._holders.update(loaded_holders)
+            self._leases.update(loaded_leases)
             if changed:
                 self._save_registry()
+            if self._leases:
+                self._ensure_watchdog_locked()
 
     def _save_registry(self) -> None:
         try:
             self._registry_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._registry_path.with_name(f".{self._registry_path.name}.{os.getpid()}.tmp")
-            payload = json.dumps(self._entries, ensure_ascii=False, indent=2, sort_keys=True)
+            payload_obj = {
+                "holders": self._holders,
+                "leases": self._leases,
+            }
+            payload = json.dumps(payload_obj, ensure_ascii=False, indent=2, sort_keys=True)
             fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -342,22 +461,120 @@ class LocalGPUManager:
                 return False
         return is_holder_pid_alive(pid)
 
+    def _is_owner_pid_alive(self, pid: int) -> bool:
+        return _pid_is_alive_non_zombie(pid)
+
     def _prune_dead_holders_locked(self) -> bool:
         dead_keys: list[str] = []
-        for k, entry in self._entries.items():
-            if entry.get("leased_to"):
-                continue
+        for k, entry in self._holders.items():
             pid = entry.get("pid")
             if not isinstance(pid, int) or not self._is_holder_alive(pid):
                 dead_keys.append(k)
         if dead_keys:
             for k in dead_keys:
-                entry = self._entries.pop(k, None)
+                entry = self._holders.pop(k, None)
                 if entry and isinstance(entry.get("pid"), int):
                     self._procs.pop(entry["pid"], None)
             self._save_registry()
             return True
         return False
+
+    def _ensure_watchdog_locked(self) -> None:
+        if not self._enable_watchdog or self._watchdog_stop.is_set() or not self._leases:
+            return
+        if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
+            self._watchdog_thread = threading.Thread(
+                target=self._watchdog_loop,
+                name="local-gpu-lease-watchdog",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
+        self._watchdog_wake.set()
+
+    def stop_watchdog(self, timeout: float = 2.0) -> None:
+        self._watchdog_stop.set()
+        self._watchdog_wake.set()
+        t = self._watchdog_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=timeout)
+        with self._lock:
+            if self._watchdog_thread is t:
+                self._watchdog_thread = None
+
+    def _wait_for_gpu_drain(self, gpu_index: int, gpu_uuid: str) -> None:
+        deadline = time.monotonic() + self.drain_timeout_sec
+        while not self._watchdog_stop.is_set():
+            ok, raw_gpus, raw_apps, _err = self._get_raw_smi(force=True)
+            if not ok:
+                return
+            target = next((g for g in raw_gpus if g["index"] == gpu_index), None)
+            if target is None:
+                return
+            uuid_key = target.get("uuid") or gpu_uuid
+            gpu_apps = [a for a in raw_apps if a["gpu_uuid"] == uuid_key]
+            if len(gpu_apps) == 0 and target["memory_used_mib"] <= self.idle_mem_threshold_mib:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._watchdog_stop.wait(timeout=min(self.drain_poll_sec, remaining))
+
+    def _watchdog_loop(self) -> None:
+        while not self._watchdog_stop.is_set():
+            with self._lock:
+                if not self._leases:
+                    if self._watchdog_thread is threading.current_thread():
+                        self._watchdog_thread = None
+                    return
+                leases_to_check = [
+                    (
+                        lid,
+                        int(lease["gpu_index"]),
+                        str(lease.get("uuid") or ""),
+                        lease.get("owner_pid"),
+                    )
+                    for lid, lease in self._leases.items()
+                    if isinstance(lease.get("owner_pid"), int) and lease["owner_pid"] > 1
+                ]
+
+            for lid, gpu_idx, gpu_uuid, owner_pid in leases_to_check:
+                if self._watchdog_stop.is_set():
+                    return
+                if not self._is_owner_pid_alive(owner_pid):
+                    self._wait_for_gpu_drain(gpu_idx, gpu_uuid)
+                    with self._lock:
+                        still_present = lid in self._leases
+                    if still_present:
+                        try:
+                            res = self.release_lease(
+                                lid,
+                                auto_reaped=True,
+                                on_change=self._on_state_change,
+                            )
+                            sys.stderr.write(
+                                f"[local-gpu] watchdog reaped dead PID {owner_pid} "
+                                f"(lease={lid}, gpu={gpu_idx}, reheld={res.get('reheld')})\n"
+                            )
+                        except Exception as exc:
+                            sys.stderr.write(
+                                f"[local-gpu] watchdog reap error for lease {lid}: {exc}\n"
+                            )
+
+            with self._lock:
+                if not self._leases:
+                    if self._watchdog_thread is threading.current_thread():
+                        self._watchdog_thread = None
+                    return
+                has_watched_pid = any(
+                    isinstance(lease.get("owner_pid"), int) and lease["owner_pid"] > 1
+                    for lease in self._leases.values()
+                )
+
+            self._watchdog_wake.clear()
+            if has_watched_pid:
+                self._watchdog_wake.wait(timeout=self.watchdog_interval_sec)
+            else:
+                self._watchdog_wake.wait()
 
     def _query_nvidia_smi(self) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], str]:
         return query_nvidia_smi_raw()
@@ -506,12 +723,19 @@ class LocalGPUManager:
                 return
             time.sleep(0.05)
 
+    def _find_lease_by_gpu_locked(self, gpu_index: int) -> tuple[str | None, dict[str, Any] | None]:
+        for lid, lease in self._leases.items():
+            if int(lease.get("gpu_index", -1)) == gpu_index:
+                return lid, lease
+        return None, None
+
     def _active_managed_count_locked(self) -> int:
-        return sum(
+        held = sum(
             1
-            for e in self._entries.values()
-            if e.get("leased_to") or (isinstance(e.get("pid"), int) and e["pid"] > 0)
+            for e in self._holders.values()
+            if isinstance(e.get("pid"), int) and e["pid"] > 0
         )
+        return held + len(self._leases)
 
     def _build_state_from_raw(
         self,
@@ -522,11 +746,12 @@ class LocalGPUManager:
     ) -> dict[str, Any]:
         with self._lock:
             self._prune_dead_holders_locked()
-            entries_snapshot = {k: dict(v) for k, v in self._entries.items()}
+            holders_snapshot = {k: dict(v) for k, v in self._holders.items()}
+            leases_snapshot = {k: dict(v) for k, v in self._leases.items()}
 
         if not ok:
-            held_cnt = sum(1 for e in entries_snapshot.values() if not e.get("leased_to") and e.get("pid"))
-            leased_cnt = sum(1 for e in entries_snapshot.values() if e.get("leased_to"))
+            held_cnt = sum(1 for e in holders_snapshot.values() if e.get("pid"))
+            leased_cnt = len(leases_snapshot)
             return {
                 "ok": False,
                 "available": False,
@@ -543,11 +768,16 @@ class LocalGPUManager:
                 "can_hold_more": True if self.max_hold_cards is None else (held_cnt + leased_cnt) < self.max_hold_cards,
                 "visible_gpus": [],
                 "gpus": [],
+                "leases": list(leases_snapshot.values()),
             }
 
         apps_by_uuid: dict[str, list[dict[str, Any]]] = {}
         for app in raw_apps:
             apps_by_uuid.setdefault(app["gpu_uuid"], []).append(app)
+
+        lease_by_idx: dict[int, dict[str, Any]] = {}
+        for lease in leases_snapshot.values():
+            lease_by_idx[int(lease["gpu_index"])] = lease
 
         classified: list[dict[str, Any]] = []
         held_count = 0
@@ -557,17 +787,20 @@ class LocalGPUManager:
 
         for gpu in raw_gpus:
             idx = gpu["index"]
-            entry = entries_snapshot.get(str(idx))
-            # Guard against UUID mismatch if hardware indices ever changed
-            if entry and entry.get("uuid") and gpu.get("uuid") and entry["uuid"] != gpu["uuid"]:
-                entry = None
+            holder_entry = holders_snapshot.get(str(idx))
+            if holder_entry and holder_entry.get("uuid") and gpu.get("uuid") and holder_entry["uuid"] != gpu["uuid"]:
+                holder_entry = None
+
+            lease_entry = lease_by_idx.get(idx)
+            if lease_entry and lease_entry.get("uuid") and gpu.get("uuid") and lease_entry["uuid"] != gpu["uuid"]:
+                lease_entry = None
 
             gpu_apps = apps_by_uuid.get(gpu["uuid"], [])
-            holder_pid = entry.get("pid") if (entry and not entry.get("leased_to")) else None
+            holder_pid = holder_entry.get("pid") if (holder_entry and lease_entry is None) else None
             external_apps = [a for a in gpu_apps if holder_pid is None or a["pid"] != holder_pid]
 
-            is_leased = bool(entry and entry.get("leased_to"))
-            is_held = bool(entry and not is_leased and holder_pid is not None)
+            is_leased = lease_entry is not None
+            is_held = bool(holder_entry and not is_leased and holder_pid is not None)
             is_idle = (
                 not is_held
                 and not is_leased
@@ -590,14 +823,32 @@ class LocalGPUManager:
                 hidden_busy_count += 1
 
             holder_info = None
-            if entry and (is_held or is_leased):
+            lease_info = None
+            if is_held and holder_entry is not None:
                 holder_info = {
-                    "pid": entry.get("pid"),
-                    "mib": entry.get("mib", self.default_hold_mib),
-                    "started_at": entry.get("started_at"),
-                    "leased_to": entry.get("leased_to"),
-                    "leased_at": entry.get("leased_at"),
-                    "rehold_on_release": bool(entry.get("rehold_on_release", True)),
+                    "pid": holder_entry.get("pid"),
+                    "mib": holder_entry.get("mib", self.default_hold_mib),
+                    "started_at": holder_entry.get("started_at"),
+                    "leased_to": None,
+                    "leased_at": None,
+                    "rehold_on_release": True,
+                }
+            elif is_leased and lease_entry is not None:
+                lease_info = dict(lease_entry)
+                holder_info = {
+                    "pid": None,
+                    "mib": lease_entry.get("hold_mib", 0),
+                    "hold_mib": lease_entry.get("hold_mib", 0),
+                    "started_at": lease_entry.get("started_at"),
+                    "leased_to": lease_entry.get("lease_id"),
+                    "lease_id": lease_entry.get("lease_id"),
+                    "leased_at": lease_entry.get("acquired_at"),
+                    "acquired_at": lease_entry.get("acquired_at"),
+                    "was_held": bool(lease_entry.get("was_held", False)),
+                    "rehold_on_release": bool(lease_entry.get("rehold_on_release", False)),
+                    "owner_pid": lease_entry.get("owner_pid"),
+                    "label": lease_entry.get("label") or "",
+                    "worktree": lease_entry.get("worktree") or "",
                 }
 
             classified.append(
@@ -610,6 +861,7 @@ class LocalGPUManager:
                     "is_other_busy": is_other_busy,
                     "external_app_count": len(external_apps),
                     "holder": holder_info,
+                    "lease": lease_info,
                 }
             )
 
@@ -636,6 +888,7 @@ class LocalGPUManager:
             "can_hold_more": True if self.max_hold_cards is None else managed_count < self.max_hold_cards,
             "visible_gpus": visible_gpus,
             "gpus": classified,
+            "leases": list(leases_snapshot.values()),
         }
 
     def get_state(self, force: bool = False) -> dict[str, Any]:
@@ -651,14 +904,15 @@ class LocalGPUManager:
         idx = int(gpu_index)
         with self._lock:
             self._prune_dead_holders_locked()
-            existing = self._entries.get(str(idx))
+            existing_lid, existing_lease = self._find_lease_by_gpu_locked(idx)
+            if existing_lease is not None:
+                return {
+                    "ok": False,
+                    "error": f"GPU {idx} is currently leased ({existing_lid})",
+                    "state": self.get_state(force=True),
+                }
+            existing = self._holders.get(str(idx))
             if existing is not None:
-                if existing.get("leased_to"):
-                    return {
-                        "ok": False,
-                        "error": f"GPU {idx} is currently leased ({existing['leased_to']})",
-                        "state": self.get_state(force=True),
-                    }
                 return {
                     "ok": False,
                     "error": f"GPU {idx} is already held (PID {existing.get('pid')})",
@@ -714,15 +968,12 @@ class LocalGPUManager:
                     "state": self.get_state(force=True),
                 }
 
-            self._entries[str(idx)] = {
+            self._holders[str(idx)] = {
                 "gpu_index": idx,
                 "pid": pid,
                 "uuid": target_gpu["uuid"],
                 "mib": actual_mib,
                 "started_at": _utc_now_iso(),
-                "leased_to": None,
-                "leased_at": None,
-                "rehold_on_release": True,
             }
             self._save_registry()
             self.invalidate_cache()
@@ -746,16 +997,23 @@ class LocalGPUManager:
         idx = int(gpu_index)
         with self._lock:
             self._prune_dead_holders_locked()
-            entry = self._entries.pop(str(idx), None)
+            entry = self._holders.pop(str(idx), None)
+            pid = None
             if entry is None:
-                return {
-                    "ok": False,
-                    "error": f"GPU {idx} is not held",
-                    "state": self.get_state(force=True),
-                }
-            pid = entry.get("pid")
-            if isinstance(pid, int) and pid > 0:
-                self._terminate_holder(pid)
+                lid, lease = self._find_lease_by_gpu_locked(idx)
+                if lid is None or lease is None:
+                    return {
+                        "ok": False,
+                        "error": f"GPU {idx} is not held",
+                        "state": self.get_state(force=True),
+                    }
+                self._leases.pop(lid, None)
+                if not self._leases:
+                    self._watchdog_wake.set()
+            else:
+                pid = entry.get("pid")
+                if isinstance(pid, int) and pid > 0:
+                    self._terminate_holder(pid)
             self._save_registry()
             self.invalidate_cache()
             state = self.get_state(force=True)
@@ -777,21 +1035,23 @@ class LocalGPUManager:
     ) -> dict[str, Any]:
         with self._lock:
             self._prune_dead_holders_locked()
-            keys_to_release = [
-                k
-                for k, e in self._entries.items()
-                if include_leases or not e.get("leased_to")
-            ]
+            keys_to_release = list(self._holders.keys())
             released: list[int] = []
             pids: list[int] = []
             for k in keys_to_release:
-                entry = self._entries.pop(k, None)
+                entry = self._holders.pop(k, None)
                 if entry is None:
                     continue
                 released.append(int(entry.get("gpu_index", _safe_int(k, 0))))
                 pid = entry.get("pid")
                 if isinstance(pid, int) and pid > 0:
                     pids.append(pid)
+
+            if include_leases and self._leases:
+                for lease in self._leases.values():
+                    released.append(int(lease["gpu_index"]))
+                self._leases.clear()
+                self._watchdog_wake.set()
 
             # Signal all holders first, then reap/wait
             for pid in pids:
@@ -817,32 +1077,51 @@ class LocalGPUManager:
             on_change()
         return {
             "ok": True,
-            "released": sorted(released),
+            "released": sorted(set(released)),
             "state": state,
         }
 
     def acquire_lease(
         self,
+        *,
         lease_id: str | None = None,
         gpu_index: int | None = None,
-        rehold_on_release: bool = True,
+        owner_pid: int | None = None,
+        label: str = "",
+        worktree: str = "",
+        held_only: bool = True,
+        rehold_on_release: bool | None = None,
         on_change: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         lid = (lease_id or "").strip() or f"lease-{uuid.uuid4().hex[:8]}"
+        clean_label = str(label or "").strip()
+        clean_worktree = str(worktree or "").strip()
+        owner_pid_int: int | None = None
+        if owner_pid is not None:
+            owner_pid_int = int(owner_pid)
+            if owner_pid_int <= 1:
+                return {
+                    "ok": False,
+                    "reason": "invalid_pid",
+                    "error": f"Invalid owner_pid: {owner_pid_int}",
+                    "state": self.get_state(force=True),
+                }
+
         with self._lock:
             self._prune_dead_holders_locked()
-            for e in self._entries.values():
-                if e.get("leased_to") == lid:
-                    return {
-                        "ok": False,
-                        "error": f"Lease {lid!r} is already active on GPU {e.get('gpu_index')}",
-                        "state": self.get_state(force=True),
-                    }
+            if lid in self._leases:
+                return {
+                    "ok": False,
+                    "reason": "lease_exists",
+                    "error": f"Lease {lid!r} is already active on GPU {self._leases[lid]['gpu_index']}",
+                    "state": self.get_state(force=True),
+                }
 
             ok, raw_gpus, raw_apps, err = self._get_raw_smi(force=True)
             if not ok:
                 return {
                     "ok": False,
+                    "reason": "unavailable",
                     "error": err or "nvidia-smi unavailable",
                     "state": self._build_state_from_raw(ok, raw_gpus, raw_apps, err),
                 }
@@ -851,65 +1130,113 @@ class LocalGPUManager:
             gpus_by_idx = {g["index"]: g for g in state_before["gpus"]}
 
             chosen_idx: int | None = None
-            yielded_holder = False
+            was_held = False
 
             if gpu_index is not None:
                 idx = int(gpu_index)
                 g = gpus_by_idx.get(idx)
                 if g is None:
-                    return {"ok": False, "error": f"GPU {idx} not found", "state": state_before}
+                    return {
+                        "ok": False,
+                        "reason": "gpu_not_found",
+                        "error": f"GPU {idx} not found",
+                        "state": state_before,
+                    }
                 if g["is_held"]:
                     chosen_idx = idx
-                    yielded_holder = True
+                    was_held = True
                 elif g["is_idle"]:
+                    if held_only:
+                        return {
+                            "ok": False,
+                            "reason": "no_held_gpu",
+                            "error": f"No self-held local GPU available (GPU {idx} is unheld idle)",
+                            "state": state_before,
+                        }
                     chosen_idx = idx
-                    yielded_holder = False
+                    was_held = False
                 else:
                     return {
                         "ok": False,
+                        "reason": "busy",
                         "error": f"GPU {idx} is not available for lease (status={g['status']})",
                         "state": state_before,
                     }
             else:
-                # Prefer yielding one of our currently held GPUs; fallback to an idle GPU
                 held_gpus = [g for g in state_before["gpus"] if g["is_held"]]
                 idle_gpus = [g for g in state_before["gpus"] if g["is_idle"]]
                 if held_gpus:
                     chosen_idx = held_gpus[0]["index"]
-                    yielded_holder = True
-                elif idle_gpus:
+                    was_held = True
+                elif not held_only and idle_gpus:
                     chosen_idx = idle_gpus[0]["index"]
-                    yielded_holder = False
+                    was_held = False
                 else:
+                    if held_only:
+                        has_leased_held = any(bool(l.get("was_held")) for l in self._leases.values())
+                        if has_leased_held:
+                            return {
+                                "ok": False,
+                                "reason": "busy",
+                                "error": "All self-held local GPUs are currently leased",
+                                "state": state_before,
+                            }
+                        return {
+                            "ok": False,
+                            "reason": "no_held_gpu",
+                            "error": "No self-held local GPU available",
+                            "state": state_before,
+                        }
                     return {
                         "ok": False,
+                        "reason": "busy",
                         "error": "No held or idle local GPU available for lease",
                         "state": state_before,
                     }
 
+            # Invariant: never re-hold a GPU that was not previously self-held
+            effective_rehold = (
+                bool(was_held)
+                if rehold_on_release is None
+                else (bool(rehold_on_release) and bool(was_held))
+            )
+
             chosen_gpu = gpus_by_idx[chosen_idx]
-            prev_entry = self._entries.get(str(chosen_idx))
-            prev_mib = self.default_hold_mib
+            prev_entry = self._holders.get(str(chosen_idx))
+            hold_mib = 0
             started_at = _utc_now_iso()
-            if prev_entry is not None:
-                prev_mib = max(64, _safe_int(prev_entry.get("mib"), self.default_hold_mib))
+            if was_held and prev_entry is not None:
+                hold_mib = max(64, _safe_int(prev_entry.get("mib"), self.default_hold_mib))
                 started_at = str(prev_entry.get("started_at") or started_at)
                 prev_pid = prev_entry.get("pid")
                 if isinstance(prev_pid, int) and prev_pid > 0:
                     self._terminate_holder(prev_pid)
+                    if self._is_holder_alive(prev_pid):
+                        return {
+                            "ok": False,
+                            "reason": "busy",
+                            "error": f"Failed to terminate holder PID {prev_pid} on GPU {chosen_idx}",
+                            "state": self.get_state(force=True),
+                        }
+                self._holders.pop(str(chosen_idx), None)
 
-            self._entries[str(chosen_idx)] = {
+            acquired_at = _utc_now_iso()
+            self._leases[lid] = {
+                "lease_id": lid,
                 "gpu_index": chosen_idx,
-                "pid": None,
                 "uuid": chosen_gpu["uuid"],
-                "mib": prev_mib,
+                "was_held": was_held,
+                "hold_mib": hold_mib,
+                "rehold_on_release": effective_rehold,
+                "owner_pid": owner_pid_int,
+                "label": clean_label,
+                "worktree": clean_worktree,
+                "acquired_at": acquired_at,
                 "started_at": started_at,
-                "leased_to": lid,
-                "leased_at": _utc_now_iso(),
-                "rehold_on_release": bool(rehold_on_release),
             }
             self._save_registry()
             self.invalidate_cache()
+            self._ensure_watchdog_locked()
             state = self.get_state(force=True)
 
         if on_change:
@@ -918,14 +1245,22 @@ class LocalGPUManager:
             "ok": True,
             "gpu_index": chosen_idx,
             "lease_id": lid,
-            "yielded_holder": yielded_holder,
-            "rehold_on_release": bool(rehold_on_release),
+            "was_held": was_held,
+            "yielded_holder": was_held,
+            "hold_mib": hold_mib,
+            "rehold_on_release": effective_rehold,
+            "owner_pid": owner_pid_int,
+            "label": clean_label,
+            "worktree": clean_worktree,
+            "acquired_at": acquired_at,
             "state": state,
         }
 
     def release_lease(
         self,
         lease_id: str,
+        *,
+        auto_reaped: bool = False,
         on_change: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         lid = (lease_id or "").strip()
@@ -934,38 +1269,62 @@ class LocalGPUManager:
 
         with self._lock:
             self._prune_dead_holders_locked()
-            found_key: str | None = None
-            entry: dict[str, Any] | None = None
-            for k, v in self._entries.items():
-                if v.get("leased_to") == lid:
-                    found_key = k
-                    entry = v
-                    break
-
-            if found_key is None or entry is None:
+            entry = self._leases.get(lid)
+            if entry is None:
                 return {
                     "ok": False,
                     "error": f"Lease {lid!r} not found",
                     "state": self.get_state(force=True),
                 }
 
-            idx = int(entry.get("gpu_index", _safe_int(found_key, 0)))
-            rehold = bool(entry.get("rehold_on_release", True))
-            hold_mib = max(64, _safe_int(entry.get("mib"), self.default_hold_mib))
-            self._entries.pop(found_key, None)
+            idx = int(entry["gpu_index"])
+            was_held = bool(entry.get("was_held", False))
+            rehold = bool(entry.get("rehold_on_release", False)) and was_held
+            hold_mib = max(64, _safe_int(entry.get("hold_mib"), self.default_hold_mib))
+            self._leases.pop(lid, None)
             self._save_registry()
             self.invalidate_cache()
+            if not self._leases:
+                self._watchdog_wake.set()
 
             reheld = False
             rehold_error = ""
             if rehold:
-                if self.max_hold_cards is None or self._active_managed_count_locked() < self.max_hold_cards:
-                    hold_res = self.hold_gpu(idx, hold_mib=hold_mib)
-                    reheld = bool(hold_res.get("ok"))
-                    if not reheld:
-                        rehold_error = str(hold_res.get("error") or "")
-                else:
+                if self.max_hold_cards is not None and self._active_managed_count_locked() >= self.max_hold_cards:
                     rehold_error = f"At max hold limit ({self.max_hold_cards})"
+                else:
+                    # Live nvidia-smi check: fail closed cleanly if another tenant snuck onto the GPU
+                    ok, raw_gpus, raw_apps, err = self._get_raw_smi(force=True)
+                    if not ok:
+                        rehold_error = err or "nvidia-smi unavailable"
+                        sys.stderr.write(
+                            f"[local-gpu] release_lease({lid}): cannot verify GPU {idx} ({rehold_error}); skipping re-hold\n"
+                        )
+                    else:
+                        target_gpu = next((g for g in raw_gpus if g["index"] == idx), None)
+                        if target_gpu is None:
+                            rehold_error = f"GPU {idx} not found"
+                            sys.stderr.write(
+                                f"[local-gpu] release_lease({lid}): GPU {idx} missing; skipping re-hold\n"
+                            )
+                        else:
+                            gpu_apps = [a for a in raw_apps if a["gpu_uuid"] == target_gpu["uuid"]]
+                            if len(gpu_apps) > 0 or target_gpu["memory_used_mib"] > self.idle_mem_threshold_mib:
+                                rehold_error = (
+                                    f"GPU {idx} is not idle "
+                                    f"(used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
+                                )
+                                sys.stderr.write(
+                                    f"[local-gpu] release_lease({lid}): {rehold_error}; skipping re-hold\n"
+                                )
+                            else:
+                                hold_res = self.hold_gpu(idx, hold_mib=hold_mib)
+                                reheld = bool(hold_res.get("ok"))
+                                if not reheld:
+                                    rehold_error = str(hold_res.get("error") or "")
+                                    sys.stderr.write(
+                                        f"[local-gpu] release_lease({lid}): re-hold GPU {idx} failed: {rehold_error}\n"
+                                    )
 
             state = self.get_state(force=True)
 
@@ -975,17 +1334,22 @@ class LocalGPUManager:
             "ok": True,
             "gpu_index": idx,
             "lease_id": lid,
+            "was_held": was_held,
+            "auto_reaped": bool(auto_reaped),
             "reheld": reheld,
             "rehold_error": rehold_error,
             "state": state,
         }
 
 
-LOCAL_GPU_MANAGER = LocalGPUManager()
+LOCAL_GPU_MANAGER: LocalGPUManager = (
+    None if __name__ == "__main__" else LocalGPUManager()  # type: ignore[assignment]
+)
 
 
 def query_local_gpus(force: bool = False) -> dict[str, Any]:
-    return LOCAL_GPU_MANAGER.get_state(force=force)
+    mgr = LOCAL_GPU_MANAGER if LOCAL_GPU_MANAGER is not None else LocalGPUManager(enable_watchdog=False)
+    return mgr.get_state(force=force)
 
 
 # --- Zero-dep CUDA placeholder worker (--hold-worker) ---
@@ -1082,15 +1446,237 @@ def _run_hold_worker(gpu_index: int, hold_mib: int, ready_file: str | None) -> i
         return 1
 
 
+def _resolve_sidecar_url(override: str | None = None) -> str:
+    if override and override.strip():
+        return override.strip().rstrip("/")
+    env_url = os.environ.get("REVIEW_PANE_URL", "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+    url_file_env = os.environ.get("REVIEW_PANE_SIDECAR_URL_FILE", "").strip()
+    url_file = Path(url_file_env).expanduser() if url_file_env else DEFAULT_SIDECAR_URL_FILE
+    if url_file.exists():
+        try:
+            text = url_file.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                return text.rstrip("/")
+        except OSError:
+            pass
+    return ""
+
+
+def _resolve_sidecar_token(override: str | None = None) -> str:
+    if override is not None and override.strip():
+        return override.strip()
+    env_tok = os.environ.get("REVIEW_PANE_SIDECAR_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    tok_file_env = os.environ.get("REVIEW_PANE_SIDECAR_TOKEN_FILE", "").strip()
+    tok_file = Path(tok_file_env).expanduser() if tok_file_env else DEFAULT_SIDECAR_TOKEN_FILE
+    if tok_file.exists():
+        try:
+            return tok_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+    return ""
+
+
+def _sidecar_post_json(
+    base_url: str,
+    path: str,
+    payload: dict[str, Any],
+    *,
+    token: str = "",
+    timeout: float = 15.0,
+) -> tuple[int, dict[str, Any]]:
+    url = f"{base_url.rstrip('/')}{path}"
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Sidecar-Token"] = token
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return int(resp.status), json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+            body = json.loads(raw) if raw else {"ok": False, "error": str(exc)}
+        except Exception:
+            body = {"ok": False, "error": str(exc)}
+        finally:
+            exc.close()
+        return int(exc.code), body
+
+
+def _terminate_process_group(child: subprocess.Popen[Any], timeout_sec: float = DEFAULT_TERMINATE_TIMEOUT_SEC) -> int:
+    if child.poll() is not None:
+        return int(child.returncode)
+    pgid = child.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        try:
+            child.terminate()
+        except OSError:
+            pass
+    try:
+        return int(child.wait(timeout=timeout_sec))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            try:
+                child.kill()
+            except OSError:
+                pass
+        try:
+            return int(child.wait(timeout=2.0))
+        except subprocess.TimeoutExpired:
+            return 137
+
+
+def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
+    if not cmd:
+        sys.stderr.write("[local-gpu] --run requires a command after '--'\n")
+        return 2
+
+    base_url = _resolve_sidecar_url(args.url)
+    if not base_url:
+        sys.stderr.write("[local-gpu] sidecar URL not found (set REVIEW_PANE_URL or sidecar_url.txt)\n")
+        return 2
+    token = _resolve_sidecar_token(args.token)
+
+    label = (args.label or "").strip() or " ".join(cmd[:4])
+    acquire_payload: dict[str, Any] = {
+        "owner_pid": os.getpid(),
+        "held_only": not bool(args.allow_idle),
+        "label": label,
+        "worktree": os.getcwd(),
+    }
+    if args.gpu is not None:
+        acquire_payload["gpu_index"] = int(args.gpu)
+    if args.lease_id:
+        acquire_payload["lease_id"] = str(args.lease_id)
+    if args.no_rehold:
+        acquire_payload["rehold_on_release"] = False
+
+    try:
+        status, acq = _sidecar_post_json(
+            base_url,
+            "/api/gpu/local/acquire",
+            acquire_payload,
+            token=token,
+            timeout=20.0,
+        )
+    except Exception as exc:
+        sys.stderr.write(f"[local-gpu] failed to contact sidecar at {base_url}: {exc}\n")
+        return 2
+
+    if status != 200 or not acq.get("ok"):
+        err = acq.get("error") or f"HTTP {status}"
+        reason = acq.get("reason") or ""
+        suffix = f" (reason={reason})" if reason else ""
+        sys.stderr.write(f"[local-gpu] failed to acquire local GPU lease: {err}{suffix}\n")
+        return 2 if status == 409 else 1
+
+    gpu_index = acq["gpu_index"]
+    lease_id = acq["lease_id"]
+
+    child_env = dict(os.environ)
+    child_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    child_env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
+
+    child: subprocess.Popen[Any] | None = None
+    received_sig: list[int] = []
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        if not received_sig:
+            received_sig.append(signum)
+            if child is not None and child.poll() is None:
+                try:
+                    os.killpg(child.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+    old_sigint = signal.signal(signal.SIGINT, _on_signal)
+    old_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+    exit_code = 1
+    try:
+        child = subprocess.Popen(
+            cmd,
+            env=child_env,
+            start_new_session=True,
+        )
+        while True:
+            if received_sig:
+                rc = _terminate_process_group(child, timeout_sec=DEFAULT_TERMINATE_TIMEOUT_SEC)
+                exit_code = (128 + received_sig[0]) if rc == 0 else (128 - rc if rc < 0 else rc)
+                break
+            try:
+                rc = child.wait(timeout=0.1)
+                exit_code = (128 - rc) if rc < 0 else int(rc)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    except OSError as exc:
+        sys.stderr.write(f"[local-gpu] failed to launch command {cmd[0]!r}: {exc}\n")
+        exit_code = 127
+    finally:
+        signal.signal(signal.SIGINT, old_sigint)
+        signal.signal(signal.SIGTERM, old_sigterm)
+        if child is not None and child.poll() is None:
+            _terminate_process_group(child, timeout_sec=DEFAULT_TERMINATE_TIMEOUT_SEC)
+        try:
+            _sidecar_post_json(
+                base_url,
+                "/api/gpu/local/release_lease",
+                {"lease_id": lease_id},
+                token=token,
+                timeout=20.0,
+            )
+        except Exception as exc:
+            sys.stderr.write(f"[local-gpu] warning: failed to release lease {lease_id}: {exc}\n")
+
+    return exit_code
+
+
 def _main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Local GPU elastic placeholder worker")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    cmd_after_sep: list[str] = []
+    if "--" in raw_argv:
+        sep_idx = raw_argv.index("--")
+        parse_argv = raw_argv[:sep_idx]
+        cmd_after_sep = raw_argv[sep_idx + 1 :]
+    else:
+        parse_argv = raw_argv
+
+    parser = argparse.ArgumentParser(description="Local GPU elastic placeholder worker and lease runner")
     parser.add_argument("--hold-worker", action="store_true", help="Run as CUDA VRAM placeholder worker")
-    parser.add_argument("--gpu", type=int, default=0, help="Physical GPU index (for logging)")
-    parser.add_argument("--mib", type=int, default=DEFAULT_HOLD_MIB, help="MiB of VRAM to reserve")
-    parser.add_argument("--ready-file", type=str, default=None, help="File path to write READY/ERROR line")
-    args = parser.parse_args(argv)
+    parser.add_argument("--run", action="store_true", help="Acquire a local GPU lease, run command, then release/re-hold")
+    parser.add_argument("--gpu", type=int, default=None, help="Physical GPU index")
+    parser.add_argument("--mib", type=int, default=DEFAULT_HOLD_MIB, help="MiB of VRAM to reserve (--hold-worker)")
+    parser.add_argument("--ready-file", type=str, default=None, help="File path to write READY/ERROR line (--hold-worker)")
+    parser.add_argument("--label", type=str, default="", help="Human-readable label for the lease (--run)")
+    parser.add_argument("--lease-id", type=str, default=None, help="Optional explicit lease ID (--run)")
+    parser.add_argument("--allow-idle", action="store_true", help="Allow borrowing unheld idle GPU (--run)")
+    parser.add_argument("--no-rehold", action="store_true", help="Do not re-hold GPU on release (--run)")
+    parser.add_argument("--url", type=str, default=None, help="Override sidecar URL (--run)")
+    parser.add_argument("--token", type=str, default=None, help="Override sidecar auth token (--run)")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute under --run")
+    args = parser.parse_args(parse_argv)
+
     if args.hold_worker:
-        return _run_hold_worker(args.gpu, args.mib, args.ready_file)
+        return _run_hold_worker(0 if args.gpu is None else args.gpu, args.mib, args.ready_file)
+    if args.run:
+        cmd = cmd_after_sep if cmd_after_sep else list(args.command or [])
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        return _run_with_lease(args, cmd)
     print(json.dumps(query_local_gpus(force=True), ensure_ascii=False, indent=2))
     return 0
 

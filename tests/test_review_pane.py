@@ -39,7 +39,11 @@ from server.pr_state import (
     normalize_checks,
     parse_agent_review_result,
 )
-from server.sidecar_http import create_sidecar_server, write_sidecar_url_file
+from server.sidecar_http import (
+    create_sidecar_server,
+    write_sidecar_token_file,
+    write_sidecar_url_file,
+)
 from server.state import ReviewStateStore
 from server.transcript import TranscriptTailer
 
@@ -1527,6 +1531,9 @@ class _MockLocalGPUManager(LocalGPUManager):
         registry_path: Path,
         max_hold_cards: int | None = None,
         initial_alive_pids: set[int] | None = None,
+        watchdog_interval_sec: float = 0.05,
+        drain_timeout_sec: float = 0.1,
+        drain_poll_sec: float = 0.02,
     ) -> None:
         self.mock_gpus = parse_nvidia_smi_gpus_csv(gpus_csv)
         self.mock_apps = parse_nvidia_smi_apps_csv(apps_csv)
@@ -1540,6 +1547,9 @@ class _MockLocalGPUManager(LocalGPUManager):
             max_hold_cards=max_hold_cards,
             cache_ttl_sec=0.0,
             registry_path=registry_path,
+            watchdog_interval_sec=watchdog_interval_sec,
+            drain_timeout_sec=drain_timeout_sec,
+            drain_poll_sec=drain_poll_sec,
         )
 
     def _is_holder_alive(self, pid: int) -> bool:
@@ -1850,6 +1860,331 @@ class TestLocalGPUManager(unittest.TestCase):
                 self.assertEqual(r_all["released"], [3, 5])
                 self.assertEqual(r_all["state"]["held_count"], 0)
             finally:
+                mgr.stop_watchdog()
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_held_only_policy_and_never_rehold_unheld_idle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            httpd = create_sidecar_server(port=0, ui_token="tok-a", gpu_manager=mgr)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            opener = build_opener(ProxyHandler({}))
+            try:
+                # Option A default (held_only=True): even though GPUs 2, 3, 5 are idle,
+                # acquire_lease refuses with reason="no_held_gpu" and HTTP 409.
+                acq_direct = mgr.acquire_lease(lease_id="should-fail")
+                self.assertFalse(acq_direct["ok"])
+                self.assertEqual(acq_direct["reason"], "no_held_gpu")
+
+                req = Request(
+                    f"http://127.0.0.1:{port}/api/gpu/local/acquire",
+                    data=json.dumps({"lease_id": "http-no-held"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Sidecar-Token": "tok-a"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    opener.open(req, timeout=5)
+                try:
+                    self.assertEqual(ctx.exception.code, 409)
+                    body = json.loads(ctx.exception.read().decode("utf-8"))
+                finally:
+                    ctx.exception.close()
+                self.assertFalse(body["ok"])
+                self.assertEqual(body["reason"], "no_held_gpu")
+
+                # Explicit allow_idle=True (held_only=False) borrows idle GPU,
+                # but NEVER allows rehold_on_release=True when was_held=False!
+                req_idle = Request(
+                    f"http://127.0.0.1:{port}/api/gpu/local/acquire",
+                    data=json.dumps(
+                        {
+                            "lease_id": "http-allow-idle",
+                            "allow_idle": True,
+                            "rehold_on_release": True,
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Sidecar-Token": "tok-a"},
+                    method="POST",
+                )
+                with opener.open(req_idle, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    acq_idle = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(acq_idle["ok"])
+                self.assertFalse(acq_idle["was_held"])
+                self.assertFalse(acq_idle["rehold_on_release"])
+                self.assertEqual(mgr.spawned_calls, [])
+
+                rel = mgr.release_lease("http-allow-idle")
+                self.assertTrue(rel["ok"])
+                self.assertFalse(rel["reheld"])
+                self.assertEqual(mgr.spawned_calls, [])
+                self.assertEqual(rel["state"]["held_count"], 0)
+            finally:
+                mgr.stop_watchdog()
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_sidecar_token_file_permissions_and_auth_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tok_path = Path(td) / "sidecar_token.txt"
+            written = write_sidecar_token_file("super-secret-token", path=tok_path)
+            self.assertEqual(written, tok_path)
+            self.assertTrue(tok_path.exists())
+            self.assertEqual(tok_path.read_text(encoding="utf-8").strip(), "super-secret-token")
+            mode = stat.S_IMODE(tok_path.stat().st_mode)
+            self.assertEqual(mode, 0o600)
+
+            # Empty token unlinks stale token file
+            write_sidecar_token_file("", path=tok_path)
+            self.assertFalse(tok_path.exists())
+
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            mgr.hold_gpu(3)
+            httpd = create_sidecar_server(port=0, ui_token="super-secret-token", gpu_manager=mgr)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            opener = build_opener(ProxyHandler({}))
+            try:
+                # Unauthenticated POST -> 401
+                req_no_auth = Request(
+                    f"http://127.0.0.1:{port}/api/gpu/local/acquire",
+                    data=json.dumps({"lease_id": "unauth-test"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    opener.open(req_no_auth, timeout=5)
+                try:
+                    self.assertEqual(ctx.exception.code, 401)
+                finally:
+                    ctx.exception.close()
+
+                # Authenticated with X-Sidecar-Token -> 200
+                req_auth = Request(
+                    f"http://127.0.0.1:{port}/api/gpu/local/acquire",
+                    data=json.dumps({"lease_id": "auth-test", "label": "pytest"}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Sidecar-Token": "super-secret-token",
+                    },
+                    method="POST",
+                )
+                with opener.open(req_auth, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["gpu_index"], 3)
+            finally:
+                mgr.stop_watchdog()
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_pid_watchdog_auto_rehold_after_sigkill(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            reg = Path(td) / "holders.json"
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=reg,
+                watchdog_interval_sec=0.05,
+                drain_timeout_sec=0.1,
+                drain_poll_sec=0.02,
+            )
+            child = subprocess.Popen(["/usr/bin/python3", "-c", "import time; time.sleep(30)"])
+            try:
+                h = mgr.hold_gpu(3)
+                self.assertTrue(h["ok"])
+                first_pid = h["pid"]
+                first_mib = h["mib"]
+
+                acq = mgr.acquire_lease(
+                    lease_id="watchdog-job",
+                    owner_pid=child.pid,
+                    label="dummy sleep job",
+                )
+                self.assertTrue(acq["ok"])
+                self.assertEqual(acq["gpu_index"], 3)
+                self.assertEqual(acq["owner_pid"], child.pid)
+                self.assertTrue(acq["was_held"])
+                self.assertTrue(acq["rehold_on_release"])
+                self.assertEqual(acq["hold_mib"], first_mib)
+
+                # Verify persisted lease in new {"holders", "leases"} registry format
+                reg_data = json.loads(reg.read_text(encoding="utf-8"))
+                self.assertIn("leases", reg_data)
+                self.assertIn("watchdog-job", reg_data["leases"])
+                self.assertEqual(reg_data["leases"]["watchdog-job"]["owner_pid"], child.pid)
+
+                # Hard-kill the owner process (SIGKILL) and wait for OS reap
+                child.kill()
+                child.wait(timeout=2.0)
+
+                # Watchdog should detect death and automatically re-hold GPU 3 within ~0.5s
+                deadline = time.monotonic() + 2.0
+                reheld = False
+                while time.monotonic() < deadline:
+                    st = mgr.get_state(force=True)
+                    if st["held_count"] == 1 and st["leased_count"] == 0:
+                        reheld = True
+                        break
+                    time.sleep(0.03)
+                self.assertTrue(reheld, "Watchdog did not auto-rehold GPU 3 after owner SIGKILL")
+                g3 = next(g for g in st["visible_gpus"] if g["index"] == 3)
+                self.assertTrue(g3["is_held"])
+                self.assertNotEqual(g3["holder"]["pid"], first_pid)
+                self.assertEqual(g3["holder"]["mib"], first_mib)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=2.0)
+                mgr.stop_watchdog()
+
+    def test_release_lease_external_sneak_in_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                h = mgr.hold_gpu(3)
+                self.assertTrue(h["ok"])
+                spawns_before = len(mgr.spawned_calls)
+
+                acq = mgr.acquire_lease(lease_id="sneak-test", label="short job")
+                self.assertTrue(acq["ok"])
+                self.assertEqual(acq["gpu_index"], 3)
+
+                # Another tenant sneaks onto GPU 3 before release_lease
+                mgr.mock_apps.append(
+                    {
+                        "gpu_uuid": "GPU-3333",
+                        "pid": 77777,
+                        "process_name": "other_user_train.py",
+                        "used_memory_mib": 16384,
+                    }
+                )
+                rel = mgr.release_lease("sneak-test")
+                self.assertTrue(rel["ok"])
+                self.assertFalse(rel["reheld"])
+                self.assertIn("not idle", rel["rehold_error"])
+                # Must NOT attempt to spawn a conflicting holder
+                self.assertEqual(len(mgr.spawned_calls), spawns_before)
+                self.assertEqual(rel["state"]["held_count"], 0)
+                self.assertEqual(rel["state"]["leased_count"], 0)
+            finally:
+                mgr.stop_watchdog()
+
+    def test_cli_run_wrapper_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=td_path / "holders.json",
+            )
+            h = mgr.hold_gpu(3)
+            self.assertTrue(h["ok"])
+            first_pid = h["pid"]
+
+            httpd = create_sidecar_server(port=0, ui_token="cli-tok-123", gpu_manager=mgr)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                url_file = write_sidecar_url_file(
+                    f"http://127.0.0.1:{port}",
+                    path=td_path / "sidecar_url.txt",
+                )
+                tok_file = write_sidecar_token_file(
+                    "cli-tok-123",
+                    path=td_path / "sidecar_token.txt",
+                )
+                repo_root = str(Path(__file__).resolve().parent.parent)
+                env = dict(os.environ)
+                env.pop("REVIEW_PANE_URL", None)
+                env.pop("REVIEW_PANE_SIDECAR_TOKEN", None)
+                env["REVIEW_PANE_SIDECAR_URL_FILE"] = str(url_file)
+                env["REVIEW_PANE_SIDECAR_TOKEN_FILE"] = str(tok_file)
+                env["PYTHONPATH"] = repo_root
+                # Bogus proxy must be bypassed by _NO_PROXY_OPENER
+                env["HTTP_PROXY"] = "http://127.0.0.1:9"
+                env["HTTPS_PROXY"] = "http://127.0.0.1:9"
+
+                proc = subprocess.run(
+                    [
+                        "/usr/bin/python3",
+                        "-S",
+                        "-B",
+                        "-m",
+                        "server.local_gpu",
+                        "--run",
+                        "--label",
+                        "pytest gpu smoke",
+                        "--",
+                        "/usr/bin/python3",
+                        "-S",
+                        "-B",
+                        "-c",
+                        "import os, sys; print(os.environ.get('CUDA_DEVICE_ORDER'), os.environ.get('CUDA_VISIBLE_DEVICES')); sys.exit(0)",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "PCI_BUS_ID 3")
+
+                # GPU 3 should have been released and automatically re-held
+                st_after = mgr.get_state(force=True)
+                self.assertEqual(st_after["held_count"], 1)
+                self.assertEqual(st_after["leased_count"], 0)
+                g3 = next(g for g in st_after["visible_gpus"] if g["index"] == 3)
+                self.assertNotEqual(g3["holder"]["pid"], first_pid)
+                second_pid = g3["holder"]["pid"]
+
+                # Non-zero exit code propagation + clean re-hold
+                proc_fail = subprocess.run(
+                    [
+                        "/usr/bin/python3",
+                        "-S",
+                        "-B",
+                        "-m",
+                        "server.local_gpu",
+                        "--run",
+                        "--",
+                        "/usr/bin/python3",
+                        "-S",
+                        "-B",
+                        "-c",
+                        "import sys; sys.exit(42)",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                )
+                self.assertEqual(proc_fail.returncode, 42)
+                st_after2 = mgr.get_state(force=True)
+                self.assertEqual(st_after2["held_count"], 1)
+                self.assertEqual(st_after2["leased_count"], 0)
+                g3_after2 = next(g for g in st_after2["visible_gpus"] if g["index"] == 3)
+                self.assertNotEqual(g3_after2["holder"]["pid"], second_pid)
+            finally:
+                mgr.stop_watchdog()
                 httpd.shutdown()
                 httpd.server_close()
 

@@ -348,6 +348,7 @@ class BackgroundSnapshotEngine:
         COLAB_KEEPALIVE.stop()
         COLAB_POLLER.stop()
         PR_STATE_TRACKER.stop()
+        LOCAL_GPU_MANAGER.stop_watchdog()
         self._started = False
 
     def _cache_key_str(self, key: tuple[str, str, int]) -> str:

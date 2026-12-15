@@ -933,19 +933,44 @@ function renderAttentionTab(): string {
       const holder = g.holder || {};
       const isReleasing = state.localGpuReleasingIndices.has(idx) || state.localGpuReleasingAll;
       if (g.is_leased) {
+        const lease = g.lease || holder;
+        const leaseId = String(lease.lease_id || holder.leased_to || '');
+        const leaseLabel = String(lease.label || holder.label || '').trim();
+        const ownerPid = lease.owner_pid ?? holder.owner_pid;
+        const acquiredAt = String(lease.acquired_at || holder.acquired_at || holder.leased_at || '');
+        const willRehold = Boolean(lease.rehold_on_release ?? holder.rehold_on_release);
+        const subMeta = [
+          ownerPid ? `PID ${ownerPid}` : '',
+          acquiredAt ? `已借用 ${formatHoldDuration(acquiredAt)}` : '',
+          `${formatGib(g.memory_used_mib)} / ${formatGib(g.memory_total_mib)} GB`,
+        ]
+          .filter(Boolean)
+          .join(' · ');
         return `
-      <div class="card card-info">
+      <div class="card card-warn card-leased">
         <div class="card-top">
           <div class="card-title-wrap">
             <div class="card-title">本地 GPU ${idx} · ${esc(g.name)}</div>
             <div class="card-meta">
-              <span class="pill pill-info">租借中</span>
-              <span>租约 ${esc(holder.leased_to || '')}</span>
-              <span>${formatGib(g.memory_used_mib)} / ${formatGib(g.memory_total_mib)} GB</span>
+              <span class="pill pill-warn">任务借用中</span>
+              ${willRehold ? '<span class="pill pill-info">完成后自动回占</span>' : ''}
             </div>
+            ${
+              leaseLabel
+                ? `<div class="gpu-lease-label" title="${esc(leaseLabel)}">${esc(leaseLabel)}</div>`
+                : leaseId
+                  ? `<div class="gpu-lease-label" title="${esc(leaseId)}">租约 ${esc(leaseId)}</div>`
+                  : ''
+            }
+            ${subMeta ? `<div class="card-meta"><span>${esc(subMeta)}</span></div>` : ''}
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
+            ${
+              leaseId
+                ? `<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${esc(leaseId)}" data-gpu-index="${idx}" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '归还中...' : '归还占位'}</button>`
+                : ''
+            }
           </div>
         </div>
       </div>
@@ -1819,7 +1844,7 @@ function renderLocalGpuSection(snap: any): string {
     `;
   }
 
-  const leasedPart = leasedCount > 0 ? ` · 租借中 ${leasedCount} 张` : '';
+  const leasedPart = leasedCount > 0 ? ` · 借用中 ${leasedCount} 张` : '';
   const hiddenPart = hiddenBusyCount > 0 ? `，已隐藏 ${hiddenBusyCount} 张他人占用` : '';
   const summaryHtml = `
     <div class="gpu-summary-line">
@@ -1874,22 +1899,39 @@ function renderLocalGpuSection(snap: any): string {
       }
 
       if (g.is_leased) {
-        const leaseId = String(holder.leased_to || '');
+        const lease = g.lease || holder;
+        const leaseId = String(lease.lease_id || holder.leased_to || '');
+        const leaseLabel = String(lease.label || holder.label || '').trim();
+        const ownerPid = lease.owner_pid ?? holder.owner_pid;
+        const acquiredAt = String(lease.acquired_at || holder.acquired_at || holder.leased_at || '');
+        const willRehold = Boolean(lease.rehold_on_release ?? holder.rehold_on_release);
+        const util = Number(g.utilization_gpu || 0);
+        const elapsedText = acquiredAt ? `已借用 ${formatHoldDuration(acquiredAt)}` : '';
+        const pidText = ownerPid ? `PID ${ownerPid}` : '';
+        const vramText = `${formatGib(g.memory_used_mib)} / ${formatGib(g.memory_total_mib)} GB · ${util}% 算力`;
+        const subMeta = [pidText, elapsedText, vramText].filter(Boolean).join(' · ');
         return `
-          <div class="card card-info">
+          <div class="card card-warn card-leased">
             <div class="card-top">
               <div class="card-title-wrap">
                 <div class="card-title">GPU ${idx} · ${esc(g.name)}</div>
                 <div class="card-meta">
-                  <span class="pill pill-info">租借中</span>
-                  ${leaseId ? `<span>租约 <code>${esc(leaseId)}</code></span>` : ''}
-                  <span>已用 ${formatGib(g.memory_used_mib)} / ${formatGib(g.memory_total_mib)} GB</span>
+                  <span class="pill pill-warn">任务借用中</span>
+                  ${willRehold ? '<span class="pill pill-info">完成后自动回占</span>' : ''}
                 </div>
+                ${
+                  leaseLabel
+                    ? `<div class="gpu-lease-label" title="${esc(leaseLabel)}">${esc(leaseLabel)}</div>`
+                    : leaseId
+                      ? `<div class="gpu-lease-label" title="${esc(leaseId)}">租约 ${esc(leaseId)}</div>`
+                      : ''
+                }
+                ${subMeta ? `<div class="card-meta"><span>${esc(subMeta)}</span></div>` : ''}
               </div>
               <div class="card-actions">
                 ${
                   leaseId
-                    ? `<button class="btn btn-sm" data-action="local-gpu-release-lease" data-lease-id="${esc(leaseId)}" data-gpu-index="${idx}" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '处理中...' : '归还'}</button>`
+                    ? `<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${esc(leaseId)}" data-gpu-index="${idx}" title="手动结束借用并归还占位" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '归还中...' : '归还占位'}</button>`
                     : `<button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${idx}" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '释放中...' : '释放'}</button>`
                 }
               </div>
