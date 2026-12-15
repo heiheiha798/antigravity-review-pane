@@ -29,6 +29,8 @@ from server.git_info import parse_github_slug
 from server.github_info import GITHUB_CACHE_SCHEMA_VERSION, get_github_data
 from server.local_gpu import (
     LocalGPUManager,
+    _gpu_has_other_user_apps,
+    _pid_uid,
     parse_nvidia_smi_apps_csv,
     parse_nvidia_smi_gpus_csv,
 )
@@ -1534,6 +1536,11 @@ class _MockLocalGPUManager(LocalGPUManager):
         watchdog_interval_sec: float = 0.05,
         drain_timeout_sec: float = 0.1,
         drain_poll_sec: float = 0.02,
+        inline_rehold_wait_sec: float = 0.04,
+        rehold_wait_timeout_sec: float = 5.0,
+        pending_rehold_poll_sec: float = 0.03,
+        pid_uids: dict[int, int | None] | None = None,
+        on_state_change=None,
     ) -> None:
         self.mock_gpus = parse_nvidia_smi_gpus_csv(gpus_csv)
         self.mock_apps = parse_nvidia_smi_apps_csv(apps_csv)
@@ -1542,6 +1549,7 @@ class _MockLocalGPUManager(LocalGPUManager):
         self.alive_pids: set[int] = set(initial_alive_pids or ())
         self.terminated_pids: list[int] = []
         self.spawned_calls: list[tuple[int, int]] = []
+        self.pid_uids: dict[int, int | None] = dict(pid_uids or {})
         self._next_pid = 800001
         super().__init__(
             max_hold_cards=max_hold_cards,
@@ -1550,7 +1558,16 @@ class _MockLocalGPUManager(LocalGPUManager):
             watchdog_interval_sec=watchdog_interval_sec,
             drain_timeout_sec=drain_timeout_sec,
             drain_poll_sec=drain_poll_sec,
+            inline_rehold_wait_sec=inline_rehold_wait_sec,
+            rehold_wait_timeout_sec=rehold_wait_timeout_sec,
+            pending_rehold_poll_sec=pending_rehold_poll_sec,
+            on_state_change=on_state_change,
         )
+
+    def _get_pid_uid(self, pid: int) -> int | None:
+        if pid in self.pid_uids:
+            return self.pid_uids[pid]
+        return super()._get_pid_uid(pid)
 
     def _is_holder_alive(self, pid: int) -> bool:
         return pid in self.alive_pids
@@ -2184,6 +2201,393 @@ class TestLocalGPUManager(unittest.TestCase):
                 g3_after2 = next(g for g in st_after2["visible_gpus"] if g["index"] == 3)
                 self.assertNotEqual(g3_after2["holder"]["pid"], second_pid)
             finally:
+                mgr.stop_watchdog()
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_pending_rehold_waits_for_same_uid_orphan_then_reholds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            reg = Path(td) / "holders.json"
+            change_events: list[float] = []
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=reg,
+                watchdog_interval_sec=0.04,
+                drain_timeout_sec=0.08,
+                drain_poll_sec=0.02,
+                inline_rehold_wait_sec=0.04,
+                rehold_wait_timeout_sec=5.0,
+                pending_rehold_poll_sec=0.03,
+                on_state_change=lambda: change_events.append(time.monotonic()),
+            )
+            owner = subprocess.Popen(["/usr/bin/python3", "-c", "import time; time.sleep(30)"])
+            try:
+                h = mgr.hold_gpu(3)
+                self.assertTrue(h["ok"])
+                first_pid = h["pid"]
+                first_mib = h["mib"]
+                spawns_before = len(mgr.spawned_calls)
+
+                acq = mgr.acquire_lease(
+                    lease_id="orphan-repro",
+                    owner_pid=owner.pid,
+                    label="pytest remote_gpu",
+                )
+                self.assertTrue(acq["ok"])
+                self.assertEqual(acq["gpu_index"], 3)
+                self.assertEqual(acq["state"]["leased_count"], 1)
+
+                # Simulate our own orphaned pytest child (same Linux UID) holding 10GB VRAM on GPU 3
+                orphan_pid = 654321
+                mgr.pid_uids[orphan_pid] = os.getuid()
+                mgr.mock_apps.append(
+                    {
+                        "gpu_uuid": "GPU-3333",
+                        "pid": orphan_pid,
+                        "process_name": "pytest",
+                        "used_memory_mib": 10240,
+                    }
+                )
+                g3_mock = next(g for g in mgr.mock_gpus if g["index"] == 3)
+                g3_mock["memory_used_mib"] = 10240
+                g3_mock["memory_free_mib"] = g3_mock["memory_total_mib"] - 10240
+
+                # SIGKILL owner_pid while same-UID orphan stays alive longer than drain_timeout_sec
+                owner.kill()
+                owner.wait(timeout=2.0)
+
+                # Wait for watchdog to reap dead owner_pid and transition GPU 3 -> pending_rehold
+                deadline = time.monotonic() + 2.0
+                entered_pending = False
+                st_pending: dict = {}
+                while time.monotonic() < deadline:
+                    st_pending = mgr.get_state(force=True)
+                    if st_pending["leased_count"] == 0 and st_pending["pending_rehold_count"] == 1:
+                        entered_pending = True
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(
+                    entered_pending,
+                    f"GPU 3 did not transition leased -> pending_rehold: {st_pending}",
+                )
+                self.assertEqual(st_pending["held_count"], 0)
+                g3_pending = next(g for g in st_pending["visible_gpus"] if g["index"] == 3)
+                self.assertEqual(g3_pending["status"], "pending_rehold")
+                self.assertTrue(g3_pending["is_pending_rehold"])
+                self.assertEqual(g3_pending["pending_rehold"]["reason"], "draining_same_uid")
+
+                # Verify persisted pending_reholds in registry JSON
+                reg_data = json.loads(reg.read_text(encoding="utf-8"))
+                self.assertIn("pending_reholds", reg_data)
+                self.assertIn("3", reg_data["pending_reholds"])
+
+                # Stay occupied by same-UID orphan across several watchdog polls (> 4x poll interval)
+                time.sleep(0.15)
+                st_still_pending = mgr.get_state(force=True)
+                self.assertEqual(st_still_pending["pending_rehold_count"], 1)
+                self.assertEqual(st_still_pending["held_count"], 0)
+                self.assertEqual(len(mgr.spawned_calls), spawns_before)
+
+                # Now orphan exits and VRAM drains to 0 -> watchdog MUST automatically re-hold GPU 3!
+                mgr.mock_apps[:] = [a for a in mgr.mock_apps if a["pid"] != orphan_pid]
+                g3_mock["memory_used_mib"] = 0
+                g3_mock["memory_free_mib"] = g3_mock["memory_total_mib"]
+
+                deadline = time.monotonic() + 2.0
+                reheld = False
+                st_reheld: dict = {}
+                while time.monotonic() < deadline:
+                    st_reheld = mgr.get_state(force=True)
+                    if st_reheld["held_count"] == 1 and st_reheld["pending_rehold_count"] == 0:
+                        reheld = True
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(
+                    reheld,
+                    f"GPU 3 did not automatically re-hold after same-UID orphan exited: {st_reheld}",
+                )
+                self.assertEqual(st_reheld["leased_count"], 0)
+                g3_held = next(g for g in st_reheld["visible_gpus"] if g["index"] == 3)
+                self.assertEqual(g3_held["status"], "held")
+                self.assertTrue(g3_held["is_held"])
+                self.assertNotEqual(g3_held["holder"]["pid"], first_pid)
+                self.assertEqual(g3_held["holder"]["mib"], first_mib)
+                self.assertGreaterEqual(len(change_events), 2)
+            finally:
+                if owner.poll() is None:
+                    owner.kill()
+                    owner.wait(timeout=2.0)
+                mgr.stop_watchdog()
+
+    def test_pending_rehold_fails_closed_on_other_uid_tenant(self) -> None:
+        # Direct unit checks for _pid_uid and _gpu_has_other_user_apps
+        self.assertEqual(_pid_uid(os.getpid()), os.getuid())
+        self.assertIsNone(_pid_uid(999_999_999))
+        self.assertFalse(_gpu_has_other_user_apps([{"pid": os.getpid()}], os.getuid()))
+        self.assertTrue(
+            _gpu_has_other_user_apps(
+                [{"pid": 12345}],
+                os.getuid(),
+                pid_uid_fn=lambda _p: os.getuid() + 999,
+            )
+        )
+        self.assertFalse(
+            _gpu_has_other_user_apps(
+                [{"pid": 12345}],
+                os.getuid(),
+                pid_uid_fn=lambda _p: None,
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            other_uid = os.getuid() + 1000
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+                watchdog_interval_sec=0.04,
+                drain_timeout_sec=0.08,
+                drain_poll_sec=0.02,
+                inline_rehold_wait_sec=0.04,
+                rehold_wait_timeout_sec=5.0,
+                pending_rehold_poll_sec=0.03,
+            )
+            try:
+                # Case A: different-UID tenant present directly during release_lease -> immediate fail-closed
+                h1 = mgr.hold_gpu(3)
+                self.assertTrue(h1["ok"])
+                acq1 = mgr.acquire_lease(lease_id="other-uid-direct")
+                self.assertTrue(acq1["ok"])
+                spawns_before = len(mgr.spawned_calls)
+
+                other_pid_1 = 700001
+                mgr.pid_uids[other_pid_1] = other_uid
+                mgr.mock_apps.append(
+                    {
+                        "gpu_uuid": "GPU-3333",
+                        "pid": other_pid_1,
+                        "process_name": "tenant_train.py",
+                        "used_memory_mib": 16384,
+                    }
+                )
+                g3_mock = next(g for g in mgr.mock_gpus if g["index"] == 3)
+                g3_mock["memory_used_mib"] = 16384
+
+                rel1 = mgr.release_lease("other-uid-direct")
+                self.assertTrue(rel1["ok"])
+                self.assertFalse(rel1["reheld"])
+                self.assertFalse(rel1["pending_rehold"])
+                self.assertIn("another user", rel1["rehold_error"])
+                self.assertEqual(len(mgr.spawned_calls), spawns_before)
+                self.assertEqual(rel1["state"]["pending_rehold_count"], 0)
+                self.assertEqual(rel1["state"]["held_count"], 0)
+
+                # Clear GPU 3 for Case B
+                mgr.mock_apps[:] = [a for a in mgr.mock_apps if a["pid"] != other_pid_1]
+                g3_mock["memory_used_mib"] = 0
+
+                # Case B: GPU enters pending_rehold for same-UID orphan, then another-UID tenant appears
+                h2 = mgr.hold_gpu(3)
+                self.assertTrue(h2["ok"])
+                acq2 = mgr.acquire_lease(lease_id="other-uid-during-pending")
+                self.assertTrue(acq2["ok"])
+                spawns_before_b = len(mgr.spawned_calls)
+
+                same_pid = 700002
+                mgr.pid_uids[same_pid] = os.getuid()
+                mgr.mock_apps.append(
+                    {
+                        "gpu_uuid": "GPU-3333",
+                        "pid": same_pid,
+                        "process_name": "my_pytest",
+                        "used_memory_mib": 4096,
+                    }
+                )
+                g3_mock["memory_used_mib"] = 4096
+
+                rel2 = mgr.release_lease("other-uid-during-pending")
+                self.assertTrue(rel2["ok"])
+                self.assertFalse(rel2["reheld"])
+                self.assertTrue(rel2["pending_rehold"])
+                self.assertEqual(rel2["state"]["pending_rehold_count"], 1)
+
+                # Another tenant now appears on GPU 3 -> watchdog must immediately abort fail-closed!
+                other_pid_2 = 700003
+                mgr.pid_uids[other_pid_2] = other_uid
+                mgr.mock_apps[:] = [
+                    a for a in mgr.mock_apps if a["pid"] != same_pid
+                ] + [
+                    {
+                        "gpu_uuid": "GPU-3333",
+                        "pid": other_pid_2,
+                        "process_name": "other_tenant_vllm",
+                        "used_memory_mib": 24576,
+                    }
+                ]
+                g3_mock["memory_used_mib"] = 24576
+
+                deadline = time.monotonic() + 2.0
+                aborted = False
+                st_after: dict = {}
+                while time.monotonic() < deadline:
+                    st_after = mgr.get_state(force=True)
+                    if st_after["pending_rehold_count"] == 0:
+                        aborted = True
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(aborted, f"pending_rehold did not abort on other-UID tenant: {st_after}")
+                self.assertEqual(st_after["held_count"], 0)
+                self.assertEqual(len(mgr.spawned_calls), spawns_before_b)
+                g3_after = next(g for g in st_after["gpus"] if g["index"] == 3)
+                self.assertEqual(g3_after["status"], "other_busy")
+            finally:
+                mgr.stop_watchdog()
+
+    def test_release_gpu_cancels_pending_rehold(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+                watchdog_interval_sec=0.04,
+                drain_timeout_sec=0.08,
+                drain_poll_sec=0.02,
+                inline_rehold_wait_sec=0.04,
+                rehold_wait_timeout_sec=5.0,
+                pending_rehold_poll_sec=0.03,
+            )
+            try:
+                h = mgr.hold_gpu(3)
+                self.assertTrue(h["ok"])
+                acq = mgr.acquire_lease(lease_id="cancel-pending-test")
+                self.assertTrue(acq["ok"])
+                spawns_before = len(mgr.spawned_calls)
+
+                same_pid = 700004
+                mgr.pid_uids[same_pid] = os.getuid()
+                mgr.mock_apps.append(
+                    {
+                        "gpu_uuid": "GPU-3333",
+                        "pid": same_pid,
+                        "process_name": "my_pytest",
+                        "used_memory_mib": 4096,
+                    }
+                )
+                g3_mock = next(g for g in mgr.mock_gpus if g["index"] == 3)
+                g3_mock["memory_used_mib"] = 4096
+
+                rel = mgr.release_lease("cancel-pending-test")
+                self.assertTrue(rel["ok"])
+                self.assertTrue(rel["pending_rehold"])
+                self.assertEqual(rel["state"]["pending_rehold_count"], 1)
+
+                # User explicitly cancels pending_rehold via release_gpu(3)
+                cancel_res = mgr.release_gpu(3)
+                self.assertTrue(cancel_res["ok"])
+                self.assertTrue(cancel_res["cancelled_pending_rehold"])
+                self.assertEqual(cancel_res["state"]["pending_rehold_count"], 0)
+                self.assertEqual(cancel_res["state"]["held_count"], 0)
+
+                # Even after same-UID process exits, GPU 3 must remain idle (NOT re-held)
+                mgr.mock_apps[:] = [a for a in mgr.mock_apps if a["pid"] != same_pid]
+                g3_mock["memory_used_mib"] = 0
+                time.sleep(0.12)
+                st_final = mgr.get_state(force=True)
+                self.assertEqual(st_final["held_count"], 0)
+                self.assertEqual(st_final["pending_rehold_count"], 0)
+                self.assertEqual(len(mgr.spawned_calls), spawns_before)
+                g3_final = next(g for g in st_final["visible_gpus"] if g["index"] == 3)
+                self.assertEqual(g3_final["status"], "idle")
+            finally:
+                mgr.stop_watchdog()
+
+    @unittest.skipUnless(os.name == "posix" and os.path.exists("/proc/self/status"), "Linux PR_SET_PDEATHSIG test")
+    def test_cli_run_pdeathsig_kills_child_on_sigkill(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=td_path / "holders.json",
+            )
+            h = mgr.hold_gpu(3)
+            self.assertTrue(h["ok"])
+
+            httpd = create_sidecar_server(port=0, ui_token="pdeath-tok", gpu_manager=mgr)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            wrapper = None
+            child_pid: int | None = None
+            try:
+                url_file = write_sidecar_url_file(
+                    f"http://127.0.0.1:{port}",
+                    path=td_path / "sidecar_url.txt",
+                )
+                tok_file = write_sidecar_token_file(
+                    "pdeath-tok",
+                    path=td_path / "sidecar_token.txt",
+                )
+                pid_file = td_path / "child_pid.txt"
+                repo_root = str(Path(__file__).resolve().parent.parent)
+                env = dict(os.environ)
+                env.pop("REVIEW_PANE_URL", None)
+                env.pop("REVIEW_PANE_SIDECAR_TOKEN", None)
+                env["REVIEW_PANE_SIDECAR_URL_FILE"] = str(url_file)
+                env["REVIEW_PANE_SIDECAR_TOKEN_FILE"] = str(tok_file)
+                env["PYTHONPATH"] = repo_root
+
+                wrapper = subprocess.Popen(
+                    [
+                        "/usr/bin/python3",
+                        "-S",
+                        "-B",
+                        "-m",
+                        "server.local_gpu",
+                        "--run",
+                        "--",
+                        "/usr/bin/python3",
+                        "-S",
+                        "-B",
+                        "-c",
+                        f"import os, pathlib, time; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(30)",
+                    ],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+                # Wait for child to start and write its PID
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not pid_file.exists():
+                    time.sleep(0.02)
+                self.assertTrue(pid_file.exists(), "Child under --run did not start in time")
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+                # SIGKILL the --run wrapper! Linux PR_SET_PDEATHSIG must immediately SIGKILL the child!
+                wrapper.kill()
+                wrapper.wait(timeout=2.0)
+
+                deadline = time.monotonic() + 2.0
+                child_dead = False
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        child_dead = True
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(child_dead, f"Child PID {child_pid} survived SIGKILL of --run wrapper!")
+            finally:
+                if wrapper is not None and wrapper.poll() is None:
+                    wrapper.kill()
+                    wrapper.wait(timeout=2.0)
+                if child_pid is not None:
+                    try:
+                        os.kill(child_pid, 9)
+                    except OSError:
+                        pass
                 mgr.stop_watchdog()
                 httpd.shutdown()
                 httpd.server_close()

@@ -220,6 +220,7 @@ def build_local_snapshot(
             "live_colab_sessions": live_colab.get("active_count", 0),
             "held_local_gpus": local_gpu.get("held_count", 0),
             "leased_local_gpus": local_gpu.get("leased_count", 0),
+            "pending_rehold_local_gpus": local_gpu.get("pending_rehold_count", 0),
             "idle_local_gpus": local_gpu.get("idle_count", 0),
         },
     }
@@ -251,6 +252,7 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
             (snap.get("local_gpu") or {}).get("total_gpus"),
             (snap.get("local_gpu") or {}).get("held_count"),
             (snap.get("local_gpu") or {}).get("leased_count"),
+            (snap.get("local_gpu") or {}).get("pending_rehold_count"),
             (snap.get("local_gpu") or {}).get("idle_count"),
             (snap.get("local_gpu") or {}).get("hidden_busy_count"),
             (snap.get("local_gpu") or {}).get("max_hold_cards"),
@@ -520,6 +522,7 @@ class BackgroundSnapshotEngine:
             snap["counts"]["live_colab_sessions"] = snap["colab_live"].get("active_count", 0)
             snap["counts"]["held_local_gpus"] = snap["local_gpu"].get("held_count", 0)
             snap["counts"]["leased_local_gpus"] = snap["local_gpu"].get("leased_count", 0)
+            snap["counts"]["pending_rehold_local_gpus"] = snap["local_gpu"].get("pending_rehold_count", 0)
             snap["counts"]["idle_local_gpus"] = snap["local_gpu"].get("idle_count", 0)
             if sid:
                 snap["watermark"] = STORE.get_watermark(sid)

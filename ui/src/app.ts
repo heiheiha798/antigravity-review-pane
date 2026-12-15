@@ -709,7 +709,8 @@ function renderHeaderBadges(): void {
   const liveColab = counts.live_colab_sessions || 0;
   const heldLocalGpus = counts.held_local_gpus || 0;
   const leasedLocalGpus = counts.leased_local_gpus || 0;
-  const activeLocalGpus = heldLocalGpus + leasedLocalGpus;
+  const pendingReholdLocalGpus = counts.pending_rehold_local_gpus || 0;
+  const activeLocalGpus = heldLocalGpus + leasedLocalGpus + pendingReholdLocalGpus;
   const totalManagedGpus = activeLocalGpus + liveColab;
   const colabPolling = snap.colab_poller?.status === 'running' ? 1 : 0;
   const runningTasks = (counts.running_tasks || 0) + colabPolling;
@@ -923,7 +924,7 @@ function renderAttentionTab(): string {
 
   // 2. 活跃 GPU（本地已占用 GPU + 活跃 Colab 实例）
   const localGpuManaged: any[] = (snap.local_gpu?.visible_gpus || []).filter(
-    (g: any) => g.is_held || g.is_leased,
+    (g: any) => g.is_held || g.is_leased || g.is_pending_rehold || g.status === 'pending_rehold',
   );
   if (localGpuManaged.length > 0 || liveColabSessions.length > 0) {
     const kaState: any = snap.colab_keepalive || {};
@@ -932,6 +933,35 @@ function renderAttentionTab(): string {
       const idx = Number(g.index);
       const holder = g.holder || {};
       const isReleasing = state.localGpuReleasingIndices.has(idx) || state.localGpuReleasingAll;
+      if (g.is_pending_rehold || g.status === 'pending_rehold') {
+        const pr = g.pending_rehold || {};
+        const prLabel = String(pr.label || '').trim();
+        const subMeta = [
+          `${formatGib(g.memory_used_mib)} / ${formatGib(g.memory_total_mib)} GB`,
+          g.external_app_count > 0 ? `${g.external_app_count} 个本用户进程` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        return `
+      <div class="card card-info">
+        <div class="card-top">
+          <div class="card-title-wrap">
+            <div class="card-title">本地 GPU ${idx} · ${esc(g.name)}</div>
+            <div class="card-meta">
+              <span class="pill pill-info">等待回占中</span>
+              <span>等待本用户进程释放显存后自动回占...</span>
+            </div>
+            ${prLabel ? `<div class="gpu-lease-label" title="${esc(prLabel)}">${esc(prLabel)}</div>` : ''}
+            ${subMeta ? `<div class="card-meta"><span>${esc(subMeta)}</span></div>` : ''}
+          </div>
+          <div class="card-actions">
+            <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
+            <button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${idx}" title="取消自动回占" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '释放中...' : '释放'}</button>
+          </div>
+        </div>
+      </div>
+    `;
+      }
       if (g.is_leased) {
         const lease = g.lease || holder;
         const leaseId = String(lease.lease_id || holder.leased_to || '');
@@ -1809,12 +1839,14 @@ function renderLocalGpuSection(snap: any): string {
     total_gpus: 0,
     held_count: 0,
     leased_count: 0,
+    pending_rehold_count: 0,
     idle_count: 0,
     hidden_busy_count: 0,
     visible_gpus: [],
   };
   const heldCount = Number(localGpu.held_count || 0);
   const leasedCount = Number(localGpu.leased_count || 0);
+  const pendingReholdCount = Number(localGpu.pending_rehold_count || 0);
   const idleCount = Number(localGpu.idle_count || 0);
   const totalGpus = Number(localGpu.total_gpus || 0);
   const hiddenBusyCount = Number(localGpu.hidden_busy_count || 0);
@@ -1827,7 +1859,7 @@ function renderLocalGpuSection(snap: any): string {
       </div>
       <div class="card-actions">
         ${
-          heldCount > 0
+          heldCount > 0 || pendingReholdCount > 0
             ? `<button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release-all" ${state.localGpuReleasingAll ? 'disabled' : ''}>${state.localGpuReleasingAll ? '释放中...' : '释放全部'}</button>`
             : ''
         }
@@ -1845,10 +1877,11 @@ function renderLocalGpuSection(snap: any): string {
   }
 
   const leasedPart = leasedCount > 0 ? ` · 借用中 ${leasedCount} 张` : '';
+  const pendingPart = pendingReholdCount > 0 ? ` · 等待回占 ${pendingReholdCount} 张` : '';
   const hiddenPart = hiddenBusyCount > 0 ? `，已隐藏 ${hiddenBusyCount} 张他人占用` : '';
   const summaryHtml = `
     <div class="gpu-summary-line">
-      已占用 ${heldCount} 张${leasedPart} · 当前空闲 ${idleCount} 张（共 ${totalGpus} 张本地卡${hiddenPart}）
+      已占用 ${heldCount} 张${leasedPart}${pendingPart} · 当前空闲 ${idleCount} 张（共 ${totalGpus} 张本地卡${hiddenPart}）
     </div>
   `;
 
@@ -1934,6 +1967,39 @@ function renderLocalGpuSection(snap: any): string {
                     ? `<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${esc(leaseId)}" data-gpu-index="${idx}" title="手动结束借用并归还占位" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '归还中...' : '归还占位'}</button>`
                     : `<button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${idx}" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '释放中...' : '释放'}</button>`
                 }
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      if (g.is_pending_rehold || g.status === 'pending_rehold') {
+        const pr = g.pending_rehold || {};
+        const prLabel = String(pr.label || '').trim();
+        const util = Number(g.utilization_gpu || 0);
+        const vramText = `${formatGib(g.memory_used_mib)} / ${formatGib(g.memory_total_mib)} GB · ${util}% 算力`;
+        const appsText = g.external_app_count > 0 ? `${g.external_app_count} 个本用户进程` : '';
+        const subMeta = [appsText, vramText].filter(Boolean).join(' · ');
+        return `
+          <div class="card card-info">
+            <div class="card-top">
+              <div class="card-title-wrap">
+                <div class="card-title">GPU ${idx} · ${esc(g.name)}</div>
+                <div class="card-meta">
+                  <span class="pill pill-info">等待回占中</span>
+                  <span>等待本用户进程释放显存后自动回占...</span>
+                </div>
+                ${prLabel ? `<div class="gpu-lease-label" title="${esc(prLabel)}">${esc(prLabel)}</div>` : ''}
+                ${subMeta ? `<div class="card-meta"><span>${esc(subMeta)}</span></div>` : ''}
+              </div>
+              <div class="card-actions">
+                <button
+                  class="btn btn-sm btn-danger-soft"
+                  data-action="local-gpu-release"
+                  data-gpu-index="${idx}"
+                  title="取消自动回占"
+                  ${isReleasing ? 'disabled' : ''}
+                >${isReleasing ? '释放中...' : '释放'}</button>
               </div>
             </div>
           </div>
@@ -2457,7 +2523,11 @@ function setupListeners(): void {
         if (!res?.ok) {
           showToast(`释放 GPU ${idx} 失败：${res?.error || '未知错误'}`, true);
         } else {
-          showToast(`已释放本地 GPU ${idx}`);
+          showToast(
+            res.cancelled_pending_rehold
+              ? `已取消本地 GPU ${idx} 自动回占`
+              : `已释放本地 GPU ${idx}`,
+          );
         }
       } catch (err: any) {
         showToast(`释放 GPU ${idx} 失败：${err?.message || err}`, true);
@@ -2494,7 +2564,13 @@ function setupListeners(): void {
         if (!res?.ok) {
           showToast(`归还租约失败：${res?.error || '未知错误'}`, true);
         } else {
-          showToast(res.reheld ? `已归还租约并恢复占位 GPU ${res.gpu_index}` : `已归还租约（GPU ${res.gpu_index}）`);
+          showToast(
+            res.reheld
+              ? `已归还租约并恢复占位 GPU ${res.gpu_index}`
+              : res.pending_rehold
+                ? `已归还租约，等待显存释放后自动回占 GPU ${res.gpu_index}`
+                : `已归还租约（GPU ${res.gpu_index}）`,
+          );
         }
       } catch (err: any) {
         showToast(`归还租约失败：${err?.message || err}`, true);
