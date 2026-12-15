@@ -55,7 +55,12 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Event-driven long-poll waiting for one or more PRs to transition state "
             "(CI pass/fail, Agent Review ZERO/FINDINGS, ready_to_merge, conflict, merged, closed). "
-            "Blocks efficiently on the sidecar server and wakes immediately upon state transition."
+            "By default (only_pending_ci=true), normal/no-CI or already-settled PRs return immediately "
+            "(immediate=true, reason='no_pending_ci') without waiting; it only blocks when a matched PR "
+            "has active pending CI or review (awaiting_ci=true). "
+            "For long CI waits without blocking the current AGY turn, prefer launching "
+            "`bin/review-pane-pr-wait --pr <num>` as a background command so AGY natively wakes the "
+            "current session immediately upon PR signal."
         ),
         "inputSchema": {
             "type": "object",
@@ -85,6 +90,18 @@ TOOLS: list[dict[str, Any]] = [
                         "Optional canonical state(s) to wait for: ci_failed, review_findings, "
                         "ci_running, review_pending, ready_to_merge, conflict, merged, closed."
                     ),
+                },
+                "only_pending_ci": {
+                    "type": "boolean",
+                    "description": (
+                        "If true (default), return immediately for no-CI or already-settled PRs and "
+                        "only block when at least one matched PR has pending CI/Review (awaiting_ci=true). "
+                        "Set false to wait for transitions on any PR regardless of CI status."
+                    ),
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "description": "If true, force a live GitHub refresh before evaluating immediate return vs wait (default false).",
                 },
                 "timeout_sec": {
                     "type": "number",
@@ -229,6 +246,19 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         states_str = _format_target_states(arguments.get("target_states"))
         if states_str:
             query["target_states"] = states_str
+        only_pending_ci = arguments.get("only_pending_ci")
+        if only_pending_ci is None:
+            query["only_pending_ci"] = "1"
+        else:
+            if not isinstance(only_pending_ci, bool):
+                raise ValueError("'only_pending_ci' must be a boolean")
+            query["only_pending_ci"] = "1" if only_pending_ci else "0"
+        refresh = arguments.get("refresh")
+        if refresh is not None:
+            if not isinstance(refresh, bool):
+                raise ValueError("'refresh' must be a boolean")
+            if refresh:
+                query["refresh"] = "1"
         raw_timeout = arguments.get("timeout_sec")
         timeout_sec = (
             max(0.0, min(float(raw_timeout), MAX_TIMEOUT_SEC))
@@ -236,7 +266,8 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             else DEFAULT_TIMEOUT_SEC
         )
         query["timeout"] = str(timeout_sec)
-        return _http_get_json("/api/prs/wait", query, timeout_sec=timeout_sec + 15.0)
+        extra = 35.0 if refresh else 15.0
+        return _http_get_json("/api/prs/wait", query, timeout_sec=timeout_sec + extra)
 
     raise KeyError(name)
 

@@ -34,6 +34,7 @@ from server.local_gpu import (
     parse_nvidia_smi_apps_csv,
     parse_nvidia_smi_gpus_csv,
 )
+from server.pr_signal import wait_for_pr_signal
 from server.pr_state import (
     PRStateTracker,
     classify_pr_state,
@@ -699,9 +700,130 @@ class TestPRStateMachineAndMCP(unittest.TestCase):
             "review_pending",
         )
         checks_green, _ = normalize_checks(green_ci)
+        # All review checks passed without a FINDINGS comment -> ready_to_merge
         self.assertEqual(
             classify_pr_state(pr_state="OPEN", mergeable="MERGEABLE", checks=checks_green, review=None),
+            "ready_to_merge",
+        )
+
+        # Indeterminate review check (e.g. skipped, no ZERO verdict) -> review_pending
+        checks_rev_skipped, _ = normalize_checks(
+            [
+                {"name": "Static Gates", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"name": "Agent Review", "status": "COMPLETED", "conclusion": "SKIPPED"},
+            ]
+        )
+        self.assertEqual(
+            classify_pr_state(pr_state="OPEN", mergeable="MERGEABLE", checks=checks_rev_skipped, review=None),
             "review_pending",
+        )
+
+        # No-CI PR (no checks at all) -> ready_to_merge
+        self.assertEqual(
+            classify_pr_state(pr_state="OPEN", mergeable="MERGEABLE", checks=[], review=None),
+            "ready_to_merge",
+        )
+
+        # CI-only repo (all CI checks passed, no review check) -> ready_to_merge
+        checks_ci_only, _ = normalize_checks(
+            [
+                {"name": "Static Gates", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"name": "CPU Unit Tests", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            ]
+        )
+        self.assertEqual(
+            classify_pr_state(pr_state="OPEN", mergeable="MERGEABLE", checks=checks_ci_only, review=None),
+            "ready_to_merge",
+        )
+
+        # Stale FINDINGS comment from older commit does NOT override a freshly passed review check
+        checks_fresh_review, _ = normalize_checks(
+            [
+                {"name": "Static Gates", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {
+                    "name": "Agent Review (non-blocking)",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "startedAt": "2026-12-15T06:20:00Z",
+                    "completedAt": "2026-12-15T06:21:30Z",
+                },
+            ]
+        )
+        self.assertEqual(
+            classify_pr_state(
+                pr_state="OPEN",
+                mergeable="MERGEABLE",
+                checks=checks_fresh_review,
+                review={
+                    "verdict": "FINDINGS",
+                    "p0": 0,
+                    "p1": 1,
+                    "p2": 0,
+                    "comment_updated_at": "2026-12-15T06:00:00Z",
+                },
+            ),
+            "ready_to_merge",
+        )
+
+        # Real FINDINGS comment posted DURING the latest passing non-blocking review check is NOT hidden
+        self.assertEqual(
+            classify_pr_state(
+                pr_state="OPEN",
+                mergeable="MERGEABLE",
+                checks=checks_fresh_review,
+                review={
+                    "verdict": "FINDINGS",
+                    "p0": 0,
+                    "p1": 1,
+                    "p2": 0,
+                    "comment_updated_at": "2026-12-15T06:21:10Z",
+                },
+            ),
+            "review_findings",
+        )
+
+        # Real FINDINGS when review check FAILED or when NO review check exists is NEVER hidden
+        checks_failed_review, _ = normalize_checks(
+            [
+                {"name": "Static Gates", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {
+                    "name": "Agent Review",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "startedAt": "2026-12-15T06:20:00Z",
+                    "completedAt": "2026-12-15T06:21:30Z",
+                },
+            ]
+        )
+        self.assertEqual(
+            classify_pr_state(
+                pr_state="OPEN",
+                mergeable="MERGEABLE",
+                checks=checks_failed_review,
+                review={
+                    "verdict": "FINDINGS",
+                    "p0": 0,
+                    "p1": 1,
+                    "p2": 0,
+                    "comment_updated_at": "2026-12-15T06:00:00Z",
+                },
+            ),
+            "review_findings",
+        )
+        self.assertEqual(
+            classify_pr_state(
+                pr_state="OPEN",
+                mergeable="MERGEABLE",
+                checks=checks_ci_only,
+                review={
+                    "verdict": "FINDINGS",
+                    "p0": 0,
+                    "p1": 1,
+                    "p2": 0,
+                    "comment_updated_at": "2026-12-15T06:00:00Z",
+                },
+            ),
+            "review_findings",
         )
 
         # 5. review_findings (CI green, p0>0 or p1>0 or verdict==FINDINGS)
@@ -786,7 +908,10 @@ class TestPRStateMachineAndMCP(unittest.TestCase):
                         "org/repo",
                         self._make_raw_pr(
                             number=10,
-                            checks=[{"name": "CPU Unit Tests", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                            checks=[
+                                {"name": "CPU Unit Tests", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                                {"name": "Agent Review", "status": "IN_PROGRESS", "conclusion": ""},
+                            ],
                         ),
                     )
                     time.sleep(0.05)
@@ -822,16 +947,32 @@ class TestPRStateMachineAndMCP(unittest.TestCase):
 
                 self.assertTrue(wait_res["changed"])
                 self.assertFalse(wait_res["timed_out"])
+                self.assertFalse(wait_res["immediate"])
                 self.assertLess(elapsed, 2.0)
                 self.assertEqual(wait_res["prs"][0]["state"], "ready_to_merge")
+                self.assertTrue(wait_res["prs"][0]["has_ci"])
+                self.assertFalse(wait_res["prs"][0]["awaiting_ci"])
                 self.assertGreater(wait_res["version"], v1)
 
-                # Clean timeout when no transition occurs
+                # Default only_pending_ci=True returns immediately for already-settled PR
+                imm_res = tracker.wait_for_transition(
+                    repo="org/repo",
+                    pr_numbers=[10],
+                    since_version=wait_res["version"],
+                    timeout_sec=5.0,
+                )
+                self.assertTrue(imm_res["immediate"])
+                self.assertEqual(imm_res["reason"], "no_pending_ci")
+                self.assertFalse(imm_res["changed"])
+                self.assertFalse(imm_res["timed_out"])
+
+                # Clean timeout when only_pending_ci=False and no transition occurs
                 timeout_res = tracker.wait_for_transition(
                     repo="org/repo",
                     pr_numbers=[10],
                     since_version=wait_res["version"],
                     timeout_sec=0.06,
+                    only_pending_ci=False,
                 )
                 self.assertFalse(timeout_res["changed"])
                 self.assertTrue(timeout_res["timed_out"])
@@ -910,9 +1051,19 @@ class TestPRStateMachineAndMCP(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 400)
                 ctx.exception.close()
 
-                # Event-driven GET /api/prs/wait wakes immediately when PR #77 becomes ready_to_merge
+                # Event-driven GET /api/prs/wait with only_pending_ci=1 returns immediately for settled PR #77
                 v_before = cached_res["version"]
+                t0_imm = time.monotonic()
+                imm_wait_res = get_json(
+                    f"/api/prs/wait?repo=org/repo&pr=77&since_version={v_before}&target_states=ready_to_merge&only_pending_ci=1&timeout=5"
+                )
+                self.assertLess(time.monotonic() - t0_imm, 0.5)
+                self.assertTrue(imm_wait_res["immediate"])
+                self.assertEqual(imm_wait_res["reason"], "no_pending_ci")
+                self.assertFalse(imm_wait_res["changed"])
+                self.assertFalse(imm_wait_res["timed_out"])
 
+                # With only_pending_ci=0, GET /api/prs/wait waits and wakes immediately when PR #77 becomes ready_to_merge
                 def _resolve_findings() -> None:
                     time.sleep(0.06)
                     tracker.upsert_pr(
@@ -933,12 +1084,13 @@ class TestPRStateMachineAndMCP(unittest.TestCase):
                 t0 = time.monotonic()
                 t_upd.start()
                 wait_res = get_json(
-                    f"/api/prs/wait?repo=org/repo&pr=77&since_version={v_before}&target_states=ready_to_merge&timeout=5"
+                    f"/api/prs/wait?repo=org/repo&pr=77&since_version={v_before}&target_states=ready_to_merge&only_pending_ci=0&timeout=5"
                 )
                 elapsed = time.monotonic() - t0
                 t_upd.join(timeout=2.0)
 
                 self.assertTrue(wait_res["changed"])
+                self.assertFalse(wait_res["immediate"])
                 self.assertLess(elapsed, 2.0)
                 self.assertEqual(wait_res["prs"][0]["state"], "ready_to_merge")
             finally:
@@ -1015,8 +1167,11 @@ class TestPRStateMachineAndMCP(unittest.TestCase):
 
                 # 2. tools/list
                 list_resp = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-                tool_names = [t["name"] for t in list_resp["result"]["tools"]]
-                self.assertEqual(tool_names, ["pr_state", "pr_wait_transition"])
+                tools_by_name = {t["name"]: t for t in list_resp["result"]["tools"]}
+                self.assertEqual(list(tools_by_name.keys()), ["pr_state", "pr_wait_transition"])
+                wait_tool = tools_by_name["pr_wait_transition"]
+                self.assertIn("only_pending_ci", wait_tool["inputSchema"]["properties"])
+                self.assertIn("bin/review-pane-pr-wait", wait_tool["description"])
 
                 # 3. tools/call pr_state
                 state_resp = rpc(
@@ -1062,6 +1217,29 @@ class TestPRStateMachineAndMCP(unittest.TestCase):
                 wait_payload = json.loads(wait_resp["result"]["content"][0]["text"])
                 self.assertTrue(wait_payload["changed"])
                 self.assertEqual(wait_payload["prs"][0]["state"], "merged")
+
+                # 4b. Subsequent pr_wait_transition on settled (merged) PR returns immediately by default
+                imm_resp = rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 41,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "pr_wait_transition",
+                            "arguments": {
+                                "repo": "org/repo",
+                                "pr": 55,
+                                "since_version": wait_payload["version"],
+                                "timeout_sec": 5,
+                            },
+                        },
+                    }
+                )
+                imm_payload = json.loads(imm_resp["result"]["content"][0]["text"])
+                self.assertTrue(imm_payload["immediate"])
+                self.assertEqual(imm_payload["reason"], "no_pending_ci")
+                self.assertFalse(imm_payload["changed"])
+                self.assertFalse(imm_payload["timed_out"])
 
                 # 5. Unknown tool returns JSON-RPC -32602
                 err_resp = rpc(
@@ -1206,6 +1384,319 @@ class TestPRStateMachineAndMCP(unittest.TestCase):
                 self.assertEqual(snap2["prs"][0]["state"], "merged")
             finally:
                 tracker.stop()
+
+    def test_ci_only_flags_and_http_wait_immediate_vs_signal(self) -> None:
+        refresh_calls: list[list[str]] = []
+
+        def fake_gh(args: list[str], _cwd: str | None, _timeout: float):
+            refresh_calls.append(args)
+            if args[:2] == ["pr", "view"] and "101" in args:
+                return True, self._make_raw_pr(number=101, checks=[], comments=[]), ""
+            return False, None, "offline"
+
+        with tempfile.TemporaryDirectory() as td:
+            store = ReviewStateStore(td)
+            tracker = PRStateTracker(
+                store=store,
+                gh_runner=fake_gh,
+                tick_interval_sec=30.0,
+                min_refresh_interval_sec=0.0,
+            )
+            httpd = create_sidecar_server(port=0, ui_token="", pr_tracker=tracker)
+            port = httpd.server_address[1]
+            srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            srv_thread.start()
+            opener = build_opener(ProxyHandler({}))
+
+            def get_json(path: str) -> dict:
+                with opener.open(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    return json.loads(resp.read().decode("utf-8"))
+
+            try:
+                # 1. No-CI PR: ready_to_merge, has_ci=False, awaiting_ci=False
+                rec_noci, _ = tracker.upsert_pr("org/repo", self._make_raw_pr(number=101, checks=[]))
+                self.assertEqual(rec_noci["state"], "ready_to_merge")
+                self.assertFalse(rec_noci["has_ci"])
+                self.assertFalse(rec_noci["awaiting_ci"])
+
+                # 2. CI-only passed PR: ready_to_merge, has_ci=True, awaiting_ci=False
+                rec_passed, _ = tracker.upsert_pr(
+                    "org/repo",
+                    self._make_raw_pr(
+                        number=102,
+                        checks=[{"name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                    ),
+                )
+                self.assertEqual(rec_passed["state"], "ready_to_merge")
+                self.assertTrue(rec_passed["has_ci"])
+                self.assertFalse(rec_passed["awaiting_ci"])
+
+                # 3. Active CI PR: ci_running, has_ci=True, awaiting_ci=True
+                rec_running, _ = tracker.upsert_pr(
+                    "org/repo",
+                    self._make_raw_pr(
+                        number=103,
+                        checks=[{"name": "pytest", "status": "IN_PROGRESS", "conclusion": ""}],
+                    ),
+                )
+                self.assertEqual(rec_running["state"], "ci_running")
+                self.assertTrue(rec_running["has_ci"])
+                self.assertTrue(rec_running["awaiting_ci"])
+
+                # 4. Pending review PR: review_pending, has_ci=True, awaiting_ci=True
+                rec_rev_pend, _ = tracker.upsert_pr(
+                    "org/repo",
+                    self._make_raw_pr(
+                        number=104,
+                        checks=[
+                            {"name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                            {"name": "Agent Review", "status": "QUEUED", "conclusion": ""},
+                        ],
+                    ),
+                )
+                self.assertEqual(rec_rev_pend["state"], "review_pending")
+                self.assertTrue(rec_rev_pend["has_ci"])
+                self.assertTrue(rec_rev_pend["awaiting_ci"])
+
+                # HTTP /api/prs/wait?only_pending_ci=1 returns immediately (<0.5s) for no-CI PR #101 (with refresh=1)
+                t0 = time.monotonic()
+                res_noci = get_json("/api/prs/wait?repo=org/repo&pr=101&only_pending_ci=1&refresh=1&timeout=10")
+                self.assertLess(time.monotonic() - t0, 0.5)
+                self.assertTrue(res_noci["ok"])
+                self.assertTrue(res_noci["immediate"])
+                self.assertEqual(res_noci["reason"], "no_pending_ci")
+                self.assertFalse(res_noci["changed"])
+                self.assertFalse(res_noci["timed_out"])
+                self.assertEqual(res_noci["prs"][0]["state"], "ready_to_merge")
+                self.assertFalse(res_noci["prs"][0]["has_ci"])
+                self.assertFalse(res_noci["prs"][0]["awaiting_ci"])
+                self.assertGreaterEqual(len(refresh_calls), 1)
+
+                # HTTP /api/prs/wait?only_pending_ci=1 returns immediately (<0.5s) for already-settled PR #102
+                t0 = time.monotonic()
+                res_settled = get_json("/api/prs/wait?repo=org/repo&pr=102&only_pending_ci=1&timeout=10")
+                self.assertLess(time.monotonic() - t0, 0.5)
+                self.assertTrue(res_settled["immediate"])
+                self.assertEqual(res_settled["reason"], "no_pending_ci")
+                self.assertFalse(res_settled["changed"])
+                self.assertFalse(res_settled["timed_out"])
+
+                # HTTP /api/prs/wait?only_pending_ci=1 blocks for ci_running PR #103 and wakes on Condition signal
+                def _finish_ci() -> None:
+                    time.sleep(0.08)
+                    tracker.upsert_pr(
+                        "org/repo",
+                        self._make_raw_pr(
+                            number=103,
+                            checks=[{"name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                        ),
+                    )
+
+                t_ci = threading.Thread(target=_finish_ci, daemon=True)
+                t0 = time.monotonic()
+                t_ci.start()
+                res_ci = get_json(
+                    "/api/prs/wait?repo=org/repo&pr=103&only_pending_ci=1&target_states=ready_to_merge,ci_failed&timeout=5"
+                )
+                elapsed = time.monotonic() - t0
+                t_ci.join(timeout=2.0)
+
+                self.assertFalse(res_ci["immediate"])
+                self.assertTrue(res_ci["changed"])
+                self.assertFalse(res_ci["timed_out"])
+                self.assertLess(elapsed, 2.0)
+                self.assertEqual(res_ci["prs"][0]["state"], "ready_to_merge")
+                self.assertFalse(res_ci["prs"][0]["awaiting_ci"])
+
+                # Stale review comment reconciled on freshly passed review check via tracker upsert
+                tracker.upsert_pr(
+                    "org/repo",
+                    self._make_raw_pr(
+                        number=105,
+                        head_sha="sha-new",
+                        checks=[
+                            {"name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                            {
+                                "name": "Agent Review (non-blocking)",
+                                "status": "COMPLETED",
+                                "conclusion": "SUCCESS",
+                                "startedAt": "2026-12-15T08:10:00Z",
+                                "completedAt": "2026-12-15T08:11:00Z",
+                            },
+                        ],
+                        comments=[
+                            {
+                                "body": '<!-- AGENT_REVIEW_RESULT\n{"verdict":"FINDINGS","p0":0,"p1":1,"p2":0}\n-->',
+                                "updatedAt": "2026-12-15T08:00:00Z",
+                            }
+                        ],
+                    ),
+                )
+                snap_105 = tracker.get_state(repo="org/repo", pr_numbers=[105])
+                self.assertEqual(snap_105["prs"][0]["state"], "ready_to_merge")
+                self.assertFalse(snap_105["prs"][0]["awaiting_ci"])
+            finally:
+                tracker.stop()
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_pr_signal_cli_end_to_end_immediate_and_active_ci_wakeup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = ReviewStateStore(td)
+            tracker = PRStateTracker(
+                store=store,
+                gh_runner=lambda _args, _cwd, _timeout: (False, None, "offline"),
+                tick_interval_sec=30.0,
+            )
+            tracker.upsert_pr("org/repo", self._make_raw_pr(number=201, checks=[]))
+            tracker.upsert_pr(
+                "org/repo",
+                self._make_raw_pr(
+                    number=202,
+                    checks=[{"name": "Unit Tests", "status": "IN_PROGRESS", "conclusion": ""}],
+                ),
+            )
+            tracker.upsert_pr(
+                "org/repo",
+                self._make_raw_pr(
+                    number=203,
+                    checks=[{"name": "Unit Tests", "status": "IN_PROGRESS", "conclusion": ""}],
+                ),
+            )
+
+            httpd = create_sidecar_server(port=0, ui_token="", pr_tracker=tracker)
+            port = httpd.server_address[1]
+            srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            srv_thread.start()
+
+            url_file = Path(td) / "sidecar_url.txt"
+            write_sidecar_url_file(f"http://127.0.0.1:{port}", path=url_file)
+
+            repo_root = Path(__file__).resolve().parent.parent
+            cli_bin = repo_root / "bin" / "review-pane-pr-wait"
+            env = dict(os.environ)
+            env.pop("REVIEW_PANE_URL", None)
+            env["REVIEW_PANE_SIDECAR_URL_FILE"] = str(url_file)
+
+            try:
+                # 1. Normal/no-CI PR #201 returns immediately via bin/review-pane-pr-wait (exit 0)
+                t0 = time.monotonic()
+                proc_imm = subprocess.run(
+                    [str(cli_bin), "--pr", "201", "--repo", "org/repo", "--no-refresh", "--timeout", "10"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=5.0,
+                )
+                elapsed_imm = time.monotonic() - t0
+                self.assertEqual(proc_imm.returncode, 0, msg=proc_imm.stderr)
+                self.assertLess(elapsed_imm, 1.5)
+                payload_imm = json.loads(proc_imm.stdout.strip())
+                self.assertTrue(payload_imm["ok"])
+                self.assertTrue(payload_imm["immediate"])
+                self.assertEqual(payload_imm["reason"], "no_pending_ci")
+                self.assertFalse(payload_imm["changed"])
+                self.assertFalse(payload_imm["timed_out"])
+                self.assertEqual(len(payload_imm["prs"]), 1)
+                pr_out = payload_imm["prs"][0]
+                self.assertEqual(
+                    set(pr_out.keys()),
+                    {
+                        "number",
+                        "title",
+                        "state",
+                        "has_ci",
+                        "awaiting_ci",
+                        "head_sha",
+                        "mergeable",
+                        "checks_summary",
+                        "review",
+                        "url",
+                    },
+                )
+                self.assertEqual(pr_out["number"], 201)
+                self.assertEqual(pr_out["state"], "ready_to_merge")
+                self.assertFalse(pr_out["has_ci"])
+                self.assertFalse(pr_out["awaiting_ci"])
+
+                # 2. Active-CI PR #202 blocks and wakes immediately upon signal via --port override
+                def _signal_pr_202() -> None:
+                    time.sleep(0.12)
+                    tracker.upsert_pr(
+                        "org/repo",
+                        self._make_raw_pr(
+                            number=202,
+                            checks=[{"name": "Unit Tests", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                        ),
+                    )
+
+                t_sig = threading.Thread(target=_signal_pr_202, daemon=True)
+                t0 = time.monotonic()
+                t_sig.start()
+                proc_sig = subprocess.run(
+                    [
+                        str(cli_bin),
+                        "--pr",
+                        "202",
+                        "--repo",
+                        "org/repo",
+                        "--port",
+                        str(port),
+                        "--no-refresh",
+                        "--timeout",
+                        "10",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=5.0,
+                )
+                elapsed_sig = time.monotonic() - t0
+                t_sig.join(timeout=2.0)
+
+                self.assertEqual(proc_sig.returncode, 0, msg=proc_sig.stderr)
+                self.assertLess(elapsed_sig, 2.5)
+                payload_sig = json.loads(proc_sig.stdout.strip())
+                self.assertTrue(payload_sig["ok"])
+                self.assertFalse(payload_sig["immediate"])
+                self.assertTrue(payload_sig["changed"])
+                self.assertFalse(payload_sig["timed_out"])
+                self.assertEqual(payload_sig["prs"][0]["number"], 202)
+                self.assertEqual(payload_sig["prs"][0]["state"], "ready_to_merge")
+                self.assertTrue(payload_sig["prs"][0]["has_ci"])
+                self.assertFalse(payload_sig["prs"][0]["awaiting_ci"])
+
+                # 3. Multi-slice re-wait across slice_max_sec boundary succeeds cleanly
+                def _signal_pr_203() -> None:
+                    time.sleep(0.22)
+                    tracker.upsert_pr(
+                        "org/repo",
+                        self._make_raw_pr(
+                            number=203,
+                            checks=[{"name": "Unit Tests", "status": "COMPLETED", "conclusion": "FAILURE"}],
+                        ),
+                    )
+
+                t_sig2 = threading.Thread(target=_signal_pr_203, daemon=True)
+                t_sig2.start()
+                multi_res = wait_for_pr_signal(
+                    pr_csv="203",
+                    repo="org/repo",
+                    timeout_sec=3.0,
+                    no_refresh=True,
+                    port_override=port,
+                    slice_max_sec=0.08,
+                )
+                t_sig2.join(timeout=2.0)
+                self.assertTrue(multi_res["ok"])
+                self.assertTrue(multi_res["changed"])
+                self.assertFalse(multi_res["timed_out"])
+                self.assertEqual(multi_res["prs"][0]["state"], "ci_failed")
+            finally:
+                tracker.stop()
+                httpd.shutdown()
+                httpd.server_close()
 
 
 class TestSubagentObservability(unittest.TestCase):

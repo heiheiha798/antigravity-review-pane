@@ -6,6 +6,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable
 
 from server.github_info import run_gh_json
@@ -69,6 +70,49 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return int(val)
     except (TypeError, ValueError):
         return default
+
+
+def _parse_iso_timestamp(ts: str | None) -> float | None:
+    raw = (ts or "").strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        return datetime.fromisoformat(raw).timestamp()
+    except Exception:
+        return None
+
+
+def _is_review_comment_stale(
+    review: dict[str, Any],
+    review_checks: list[dict[str, Any]],
+) -> bool:
+    """Return True if a FINDINGS review comment provably predates a newer passing review check."""
+    if not review_checks or not all(c.get("bucket") == "passed" for c in review_checks):
+        return False
+
+    comment_ts = _parse_iso_timestamp(str(review.get("comment_updated_at") or ""))
+    if comment_ts is None:
+        return False
+
+    start_times = [
+        ts
+        for c in review_checks
+        if (ts := _parse_iso_timestamp(str(c.get("started_at") or c.get("startedAt") or ""))) is not None
+    ]
+    if start_times:
+        return comment_ts < max(start_times)
+
+    completed_times = [
+        ts
+        for c in review_checks
+        if (ts := _parse_iso_timestamp(str(c.get("completed_at") or c.get("completedAt") or ""))) is not None
+    ]
+    if completed_times:
+        return comment_ts < max(completed_times)
+
+    return False
 
 
 def parse_agent_review_result(text: str | None) -> dict[str, Any] | None:
@@ -177,6 +221,8 @@ def normalize_checks(
             bucket = str(item.get("bucket") or "pending").lower()
             raw_status = str(item.get("status") or "").upper()
             url = str(item.get("url") or "")
+            started_at = str(item.get("started_at") or item.get("startedAt") or "").strip()
+            completed_at = str(item.get("completed_at") or item.get("completedAt") or "").strip()
             kind = str(item.get("kind") or "") or classify_check_kind(name, workflow)
             if bucket == "passed":
                 passed += 1
@@ -194,6 +240,8 @@ def normalize_checks(
                 state = str(item.get("state") or "").upper()
                 url = str(item.get("targetUrl") or "")
                 workflow = ""
+                started_at = ""
+                completed_at = str(item.get("updatedAt") or item.get("createdAt") or "").strip()
                 if state == "SUCCESS":
                     bucket = "passed"
                     passed += 1
@@ -210,6 +258,8 @@ def normalize_checks(
                 conclusion = str(item.get("conclusion") or "").upper()
                 url = str(item.get("detailsUrl") or "")
                 workflow = str(item.get("workflowName") or "")
+                started_at = str(item.get("startedAt") or item.get("started_at") or "").strip()
+                completed_at = str(item.get("completedAt") or item.get("completed_at") or "").strip()
                 if status and status != "COMPLETED":
                     bucket = "pending"
                     pending += 1
@@ -232,16 +282,19 @@ def normalize_checks(
                     raw_status = conclusion or "FAILURE"
             kind = classify_check_kind(name, workflow)
 
-        checks_out.append(
-            {
-                "name": name,
-                "workflow": workflow,
-                "kind": kind,
-                "bucket": bucket,
-                "status": raw_status,
-                "url": url,
-            }
-        )
+        row: dict[str, Any] = {
+            "name": name,
+            "workflow": workflow,
+            "kind": kind,
+            "bucket": bucket,
+            "status": raw_status,
+            "url": url,
+        }
+        if started_at:
+            row["started_at"] = started_at
+        if completed_at:
+            row["completed_at"] = completed_at
+        checks_out.append(row)
 
     order = {"failed": 0, "pending": 1, "passed": 2, "skipped": 3}
     checks_out.sort(key=lambda c: (order.get(c["bucket"], 9), c["name"].lower()))
@@ -300,13 +353,28 @@ def classify_pr_state(
     p0 = _safe_int(rev.get("p0"), 0)
     p1 = _safe_int(rev.get("p1"), 0)
 
-    if verdict == "FINDINGS" or p0 > 0 or p1 > 0:
+    has_findings = verdict == "FINDINGS" or p0 > 0 or p1 > 0
+    if has_findings and not _is_review_comment_stale(rev, review_checks):
         return "review_findings"
-    if verdict == "ZERO" and p0 == 0 and p1 == 0:
-        return "ready_to_merge"
     if any(c.get("bucket") == "failed" for c in review_checks):
         return "review_findings"
+    if not ci_checks and not review_checks:
+        return "ready_to_merge"
+    if ci_checks and not review_checks:
+        return "ready_to_merge"
+    if verdict == "ZERO" and p0 == 0 and p1 == 0:
+        return "ready_to_merge"
+    if review_checks and all(c.get("bucket") == "passed" for c in review_checks):
+        return "ready_to_merge"
     return "review_pending"
+
+
+def _compute_ci_flags(checks: list[dict[str, Any]], canonical_state: str) -> tuple[bool, bool]:
+    ci_checks = [c for c in checks if c.get("kind", "ci") == "ci"]
+    review_checks = [c for c in checks if c.get("kind") == "review"]
+    has_ci = bool(ci_checks or review_checks)
+    awaiting_ci = canonical_state in ("ci_running", "review_pending")
+    return has_ci, awaiting_ci
 
 
 def _record_signature(record: dict[str, Any]) -> tuple[Any, ...]:
@@ -378,6 +446,17 @@ class PRStateTracker:
                 num = _safe_int(rec.get("number"), 0)
                 if not repo or num <= 0:
                     continue
+                if "has_ci" not in rec or "awaiting_ci" not in rec:
+                    checks = rec.get("checks") or []
+                    rec["state"] = classify_pr_state(
+                        pr_state=str(rec.get("pr_state") or "OPEN"),
+                        mergeable=str(rec.get("mergeable") or ""),
+                        checks=checks,
+                        review=rec.get("review"),
+                    )
+                    has_ci, awaiting_ci = _compute_ci_flags(checks, rec["state"])
+                    rec["has_ci"] = has_ci
+                    rec["awaiting_ci"] = awaiting_ci
                 ver = _safe_int(rec.get("state_version"), 0)
                 if ver > max_ver:
                     max_ver = ver
@@ -479,6 +558,7 @@ class PRStateTracker:
                 checks=checks,
                 review=review,
             )
+            has_ci, awaiting_ci = _compute_ci_flags(checks, canonical_state)
 
             record: dict[str, Any] = {
                 "repo": repo_slug,
@@ -491,6 +571,8 @@ class PRStateTracker:
                 "pr_state": pr_lifecycle,
                 "is_draft": is_draft,
                 "state": canonical_state,
+                "has_ci": has_ci,
+                "awaiting_ci": awaiting_ci,
                 "mergeable": mergeable,
                 "checks": checks,
                 "checks_summary": checks_summary,
@@ -834,6 +916,47 @@ class PRStateTracker:
                 except Exception:
                     pass
 
+    def _refresh_before_wait(
+        self,
+        repo_norm: str | None,
+        pr_tuple: tuple[int, ...] | None,
+        *,
+        force_refresh: bool,
+    ) -> None:
+        if force_refresh:
+            pr_list = list(pr_tuple) if pr_tuple else None
+            if repo_norm:
+                self.refresh_repo(repo_norm, pr_numbers=pr_list, force=True)
+            else:
+                for known_repo in self.known_repos():
+                    self.refresh_repo(known_repo, pr_numbers=pr_list, force=True)
+            return
+
+        # Even without explicit refresh=True, fetch cold/untracked PRs so we know
+        # whether they are awaiting CI before deciding to return immediately vs wait.
+        with self._lock:
+            if repo_norm and pr_tuple:
+                missing_nums = [n for n in pr_tuple if (repo_norm, n) not in self._records]
+                cold_repo = False
+            elif repo_norm:
+                missing_nums = []
+                cold_repo = not any(r == repo_norm for r, _ in self._records)
+            elif pr_tuple:
+                present_nums = {num for _, num in self._records}
+                missing_nums = [n for n in pr_tuple if n not in present_nums]
+                cold_repo = False
+            else:
+                missing_nums = []
+                cold_repo = False
+
+        if repo_norm and missing_nums:
+            self.refresh_repo(repo_norm, pr_numbers=missing_nums, force=False)
+        elif repo_norm and cold_repo:
+            self.refresh_repo(repo_norm, pr_numbers=None, force=False)
+        elif not repo_norm and missing_nums:
+            for known_repo in self.known_repos():
+                self.refresh_repo(known_repo, pr_numbers=missing_nums, force=False)
+
     def wait_for_transition(
         self,
         repo: str | None = None,
@@ -842,8 +965,15 @@ class PRStateTracker:
         since_version: int | None = None,
         target_states: list[str] | set[str] | tuple[str, ...] | None = None,
         timeout_sec: float = DEFAULT_WAIT_TIMEOUT_SEC,
+        only_pending_ci: bool = True,
+        refresh: bool = False,
     ) -> dict[str, Any]:
-        """Block on Condition until any matching PR transitions or reaches target_states, or timeout."""
+        """Block on Condition until any matching PR transitions or reaches target_states, or timeout.
+
+        When `only_pending_ci=True` (default), returns immediately (0ms) with
+        `immediate=True, reason='no_pending_ci'` if none of the matched PRs have
+        pending CI/Review (`awaiting_ci == True`).
+        """
         repo_norm = (repo or "").strip() or None
         pr_tuple = tuple(sorted({_safe_int(n, 0) for n in pr_numbers if _safe_int(n, 0) > 0})) if pr_numbers else None
         clamped_timeout = max(0.0, min(float(timeout_sec), MAX_WAIT_TIMEOUT_SEC))
@@ -854,6 +984,15 @@ class PRStateTracker:
         )
         explicit_since = int(since_version) if since_version is not None else None
 
+        with self._lock:
+            pre_matching = self._filter_locked(repo=repo_norm, pr_numbers=pr_tuple)
+            pre_versions: dict[tuple[str, int], int] = {
+                (str(p.get("repo") or ""), _safe_int(p.get("number"), 0)): _safe_int(p.get("state_version"), 0)
+                for p in pre_matching
+            }
+
+        self._refresh_before_wait(repo_norm, pr_tuple, force_refresh=refresh)
+
         deadline = time.monotonic() + clamped_timeout
         waiter_id: int | None = None
 
@@ -861,15 +1000,68 @@ class PRStateTracker:
             matching = self._filter_locked(repo=repo_norm, pr_numbers=pr_tuple)
             if explicit_since is not None:
                 baseline_version = explicit_since
+            elif pre_versions:
+                baseline_version = max(pre_versions.values())
             else:
                 baseline_version = max(
                     (_safe_int(p.get("state_version"), 0) for p in matching),
                     default=self._version,
                 )
 
-            if self._is_wait_satisfied(matching, baseline_version, target_set, explicit_since):
+            if explicit_since is not None and self._is_wait_satisfied(
+                matching, baseline_version, target_set, explicit_since
+            ):
                 return {
                     "ok": True,
+                    "immediate": True,
+                    "reason": "transitioned",
+                    "changed": True,
+                    "timed_out": False,
+                    "version": self._version,
+                    "prs": matching,
+                }
+
+            if pre_versions:
+                refreshed_transition = any(
+                    _safe_int(p.get("state_version"), 0)
+                    > pre_versions.get((str(p.get("repo") or ""), _safe_int(p.get("number"), 0)), 0)
+                    and (
+                        target_set is None
+                        or str(p.get("state") or "").lower() in target_set
+                        or (only_pending_ci and not bool(p.get("awaiting_ci")))
+                    )
+                    for p in matching
+                    if (str(p.get("repo") or ""), _safe_int(p.get("number"), 0)) in pre_versions
+                )
+                if refreshed_transition:
+                    return {
+                        "ok": True,
+                        "immediate": True,
+                        "reason": "transitioned",
+                        "changed": True,
+                        "timed_out": False,
+                        "version": self._version,
+                        "prs": matching,
+                    }
+
+            if only_pending_ci and not any(bool(p.get("awaiting_ci")) for p in matching):
+                return {
+                    "ok": True,
+                    "immediate": True,
+                    "reason": "no_pending_ci",
+                    "changed": False,
+                    "timed_out": False,
+                    "version": self._version,
+                    "prs": matching,
+                }
+
+            if not only_pending_ci and self._is_wait_satisfied(
+                matching, baseline_version, target_set, explicit_since
+            ):
+                return {
+                    "ok": True,
+                    "immediate": True,
+                    "reason": "transitioned",
                     "changed": True,
                     "timed_out": False,
                     "version": self._version,
@@ -879,11 +1071,20 @@ class PRStateTracker:
             if clamped_timeout <= 0.0 or self._stopped:
                 return {
                     "ok": True,
+                    "immediate": True,
+                    "reason": "timeout",
                     "changed": False,
                     "timed_out": True,
                     "version": self._version,
                     "prs": matching,
                 }
+
+            initially_pending_keys = {
+                (str(p.get("repo") or ""), _safe_int(p.get("number"), 0))
+                for p in matching
+                if bool(p.get("awaiting_ci"))
+            }
+            loop_since = explicit_since if explicit_since is not None else baseline_version
 
             waiter_id = self._next_waiter_id
             self._next_waiter_id += 1
@@ -895,6 +1096,19 @@ class PRStateTracker:
             if need_immediate:
                 self._ticker_wake.set()
 
+            def _check_wakeup(cur_matching: list[dict[str, Any]]) -> str | None:
+                if only_pending_ci:
+                    if self._is_wait_satisfied(cur_matching, baseline_version, target_set, loop_since):
+                        return "transitioned"
+                    for p in cur_matching:
+                        key = (str(p.get("repo") or ""), _safe_int(p.get("number"), 0))
+                        if key in initially_pending_keys and not bool(p.get("awaiting_ci")):
+                            return "ci_settled"
+                    return None
+                if self._is_wait_satisfied(cur_matching, baseline_version, target_set, explicit_since):
+                    return "transitioned"
+                return None
+
             try:
                 while not self._stopped:
                     remaining = deadline - time.monotonic()
@@ -902,18 +1116,24 @@ class PRStateTracker:
                         break
                     self._cond.wait(timeout=remaining)
                     matching = self._filter_locked(repo=repo_norm, pr_numbers=pr_tuple)
-                    if self._is_wait_satisfied(matching, baseline_version, target_set, explicit_since):
+                    wake_reason = _check_wakeup(matching)
+                    if wake_reason is not None:
                         return {
                             "ok": True,
+                            "immediate": False,
+                            "reason": wake_reason,
                             "changed": True,
                             "timed_out": False,
                             "version": self._version,
                             "prs": matching,
                         }
                 matching = self._filter_locked(repo=repo_norm, pr_numbers=pr_tuple)
-                changed = self._is_wait_satisfied(matching, baseline_version, target_set, explicit_since)
+                wake_reason = _check_wakeup(matching)
+                changed = wake_reason is not None
                 return {
                     "ok": True,
+                    "immediate": False,
+                    "reason": wake_reason or "timeout",
                     "changed": changed,
                     "timed_out": not changed,
                     "version": self._version,

@@ -134,6 +134,17 @@ def _parse_truthy(val: str | None) -> bool:
     return (val or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _parse_bool_param(val: str | None, default: bool) -> bool:
+    clean = (val or "").strip().lower()
+    if not clean:
+        return default
+    if clean in ("1", "true", "yes", "on"):
+        return True
+    if clean in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 class _SidecarHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -286,6 +297,8 @@ def create_sidecar_server(
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
+                only_pending_ci = _parse_bool_param(qs.get("only_pending_ci", [""])[0], default=True)
+                refresh = _parse_bool_param(qs.get("refresh", [""])[0], default=False)
                 try:
                     result = tracker.wait_for_transition(
                         repo=repo,
@@ -293,12 +306,14 @@ def create_sidecar_server(
                         since_version=since_version,
                         target_states=target_states,
                         timeout_sec=timeout_sec,
+                        only_pending_ci=only_pending_ci,
+                        refresh=refresh,
                     )
                     self._send_json(200, result)
                     log_perf(
                         "api/prs_wait",
                         (time.perf_counter() - t0) * 1000,
-                        f"changed={result['changed']} v={result['version']}",
+                        f"changed={result['changed']} immediate={result.get('immediate', False)} v={result['version']}",
                     )
                 except Exception as exc:
                     sys.stderr.write(f"[review-pane-sidecar] GET /api/prs/wait error: {exc}\n")

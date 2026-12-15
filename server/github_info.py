@@ -94,6 +94,8 @@ def _summarize_checks(rollup: list[dict[str, Any]] | None) -> dict[str, Any]:
             state = (item.get("state") or "").upper()
             url = item.get("targetUrl") or ""
             workflow = ""
+            started_at = ""
+            completed_at = str(item.get("updatedAt") or item.get("createdAt") or "").strip()
             if state == "SUCCESS":
                 bucket = "passed"
                 passed += 1
@@ -110,6 +112,8 @@ def _summarize_checks(rollup: list[dict[str, Any]] | None) -> dict[str, Any]:
             conclusion = (item.get("conclusion") or "").upper()
             url = item.get("detailsUrl") or ""
             workflow = item.get("workflowName") or ""
+            started_at = str(item.get("startedAt") or "").strip()
+            completed_at = str(item.get("completedAt") or "").strip()
             if status != "COMPLETED":
                 bucket = "pending"
                 pending += 1
@@ -127,15 +131,18 @@ def _summarize_checks(rollup: list[dict[str, Any]] | None) -> dict[str, Any]:
                 failed += 1
                 raw_status = conclusion or "FAILURE"
 
-        checks_out.append(
-            {
-                "name": name,
-                "workflow": workflow,
-                "bucket": bucket,
-                "status": raw_status,
-                "url": url,
-            }
-        )
+        row: dict[str, Any] = {
+            "name": name,
+            "workflow": workflow,
+            "bucket": bucket,
+            "status": raw_status,
+            "url": url,
+        }
+        if started_at:
+            row["started_at"] = started_at
+        if completed_at:
+            row["completed_at"] = completed_at
+        checks_out.append(row)
 
     order = {"failed": 0, "pending": 1, "passed": 2, "skipped": 3}
     checks_out.sort(key=lambda c: (order.get(c["bucket"], 9), c["name"].lower()))
