@@ -44,6 +44,7 @@ interface AppState {
   colabSessionDirty: boolean;
   colabHighMem: boolean;
   colabPollSubmitting: boolean;
+  colabKeepaliveSubmitting: boolean;
   colabStoppingSessions: Set<string>;
   pollInFlight: boolean;
   lastRevision: number | null;
@@ -75,6 +76,7 @@ const state: AppState = {
   colabSessionDirty: false,
   colabHighMem: false,
   colabPollSubmitting: false,
+  colabKeepaliveSubmitting: false,
   colabStoppingSessions: new Set(),
   pollInFlight: false,
   lastRevision: null,
@@ -316,7 +318,7 @@ function syncHostConversation(forceFollow = false): boolean {
 }
 
 // --- Server Calls ---
-async function callTool(name: string, args: Record<string, unknown> = {}): Promise<any> {
+async function postJson(url: string, body: Record<string, unknown> = {}): Promise<any> {
   const fetcher = window.sidecar?.fetch
     ? window.sidecar.fetch
     : (u: string, opts?: RequestInit) =>
@@ -324,14 +326,19 @@ async function callTool(name: string, args: Record<string, unknown> = {}): Promi
           ...opts,
           headers: { 'Content-Type': 'application/json', ...(opts?.headers || {}) },
         });
-  const res = await fetcher('/api/action', {
+  const res = await fetcher(url, {
     method: 'POST',
-    body: JSON.stringify({ name, arguments: args }),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}: ${await res.text()}`);
   }
   return res.json();
+}
+
+async function callTool(name: string, args: Record<string, unknown> = {}): Promise<any> {
+  return postJson('/api/action', { name, arguments: args });
 }
 
 async function pollLocal(force = false): Promise<void> {
@@ -814,9 +821,12 @@ function renderAttentionTab(): string {
 
   // 2. 活跃 Colab 实例（仅在真实存在活跃实例时显示，带独立停止按钮）
   if (liveColabSessions.length > 0) {
+    const kaState: any = snap.colab_keepalive || {};
+    const kaSessions: Record<string, any> = kaState.sessions || {};
     const colabCards = liveColabSessions
       .map((s: any) => {
         const stopping = state.colabStoppingSessions.has(s.name);
+        const kaSess = kaSessions[s.name];
         return `
       <div class="card card-ok">
         <div class="card-top">
@@ -826,6 +836,7 @@ function renderAttentionTab(): string {
               <span class="pill pill-ok">活跃</span>
               ${s.accelerator ? `<span class="pill pill-info">${esc(s.accelerator)}</span>` : ''}
               ${s.machine_shape === 'HIGH_MEM' ? '<span class="pill pill-muted">大内存</span>' : ''}
+              ${kaState.enabled ? renderKeepaliveSessionPill(kaSess) : ''}
               ${s.created_at ? `<span>${relTime(s.created_at)}</span>` : ''}
             </div>
           </div>
@@ -1571,6 +1582,29 @@ function formatPollerCountdown(nextAttemptAt?: number): string {
   return rem > 0 ? `下次尝试：${rem}s 后` : '正在请求...';
 }
 
+function formatKeepaliveInterval(sec?: number): string {
+  const s = Number(sec || 240);
+  if (s >= 60 && s % 60 === 0) return `${Math.round(s / 60)}m`;
+  return `${Math.round(s)}s`;
+}
+
+function renderKeepaliveSessionPill(kaSess: any): string {
+  if (!kaSess || !kaSess.last_status) return '';
+  if (kaSess.last_status === 'ok') {
+    return '<span class="pill pill-ok">保活 ok</span>';
+  }
+  if (kaSess.last_status === 'skipped_busy') {
+    return '<span class="pill pill-warn">busy · 跳过保活</span>';
+  }
+  if (kaSess.last_status === 'skipped_recent') {
+    return `<span class="pill ${kaSess.ping_count > 0 ? 'pill-ok' : 'pill-info'}">近期活跃</span>`;
+  }
+  if (kaSess.last_status === 'error') {
+    return `<span class="pill pill-err" title="${esc(kaSess.last_error || '')}">保活 error</span>`;
+  }
+  return '';
+}
+
 function updateColabCountdowns(): void {
   document.querySelectorAll<HTMLElement>('[data-colab-countdown]').forEach((el) => {
     const ts = Number(el.dataset.colabCountdown || 0);
@@ -1586,6 +1620,60 @@ function renderColabTab(): string {
   const gpuCandidates: string[] = cliOpts.gpu_candidates || [];
   const poller = snap.colab_poller || { status: 'idle', logs: [] };
   const isPolling = poller.status === 'running';
+  const keepalive = snap.colab_keepalive || {
+    enabled: false,
+    interval_sec: 240,
+    sessions: {},
+    total_pings: 0,
+    logs: [],
+  };
+  const kaEnabled = Boolean(keepalive.enabled);
+  const kaInterval = Number(keepalive.interval_sec || 240);
+  const kaSessions: Record<string, any> = keepalive.sessions || {};
+  const kaLogs: string[] = keepalive.logs || [];
+  const kaLogsExp = state.expandedIds.has('colab-keepalive-logs');
+  const kaIntervalPresets = [120, 240, 300, 600];
+  if (!kaIntervalPresets.includes(kaInterval)) {
+    kaIntervalPresets.push(kaInterval);
+    kaIntervalPresets.sort((a, b) => a - b);
+  }
+  const kaIntervalOptionsHtml = kaIntervalPresets
+    .map(
+      (sec) =>
+        `<option value="${sec}" ${sec === kaInterval ? 'selected' : ''}>每 ${formatKeepaliveInterval(sec)}</option>`,
+    )
+    .join('');
+
+  const keepaliveHtml = `
+    <div class="card ${kaEnabled ? 'card-info' : ''} colab-keepalive-card">
+      <div class="colab-keepalive-row">
+        <div class="colab-keepalive-info">
+          <span class="colab-keepalive-title">自动保活</span>
+          <span class="pill ${kaEnabled ? 'pill-ok' : 'pill-muted'}">${
+            kaEnabled ? `保活中 · 每 ${formatKeepaliveInterval(kaInterval)}` : '已暂停'
+          }</span>
+          ${keepalive.total_pings > 0 ? `<span class="colab-keepalive-stat">累计 ${keepalive.total_pings} 次</span>` : ''}
+          ${kaEnabled && liveSessions.length === 0 ? '<span class="colab-keepalive-stat">等待活跃实例</span>' : ''}
+        </div>
+        <div class="card-actions">
+          <select id="colab-keepalive-interval" class="select-mini" title="保活间隔" ${state.colabKeepaliveSubmitting ? 'disabled' : ''}>
+            ${kaIntervalOptionsHtml}
+          </select>
+          ${
+            kaLogs.length > 0
+              ? `<button class="btn btn-sm" data-action="toggle-expand" data-id="colab-keepalive-logs">${kaLogsExp ? '收起日志' : '日志'}</button>`
+              : ''
+          }
+          <button
+            class="btn btn-sm ${kaEnabled ? 'btn-secondary' : 'btn-primary-soft'}"
+            data-action="colab-keepalive-toggle"
+            ${state.colabKeepaliveSubmitting ? 'disabled' : ''}
+          >${state.colabKeepaliveSubmitting ? '处理中...' : kaEnabled ? '暂停保活' : '开启保活'}</button>
+        </div>
+      </div>
+      ${kaLogsExp && kaLogs.length > 0 ? `<div class="code-block">${esc(kaLogs.slice(-10).join('\n'))}</div>` : ''}
+    </div>
+  `;
 
   const selectedGpu =
     state.colabGpu && gpuCandidates.includes(state.colabGpu)
@@ -1604,8 +1692,17 @@ function renderColabTab(): string {
       : `<div class="card-list">${liveSessions
           .map((s) => {
             const stopping = state.colabStoppingSessions.has(s.name);
+            const kaSess = kaSessions[s.name];
+            const kaPill = renderKeepaliveSessionPill(kaSess);
+            const kaMetaParts: string[] = [];
+            if (kaSess?.last_ping_iso) {
+              kaMetaParts.push(`上次保活 ${relTime(kaSess.last_ping_iso)}`);
+            }
+            if (kaSess?.ping_count > 0) {
+              kaMetaParts.push(`已保活 ${kaSess.ping_count} 次`);
+            }
             return `
-              <div class="card card-ok">
+              <div class="card ${kaSess?.last_status === 'error' ? 'card-err' : 'card-ok'}">
                 <div class="card-top">
                   <div class="card-title-wrap">
                     <div class="card-title">${esc(s.name)}</div>
@@ -1613,8 +1710,20 @@ function renderColabTab(): string {
                       <span class="pill pill-ok">活跃</span>
                       ${s.accelerator ? `<span class="pill pill-info">${esc(s.accelerator)}</span>` : ''}
                       ${s.machine_shape === 'HIGH_MEM' ? '<span class="pill pill-muted">大内存</span>' : ''}
+                      ${s.running ? '<span class="pill pill-warn">任务运行中</span>' : ''}
+                      ${kaPill}
                       ${s.created_at ? `<span>${relTime(s.created_at)}</span>` : ''}
                     </div>
+                    ${
+                      kaMetaParts.length > 0
+                        ? `<div class="card-meta"><span>${esc(kaMetaParts.join(' · '))}</span></div>`
+                        : ''
+                    }
+                    ${
+                      kaSess?.last_status === 'error' && kaSess?.last_error
+                        ? `<div class="card-meta" style="color:var(--err-fg)">保活错误：${esc(kaSess.last_error)}</div>`
+                        : ''
+                    }
                     ${s.endpoint ? `<div class="card-meta"><code>${esc(s.endpoint)}</code></div>` : ''}
                   </div>
                   <div class="card-actions">
@@ -1704,6 +1813,7 @@ function renderColabTab(): string {
   `;
 
   return `
+    ${keepaliveHtml}
     <div class="section-head"><span class="section-title">当前活跃 Colab 实例（${liveSessions.length}）</span></div>
     ${liveHtml}
     <div class="section-head"><span class="section-title">GPU 轮询申请任务</span></div>
@@ -1802,8 +1912,8 @@ function setupListeners(): void {
     renderHeaderStatus();
   });
 
-  // Delegated form inputs inside main content (Colab GPU poller controls)
-  document.getElementById('content')?.addEventListener('change', (ev) => {
+  // Delegated form inputs inside main content (Colab GPU poller & keepalive controls)
+  document.getElementById('content')?.addEventListener('change', async (ev) => {
     const target = ev.target as HTMLElement;
     if (target.id === 'colab-gpu-select') {
       const val = (target as HTMLSelectElement).value;
@@ -1815,6 +1925,25 @@ function setupListeners(): void {
       }
     } else if (target.id === 'colab-high-mem') {
       state.colabHighMem = (target as HTMLInputElement).checked;
+    } else if (target.id === 'colab-keepalive-interval') {
+      const intervalSec = Number((target as HTMLSelectElement).value) || 240;
+      const kaEnabled = Boolean(state.snapshot?.colab_keepalive?.enabled);
+      if (!kaEnabled || state.colabKeepaliveSubmitting) return;
+      state.colabKeepaliveSubmitting = true;
+      renderMain();
+      try {
+        const res = await postJson('/api/colab/keepalive/start', { interval_sec: intervalSec });
+        if (!res?.ok) {
+          showToast(`更新保活间隔失败：${res?.error || '未知错误'}`, true);
+        } else {
+          showToast(`已更新自动保活间隔为每 ${formatKeepaliveInterval(intervalSec)}`);
+        }
+      } catch (err: any) {
+        showToast(`更新保活间隔失败：${err?.message || err}`, true);
+      } finally {
+        state.colabKeepaliveSubmitting = false;
+        await pollLocal(true);
+      }
     }
   });
 
@@ -1930,6 +2059,35 @@ function setupListeners(): void {
             renderMain();
           }
         }
+      }
+    } else if (action === 'colab-keepalive-toggle') {
+      if (state.colabKeepaliveSubmitting) return;
+      const kaEnabled = Boolean(state.snapshot?.colab_keepalive?.enabled);
+      const sel = document.getElementById('colab-keepalive-interval') as HTMLSelectElement | null;
+      const intervalSec = Number(sel?.value || state.snapshot?.colab_keepalive?.interval_sec || 240);
+      state.colabKeepaliveSubmitting = true;
+      renderMain();
+      try {
+        if (kaEnabled) {
+          const res = await postJson('/api/colab/keepalive/stop', {});
+          if (!res?.ok) {
+            showToast(`暂停保活失败：${res?.error || '未知错误'}`, true);
+          } else {
+            showToast('已暂停 Colab 自动保活');
+          }
+        } else {
+          const res = await postJson('/api/colab/keepalive/start', { interval_sec: intervalSec });
+          if (!res?.ok) {
+            showToast(`开启保活失败：${res?.error || '未知错误'}`, true);
+          } else {
+            showToast(`已开启 Colab 自动保活（每 ${formatKeepaliveInterval(intervalSec)}）`);
+          }
+        }
+      } catch (err: any) {
+        showToast(`切换自动保活失败：${err?.message || err}`, true);
+      } finally {
+        state.colabKeepaliveSubmitting = false;
+        await pollLocal(true);
       }
     } else if (action === 'colab-poll-start') {
       if (state.colabPollSubmitting) return;

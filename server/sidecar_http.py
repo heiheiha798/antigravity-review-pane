@@ -75,17 +75,7 @@ def _exec_agentapi(args: list[str], project_id: str | None = None) -> dict[str, 
     return json.loads(out) if out else {}
 
 
-def run_sidecar_server() -> None:
-    port_str = os.environ.get("ANTIGRAVITY_SIDECAR_WEB_PORT", "").strip()
-    if not port_str:
-        port_str = os.environ.get("REVIEW_PANE_PORT", "0")
-    port = int(port_str)
-    ui_token = os.environ.get("ANTIGRAVITY_SIDECAR_UI_TOKEN", "").strip()
-
-    ENGINE.start()
-    _get_preload_bytes()
-    _get_sidecar_html_bytes()
-
+def create_sidecar_server(port: int = 0, ui_token: str = "") -> ThreadingHTTPServer:
     class SidecarHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -170,6 +160,18 @@ def run_sidecar_server() -> None:
                     log_perf(f"api/{name}", (time.perf_counter() - t0) * 1000, f"bytes={len(body)}")
                     return
 
+                if parsed.path == "/api/colab/keepalive/start":
+                    result = ACTIONS["colab_keepalive_start"](data)
+                    self._send_json(200, result)
+                    log_perf("api/colab_keepalive_start", (time.perf_counter() - t0) * 1000)
+                    return
+
+                if parsed.path == "/api/colab/keepalive/stop":
+                    result = ACTIONS["colab_keepalive_stop"](data)
+                    self._send_json(200, result)
+                    log_perf("api/colab_keepalive_stop", (time.perf_counter() - t0) * 1000)
+                    return
+
                 if parsed.path == "/_sidecar/send-message":
                     conv_id = str(data.get("conversationId") or "")
                     message = str(data.get("message") or "")
@@ -202,7 +204,21 @@ def run_sidecar_server() -> None:
                 sys.stderr.write(f"[review-pane-sidecar] POST {parsed.path} error: {exc}\n")
                 self._send_json(500, {"error": str(exc)})
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), SidecarHandler)
+    return ThreadingHTTPServer(("127.0.0.1", port), SidecarHandler)
+
+
+def run_sidecar_server() -> None:
+    port_str = os.environ.get("ANTIGRAVITY_SIDECAR_WEB_PORT", "").strip()
+    if not port_str:
+        port_str = os.environ.get("REVIEW_PANE_PORT", "0")
+    port = int(port_str)
+    ui_token = os.environ.get("ANTIGRAVITY_SIDECAR_UI_TOKEN", "").strip()
+
+    ENGINE.start()
+    _get_preload_bytes()
+    _get_sidecar_html_bytes()
+
+    httpd = create_sidecar_server(port=port, ui_token=ui_token)
     actual_port = httpd.server_address[1]
     print(f"[sidecar] listening on 127.0.0.1:{actual_port}", flush=True)
     try:
@@ -210,6 +226,7 @@ def run_sidecar_server() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        ENGINE.stop()
         httpd.server_close()
 
 

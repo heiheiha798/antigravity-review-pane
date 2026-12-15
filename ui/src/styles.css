@@ -881,6 +881,37 @@ select:disabled {
   margin-top: 2px;
 }
 
+.colab-keepalive-card {
+  padding: 7px 10px;
+}
+
+.colab-keepalive-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.colab-keepalive-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.colab-keepalive-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-1);
+}
+
+.colab-keepalive-stat {
+  font-size: 11px;
+  color: var(--fg-2);
+}
+
 /* Footer Status Bar */
 .statusbar {
   flex: 0 0 auto;

@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from server.colab_info import COLAB_POLLER, get_live_colab_sessions, stop_colab_session
+from server.colab_info import COLAB_KEEPALIVE, COLAB_POLLER, get_live_colab_sessions, stop_colab_session
 from server.conversations import (
     get_session_meta,
     get_subagent_detail,
@@ -176,6 +176,7 @@ def build_local_snapshot(
         },
         "colab_live": live_colab,
         "colab_poller": COLAB_POLLER.get_state(),
+        "colab_keepalive": COLAB_KEEPALIVE.get_state(),
         "github_cached": gh_cached,
         "github_stale": gh_stale,
         "subagents": running_subagents,
@@ -214,11 +215,27 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
         ),
         "colab": (
             (snap.get("colab_live") or {}).get("active_count"),
-            [s.get("name") for s in ((snap.get("colab_live") or {}).get("active_sessions") or [])],
+            [
+                (s.get("name"), bool(s.get("running")))
+                for s in ((snap.get("colab_live") or {}).get("active_sessions") or [])
+            ],
             ((snap.get("colab_live") or {}).get("cli_options") or {}).get("gpu_candidates"),
             (snap.get("colab_poller") or {}).get("status"),
             (snap.get("colab_poller") or {}).get("attempt"),
             (snap.get("colab_poller") or {}).get("updated_at"),
+            (snap.get("colab_keepalive") or {}).get("enabled"),
+            (snap.get("colab_keepalive") or {}).get("interval_sec"),
+            (snap.get("colab_keepalive") or {}).get("total_pings"),
+            (snap.get("colab_keepalive") or {}).get("updated_at"),
+            sorted(
+                (
+                    k,
+                    v.get("last_status"),
+                    v.get("ping_count"),
+                    v.get("last_error"),
+                )
+                for k, v in ((snap.get("colab_keepalive") or {}).get("sessions") or {}).items()
+            ),
         ),
         "gh": (snap.get("github_cached") or {}).get("fetched_at"),
         "wm": snap.get("watermark"),
@@ -247,7 +264,13 @@ class BackgroundSnapshotEngine:
         if self._started:
             return
         self._started = True
+        COLAB_KEEPALIVE.start(on_change=self.trigger_refresh)
         threading.Thread(target=self._loop, name="review-pane-warmer", daemon=True).start()
+
+    def stop(self) -> None:
+        COLAB_KEEPALIVE.stop()
+        COLAB_POLLER.stop()
+        self._started = False
 
     def _cache_key_str(self, key: tuple[str, str, int]) -> str:
         return f"{key[0]}|{key[1]}|{key[2]}"
@@ -408,6 +431,7 @@ class BackgroundSnapshotEngine:
                 on_cli_ready=self.trigger_refresh,
             )
             snap["colab_poller"] = COLAB_POLLER.get_state()
+            snap["colab_keepalive"] = COLAB_KEEPALIVE.get_state()
             snap["counts"]["live_colab_sessions"] = snap["colab_live"].get("active_count", 0)
             if sid:
                 snap["watermark"] = STORE.get_watermark(sid)
@@ -561,6 +585,17 @@ def _action_colab_stop(args: dict[str, Any]) -> dict[str, Any]:
     return res
 
 
+def _action_colab_keepalive_start(args: dict[str, Any]) -> dict[str, Any]:
+    raw_interval = args.get("interval_sec")
+    if raw_interval is None or raw_interval == "":
+        return COLAB_KEEPALIVE.start(on_change=ENGINE.trigger_refresh)
+    return COLAB_KEEPALIVE.start(interval_sec=raw_interval, on_change=ENGINE.trigger_refresh)
+
+
+def _action_colab_keepalive_stop(args: dict[str, Any]) -> dict[str, Any]:
+    return COLAB_KEEPALIVE.stop(on_change=ENGINE.trigger_refresh)
+
+
 ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
     "poll_local_state": _action_poll,
     "get_github_data": _action_github,
@@ -575,6 +610,8 @@ ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
     "colab_poll_start": _action_colab_poll_start,
     "colab_poll_stop": _action_colab_poll_stop,
     "colab_stop": _action_colab_stop,
+    "colab_keepalive_start": _action_colab_keepalive_start,
+    "colab_keepalive_stop": _action_colab_keepalive_stop,
     "mark_reviewed": _action_mark_reviewed,
     "clear_watermark": _action_clear_watermark,
     "save_preferences": _action_save_prefs,

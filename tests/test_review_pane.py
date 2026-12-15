@@ -3,15 +3,28 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import tempfile
+import threading
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
+from urllib.request import Request, urlopen
 
-from server.colab_info import ColabPollerManager, _parse_supported_variants, get_colab_cli_options, stop_colab_session
+from server.colab_info import (
+    COLAB_KEEPALIVE,
+    ColabKeepaliveManager,
+    ColabPollerManager,
+    _parse_supported_variants,
+    get_colab_cli_options,
+    stop_colab_session,
+)
+from server.engine import build_local_snapshot
 from server.git_info import parse_github_slug
 from server.github_info import GITHUB_CACHE_SCHEMA_VERSION, get_github_data
+from server.sidecar_http import create_sidecar_server
 from server.state import ReviewStateStore
 from server.transcript import TranscriptTailer
 
@@ -328,6 +341,217 @@ class TestColabAndState(unittest.TestCase):
             self.assertEqual(store.get_watermark("abc")["last_reviewed_step"], 42)
             store.clear_watermark("abc")
             self.assertIsNone(store.get_watermark("abc"))
+
+
+class TestColabKeepalive(unittest.TestCase):
+    def _write_sessions(self, cfg_dir: Path, payload: dict) -> None:
+        (cfg_dir / "sessions.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_ping_idle_stale_session_and_skip_recent_ping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            now_ts = 1_750_000_000.0
+            stale_str = datetime.fromtimestamp(now_ts - 600).strftime("%Y-%m-%d %H:%M:%S")
+            self._write_sessions(
+                cfg,
+                {
+                    "colab-a100": {
+                        "name": "colab-a100",
+                        "accelerator": "A100",
+                        "running": None,
+                        "last_execution": ["stdin", None, stale_str],
+                    }
+                },
+            )
+            fake_proc = subprocess.CompletedProcess(args=["colab"], returncode=0, stdout="keepalive\n", stderr="")
+            ka = ColabKeepaliveManager(config_dir=cfg, tick_sec=0.05)
+
+            with (
+                mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
+                mock.patch("server.colab_info.subprocess.run", return_value=fake_proc) as run_mock,
+                mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:7890"}),
+            ):
+                state = ka.tick_once(now=now_ts)
+
+                self.assertEqual(run_mock.call_count, 1)
+                args, kwargs = run_mock.call_args
+                self.assertEqual(args[0], ["/usr/local/bin/colab", "exec", "-s", "colab-a100", "--timeout", "30"])
+                self.assertEqual(kwargs["input"], 'print("keepalive")\n')
+                self.assertEqual(kwargs["timeout"], 45.0)
+                self.assertEqual(kwargs["env"]["NO_COLOR"], "1")
+                self.assertEqual(kwargs["env"]["HTTPS_PROXY"], "http://127.0.0.1:7890")
+
+                sess_state = state["sessions"]["colab-a100"]
+                self.assertEqual(sess_state["last_status"], "ok")
+                self.assertEqual(sess_state["ping_count"], 1)
+                self.assertEqual(sess_state["last_error"], "")
+                self.assertEqual(state["total_pings"], 1)
+
+                # Immediately ticking again within interval_sec * 0.8 skips based on last_ping_at
+                state2 = ka.tick_once(now=now_ts + 60.0)
+                self.assertEqual(run_mock.call_count, 1)
+                self.assertEqual(state2["sessions"]["colab-a100"]["last_status"], "skipped_recent")
+                self.assertEqual(state2["sessions"]["colab-a100"]["ping_count"], 1)
+
+    def test_skip_running_session_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            self._write_sessions(
+                cfg,
+                {
+                    "colab-a100": {
+                        "name": "colab-a100",
+                        "accelerator": "A100",
+                        "running": "remote_gpu.py",
+                        "last_execution": None,
+                    }
+                },
+            )
+            ka = ColabKeepaliveManager(config_dir=cfg, tick_sec=0.05)
+            with (
+                mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
+                mock.patch("server.colab_info.subprocess.run") as run_mock,
+            ):
+                state = ka.tick_once(now=1_750_000_000.0)
+                run_mock.assert_not_called()
+                self.assertEqual(state["sessions"]["colab-a100"]["last_status"], "skipped_busy")
+                self.assertEqual(state["sessions"]["colab-a100"]["ping_count"], 0)
+
+    def test_skip_recently_executed_session(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            now_ts = 1_750_000_000.0
+            # Executed 100s ago (< 240 * 0.8 = 192s)
+            recent_str = datetime.fromtimestamp(now_ts - 100).strftime("%Y-%m-%d %H:%M:%S")
+            self._write_sessions(
+                cfg,
+                {
+                    "colab-l4": {
+                        "name": "colab-l4",
+                        "accelerator": "L4",
+                        "running": None,
+                        "last_execution": ["stdin", None, recent_str],
+                    }
+                },
+            )
+            ka = ColabKeepaliveManager(config_dir=cfg, tick_sec=0.05)
+            with (
+                mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
+                mock.patch("server.colab_info.subprocess.run") as run_mock,
+            ):
+                state = ka.tick_once(now=now_ts)
+                run_mock.assert_not_called()
+                self.assertEqual(state["sessions"]["colab-l4"]["last_status"], "skipped_recent")
+                self.assertEqual(state["sessions"]["colab-l4"]["ping_count"], 0)
+
+    def test_no_active_sessions_does_not_spawn_colab(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            self._write_sessions(cfg, {})
+            ka = ColabKeepaliveManager(config_dir=cfg, tick_sec=0.05)
+            with (
+                mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
+                mock.patch("server.colab_info.subprocess.run") as run_mock,
+            ):
+                state = ka.tick_once(now=1_750_000_000.0)
+                run_mock.assert_not_called()
+                self.assertEqual(state["sessions"], {})
+
+    def test_colab_exec_failure_graceful_and_thread_survives(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            self._write_sessions(
+                cfg,
+                {
+                    "colab-t4": {
+                        "name": "colab-t4",
+                        "accelerator": "T4",
+                        "running": None,
+                        "last_execution": None,
+                    }
+                },
+            )
+            failed_proc = subprocess.CompletedProcess(
+                args=["colab"], returncode=1, stdout="", stderr="Connection reset by peer\n"
+            )
+            ka = ColabKeepaliveManager(config_dir=cfg, tick_sec=0.05)
+            with (
+                mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
+                mock.patch("server.colab_info.subprocess.run", return_value=failed_proc),
+            ):
+                started = ka.start(interval_sec=120)
+                self.assertTrue(started["ok"])
+                for _ in range(40):
+                    st = ka.get_state()
+                    if "colab-t4" in st["sessions"]:
+                        break
+                    time.sleep(0.02)
+                st = ka.get_state()
+                self.assertTrue(st["enabled"])
+                self.assertIsNotNone(ka._thread)
+                self.assertTrue(ka._thread.is_alive())
+                self.assertEqual(st["sessions"]["colab-t4"]["last_status"], "error")
+                self.assertIn("Connection reset", st["sessions"]["colab-t4"]["last_error"])
+                stopped = ka.stop()
+                self.assertTrue(stopped["was_enabled"])
+                self.assertFalse(ka.get_state()["enabled"])
+
+    def test_http_keepalive_endpoints_and_snapshot_shape(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            self._write_sessions(cfg, {})
+            # Ensure global singleton is stopped before & after test and uses empty temp config dir
+            COLAB_KEEPALIVE.stop()
+            orig_cfg = COLAB_KEEPALIVE._config_dir
+            COLAB_KEEPALIVE._config_dir = cfg
+            httpd = create_sidecar_server(port=0, ui_token="test-tok")
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                def post_json(path: str, payload: dict) -> dict:
+                    req = Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Sidecar-Token": "test-tok"},
+                        method="POST",
+                    )
+                    with urlopen(req, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        return json.loads(resp.read().decode("utf-8"))
+
+                # Start with interval below 60s -> clamped to 60s
+                res_start = post_json("/api/colab/keepalive/start", {"interval_sec": 30})
+                self.assertTrue(res_start["ok"])
+                self.assertTrue(res_start["keepalive"]["enabled"])
+                self.assertEqual(res_start["keepalive"]["interval_sec"], 60)
+
+                # Update interval to 240s while running
+                res_upd = post_json("/api/colab/keepalive/start", {"interval_sec": 240})
+                self.assertTrue(res_upd["ok"])
+                self.assertTrue(res_upd["keepalive"]["enabled"])
+                self.assertEqual(res_upd["keepalive"]["interval_sec"], 240)
+
+                # Verify snapshot includes colab_keepalive with expected shape
+                with mock.patch("server.colab_info.COLAB_CONFIG_DIR", cfg):
+                    snap = build_local_snapshot()
+                self.assertIn("colab_keepalive", snap)
+                ka_snap = snap["colab_keepalive"]
+                self.assertTrue(ka_snap["enabled"])
+                self.assertEqual(ka_snap["interval_sec"], 240)
+                for key in ("enabled", "interval_sec", "next_check_at", "sessions", "logs"):
+                    self.assertIn(key, ka_snap)
+
+                # Stop via HTTP endpoint
+                res_stop = post_json("/api/colab/keepalive/stop", {})
+                self.assertTrue(res_stop["ok"])
+                self.assertTrue(res_stop["was_enabled"])
+                self.assertFalse(res_stop["keepalive"]["enabled"])
+            finally:
+                COLAB_KEEPALIVE.stop()
+                COLAB_KEEPALIVE._config_dir = orig_cfg
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":
