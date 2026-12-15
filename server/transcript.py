@@ -295,7 +295,7 @@ class TranscriptTailer:
 
         content_text = (obj.get("content") or "").strip()
         if content_text:
-            state.latest_agent_message = content_text[:800]
+            state.latest_agent_message = content_text[:4000]
             state.latest_agent_message_step = step
             state.latest_agent_message_time = ts
 

@@ -87,6 +87,147 @@ function esc(val: unknown): string {
     .replace(/"/g, '&quot;');
 }
 
+function renderInlineMarkdown(raw: string): string {
+  // 1. Protect inline code spans first
+  const codeTokens: string[] = [];
+  let s = raw.replace(/`([^`\n]+)`/g, (_m, code) => {
+    const idx = codeTokens.length;
+    codeTokens.push(`<code class="md-code">${esc(code)}</code>`);
+    return `\x00C${idx}\x00`;
+  });
+
+  // 2. Escape remaining HTML
+  s = esc(s);
+
+  // 3. Links: [label](url)
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label: string, url: string) => {
+    const cleanUrl = url.replace(/&amp;/g, '&');
+    if (/^https?:\/\//i.test(cleanUrl)) {
+      return `<button class="md-link" data-action="open-url" data-url="${esc(cleanUrl)}">${label} ↗</button>`;
+    }
+    if (/^file:\/\//i.test(cleanUrl)) {
+      const fsPath = cleanUrl.replace(/^file:\/\//i, '').split('#')[0];
+      return `<button class="md-link" data-action="open-file" data-path="${esc(fsPath)}" title="在侧边栏打开文件">${label}</button>`;
+    }
+    return `<span class="md-code">${label}</span>`;
+  });
+
+  // 4. Bold (**text**)
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+  // 5. Restore inline code spans
+  s = s.replace(/\x00C(\d+)\x00/g, (_m, idx) => codeTokens[Number(idx)] || '');
+  return s;
+}
+
+function renderMarkdown(md: string): string {
+  const lines = md.replace(/\r\n/g, '\n').split('\n');
+  const out: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed || /^-{3,}$/.test(trimmed)) {
+      i++;
+      continue;
+    }
+
+    // Fenced code block
+    if (trimmed.startsWith('```')) {
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      out.push(`<div class="code-block">${esc(codeLines.join('\n'))}</div>`);
+      continue;
+    }
+
+    // Markdown table
+    if (
+      trimmed.startsWith('|') &&
+      i + 1 < lines.length &&
+      /^\|[\s:|-]+\|?$/.test(lines[i + 1].trim())
+    ) {
+      const parseCells = (row: string) =>
+        row
+          .trim()
+          .replace(/^\|/, '')
+          .replace(/\|$/, '')
+          .split('|')
+          .map((c) => c.trim());
+      const headers = parseCells(trimmed);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        rows.push(parseCells(lines[i]));
+        i++;
+      }
+      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h)}</th>`).join('')}</tr></thead>`;
+      const tbody = `<tbody>${rows
+        .map((r) => `<tr>${r.map((c) => `<td>${renderInlineMarkdown(c)}</td>`).join('')}</tr>`)
+        .join('')}</tbody>`;
+      out.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+      continue;
+    }
+
+    // Heading
+    const hm = trimmed.match(/^#{1,4}\s+(.+)$/);
+    if (hm) {
+      out.push(`<div class="md-h">${renderInlineMarkdown(hm[1])}</div>`);
+      i++;
+      continue;
+    }
+
+    // Unordered list
+    if (/^[-*•]\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*[-*•]\s+/, ''))}</li>`);
+        i++;
+      }
+      out.push(`<ul class="md-list">${items.join('')}</ul>`);
+      continue;
+    }
+
+    // Ordered list
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
+        i++;
+      }
+      out.push(`<ol class="md-list">${items.join('')}</ol>`);
+      continue;
+    }
+
+    // Paragraph (coalesce consecutive plain text lines)
+    const para: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !lines[i].trim().startsWith('```') &&
+      !lines[i].trim().startsWith('|') &&
+      !/^#{1,4}\s+/.test(lines[i].trim()) &&
+      !/^\s*[-*•]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !/^-{3,}$/.test(lines[i].trim())
+    ) {
+      para.push(renderInlineMarkdown(lines[i].trim()));
+      i++;
+    }
+    if (para.length > 0) {
+      out.push(`<p>${para.join('<br/>')}</p>`);
+    }
+  }
+
+  return out.join('');
+}
+
 function relTime(iso?: string): string {
   if (!iso) return '';
   const ts = Date.parse(iso);
@@ -541,12 +682,60 @@ function renderAttentionTab(): string {
 
   const blocks: string[] = [kpis];
 
-  // 1. 当前会话高层进展摘要（不展示底层命令报错）
+  // 1. 当前会话高层进展摘要（结构化进度 + Markdown 富文本渲染）
   const latestMsg: string = snap.transcript?.latest_agent_message || '';
   const latestMsgTime: string = snap.transcript?.latest_agent_message_time || snap.session_meta?.update_time || '';
   const steps: any[] = snap.transcript?.steps || [];
   const doneSteps = steps.filter((s) => s.status === 'done').length;
+  const pct = steps.length > 0 ? Math.round((doneSteps / steps.length) * 100) : 0;
   const msgExp = state.expandedIds.has('latest-agent-msg');
+  const needsCollapse = latestMsg.length > 260 || latestMsg.split('\n').length > 6;
+
+  const progressHtml =
+    steps.length > 0
+      ? `
+        <div class="progress-bar-wrap">
+          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+          <div class="progress-steps">
+            ${steps
+              .map((s) => {
+                const cls =
+                  s.status === 'done'
+                    ? 'step-done'
+                    : s.status === 'in_progress'
+                      ? 'step-active'
+                      : s.status === 'failed'
+                        ? 'step-failed'
+                        : '';
+                const icon =
+                  s.status === 'done'
+                    ? '✓'
+                    : s.status === 'in_progress'
+                      ? '●'
+                      : s.status === 'failed'
+                        ? '✗'
+                        : '○';
+                return `<div class="progress-step ${cls}"><span class="progress-step-icon">${icon}</span><span>${esc(s.title)}</span></div>`;
+              })
+              .join('')}
+          </div>
+        </div>
+      `
+      : '';
+
+  const summaryBodyHtml = latestMsg
+    ? `
+      <div class="prose-wrap">
+        <div class="prose ${needsCollapse && !msgExp ? 'prose-collapsed' : ''}">${renderMarkdown(latestMsg)}</div>
+        ${
+          needsCollapse
+            ? `<div class="prose-toggle-row"><button class="btn-link" data-action="toggle-expand" data-id="latest-agent-msg">${msgExp ? '收起 ▴' : '展开全文 ▾'}</button></div>`
+            : ''
+        }
+      </div>
+    `
+    : '<div class="card-meta">暂无近期总结输出。</div>';
+
   blocks.push(`
     <div class="section-head">
       <span class="section-title">会话高层进展</span>
@@ -562,16 +751,8 @@ function renderAttentionTab(): string {
           </div>
         </div>
       </div>
-      ${snap.transcript?.focus ? `<div class="card-meta">当前焦点：<strong>${esc(snap.transcript.focus)}</strong></div>` : ''}
-      ${
-        latestMsg
-          ? `<div class="code-block">${esc(msgExp ? latestMsg : latestMsg.slice(0, 320))}${
-              latestMsg.length > 320
-                ? ` <button class="btn-link" data-action="toggle-expand" data-id="latest-agent-msg">${msgExp ? '收起' : '展开全文'}</button>`
-                : ''
-            }</div>`
-          : '<div class="card-meta">暂无近期总结输出。</div>'
-      }
+      ${progressHtml}
+      ${summaryBodyHtml}
     </div>
   `);
 
