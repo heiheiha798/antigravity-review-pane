@@ -196,6 +196,7 @@ class TestGitHubSupersededRuns(unittest.TestCase):
                 "author": {"login": "dev"},
                 "headRefName": "feat/merged",
                 "headRefOid": "sha-merged",
+                "mergeCommit": {"oid": "sha-merge-commit-9"},
                 "baseRefName": "main",
                 "updatedAt": "2026-12-15T04:00:00Z",
                 "url": "https://github.com/org/repo/pull/9",
@@ -246,20 +247,21 @@ class TestGitHubSupersededRuns(unittest.TestCase):
                 "updatedAt": "2026-12-15T04:01:00Z",
                 "url": "https://github.com/org/repo/actions/runs/103",
             },
-            # Newer main push succeeded -> supersedes older main push failure
+            # Post-merge main push failure from merged PR #9 -> MUST be suppressed (no longer open PR)
             {
-                "databaseId": 102,
-                "displayTitle": "Fix main",
+                "databaseId": 106,
+                "displayTitle": "Merged PR (#9)",
                 "name": "CI",
                 "headBranch": "main",
-                "headSha": "sha-main-2",
+                "headSha": "sha-merge-commit-9",
                 "status": "completed",
-                "conclusion": "success",
+                "conclusion": "failure",
                 "event": "push",
-                "createdAt": "2026-12-15T04:10:00Z",
-                "updatedAt": "2026-12-15T04:15:00Z",
-                "url": "https://github.com/org/repo/actions/runs/102",
+                "createdAt": "2026-12-15T05:10:00Z",
+                "updatedAt": "2026-12-15T05:15:00Z",
+                "url": "https://github.com/org/repo/actions/runs/106",
             },
+            # Older main push failure -> also suppressed (not tied to an open PR)
             {
                 "databaseId": 101,
                 "displayTitle": "Broken main",
@@ -300,8 +302,12 @@ class TestGitHubSupersededRuns(unittest.TestCase):
         self.assertEqual(res["summary"]["failing_runs"], 1)
         by_id = {r["id"]: r for r in res["runs"]}
         self.assertFalse(by_id[105]["superseded"])
+        self.assertTrue(by_id[105]["belongs_to_open_pr"])
+        self.assertEqual(by_id[105]["pr_number"], 10)
         self.assertTrue(by_id[104]["superseded"])
         self.assertTrue(by_id[103]["superseded"])
+        self.assertTrue(by_id[106]["superseded"])
+        self.assertIn("PR #9", by_id[106]["superseded_reason"])
         self.assertTrue(by_id[101]["superseded"])
         # Merged PR strips historical checks array
         merged_pr = next(p for p in res["prs"] if p["number"] == 9)

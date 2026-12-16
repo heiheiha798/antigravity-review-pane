@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -17,7 +18,8 @@ if TYPE_CHECKING:
 
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _CACHE_TTL_SECONDS = 45.0
-GITHUB_CACHE_SCHEMA_VERSION = 3
+GITHUB_CACHE_SCHEMA_VERSION = 4
+_PR_NUM_IN_TITLE_RE = re.compile(r"\(#(\d+)\)")
 
 _DEFAULT_GH_CANDIDATES = (
     Path.home() / ".local" / "bin" / "gh",
@@ -226,7 +228,7 @@ def get_github_data(
         }
 
     pr_fields = (
-        "number,title,state,isDraft,author,headRefName,headRefOid,baseRefName,updatedAt,"
+        "number,title,state,isDraft,author,headRefName,headRefOid,baseRefName,mergeCommit,updatedAt,"
         "url,reviewDecision,mergeable,statusCheckRollup,labels,additions,deletions,changedFiles"
     )
     issue_fields = "number,title,state,author,labels,assignees,updatedAt,comments,url"
@@ -306,6 +308,7 @@ def get_github_data(
                     "author": (pr.get("author") or {}).get("login") or "",
                     "head_branch": head_branch,
                     "head_sha": pr.get("headRefOid") or "",
+                    "merge_commit_sha": (pr.get("mergeCommit") or {}).get("oid") or "",
                     "base_branch": pr.get("baseRefName") or "",
                     "is_current_branch": bool(current_branch and head_branch == current_branch),
                     "updated_at": pr.get("updatedAt") or "",
@@ -369,21 +372,32 @@ def get_github_data(
                 }
             )
 
-    # Mark superseded/obsolete workflow runs (merged/closed PR, updated PR commit, or newer run on same workflow+branch)
+    # Bind CI runs strictly to currently OPEN PRs.
+    # Any run belonging to a merged/closed PR (including post-merge push runs on main/master),
+    # an outdated PR commit SHA, a superseded workflow attempt, or a non-PR push is marked
+    # superseded so merged PRs never leave stale CI failures on the board.
     open_pr_by_branch: dict[str, dict[str, Any]] = {}
     closed_pr_by_branch: dict[str, dict[str, Any]] = {}
+    closed_pr_by_num: dict[int, dict[str, Any]] = {}
+    merged_commit_to_pr: dict[str, dict[str, Any]] = {}
     for p in prs:
         hb = p.get("head_branch") or ""
-        if not hb:
-            continue
+        pnum = p.get("number")
         if p["state"] == "OPEN":
-            prev = open_pr_by_branch.get(hb)
-            if prev is None or (p.get("updated_at") or "") > (prev.get("updated_at") or ""):
-                open_pr_by_branch[hb] = p
+            if hb:
+                prev = open_pr_by_branch.get(hb)
+                if prev is None or (p.get("updated_at") or "") > (prev.get("updated_at") or ""):
+                    open_pr_by_branch[hb] = p
         elif p["state"] in ("MERGED", "CLOSED"):
-            prev = closed_pr_by_branch.get(hb)
-            if prev is None or (p.get("updated_at") or "") > (prev.get("updated_at") or ""):
-                closed_pr_by_branch[hb] = p
+            if isinstance(pnum, int):
+                closed_pr_by_num[pnum] = p
+            if hb:
+                prev = closed_pr_by_branch.get(hb)
+                if prev is None or (p.get("updated_at") or "") > (prev.get("updated_at") or ""):
+                    closed_pr_by_branch[hb] = p
+            msha = p.get("merge_commit_sha") or ""
+            if msha:
+                merged_commit_to_pr[msha] = p
 
     latest_by_wf_branch: dict[tuple[str, str], tuple[str, int]] = {}
     for r in runs:
@@ -397,28 +411,52 @@ def get_github_data(
         br = r.get("branch") or ""
         ev = (r.get("event") or "").lower()
         wf = r.get("workflow") or ""
+        sha = r.get("head_sha") or ""
+        title = r.get("title") or ""
         rank = (r.get("created_at") or "", int(r.get("id") or 0))
         superseded = False
         reason = ""
+        pr_number: int | None = None
+        belongs_to_open_pr = False
 
-        if (
-            br in closed_pr_by_branch
-            and br not in open_pr_by_branch
-            and (ev in ("pull_request", "pull_request_target") or br not in ("main", "master"))
-        ):
-            cpr = closed_pr_by_branch[br]
-            superseded = True
-            reason = f"PR #{cpr['number']} 已合并" if cpr["state"] == "MERGED" else f"PR #{cpr['number']} 已关闭"
-        elif ev in ("pull_request", "pull_request_target") and br in open_pr_by_branch:
+        if br in open_pr_by_branch:
             opr = open_pr_by_branch[br]
-            if r.get("head_sha") and opr.get("head_sha") and r["head_sha"] != opr["head_sha"]:
+            pr_number = opr.get("number")
+            if sha and opr.get("head_sha") and sha != opr["head_sha"]:
                 superseded = True
                 reason = f"PR #{opr['number']} 已有新提交"
-
-        if not superseded and latest_by_wf_branch.get((wf, br), rank) > rank:
+            elif latest_by_wf_branch.get((wf, br), rank) > rank:
+                superseded = True
+                reason = "已有更新运行"
+            else:
+                belongs_to_open_pr = True
+        else:
+            # Not tied to any currently OPEN PR -> always superseded/hidden by default
             superseded = True
-            reason = "已有更新运行"
+            matched_closed: dict[str, Any] | None = None
+            if sha and sha in merged_commit_to_pr:
+                matched_closed = merged_commit_to_pr[sha]
+            elif br in closed_pr_by_branch and (ev in ("pull_request", "pull_request_target") or br not in ("main", "master")):
+                matched_closed = closed_pr_by_branch[br]
+            else:
+                tm = _PR_NUM_IN_TITLE_RE.search(title)
+                if tm:
+                    matched_closed = closed_pr_by_num.get(int(tm.group(1)))
 
+            if matched_closed is not None:
+                pr_number = matched_closed.get("number")
+                reason = (
+                    f"PR #{matched_closed['number']} 已合并"
+                    if matched_closed["state"] == "MERGED"
+                    else f"PR #{matched_closed['number']} 已关闭"
+                )
+            elif ev == "push" and br in ("main", "master"):
+                reason = "已合入主分支"
+            else:
+                reason = "非开启 PR"
+
+        r["pr_number"] = pr_number
+        r["belongs_to_open_pr"] = belongs_to_open_pr
         r["superseded"] = superseded
         r["superseded_reason"] = reason
 

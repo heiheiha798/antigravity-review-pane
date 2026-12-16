@@ -1187,6 +1187,7 @@ function renderAttentionTab(): string {
                 <div class="card-title">${esc(run.workflow)}: ${esc(run.title)}</div>
                 <div class="card-meta">
                   <span class="pill pill-err">CI 失败</span>
+                  ${run.pr_number ? `<span class="pill pill-info">PR #${run.pr_number}</span>` : ''}
                   <span>${esc(state.github?.repo_slug || '')} · ${esc(run.branch)} · ${relTime(run.updated_at)}</span>
                 </div>
               </div>
@@ -1375,15 +1376,17 @@ function renderGitHubTab(): string {
                 .join('')}</div>`
             : '';
 
+        const isOpenPr = (pr.state || '').toUpperCase() === 'OPEN';
+        const cardTone = isOpenPr ? (ciTone === 'muted' ? 'info' : ciTone) : 'info';
         return `
-          <div class="card card-${ciTone === 'muted' ? 'info' : ciTone}">
+          <div class="card card-${cardTone}">
             <div class="card-top">
               <div class="card-title-wrap">
                 <div class="card-title">#${pr.number} ${esc(pr.title)}</div>
                 <div class="card-meta">
                   ${statePill}
                   ${pr.is_current_branch ? '<span class="pill pill-info">当前分支</span>' : ''}
-                  <span class="pill pill-${ciTone}">${esc(ciLabel)}</span>
+                  ${isOpenPr ? `<span class="pill pill-${ciTone}">${esc(ciLabel)}</span>` : ''}
                   <span>+${pr.additions}/-${pr.deletions}</span>
                   <span>@${esc(pr.author)} · ${relTime(pr.updated_at)}</span>
                 </div>
@@ -1398,7 +1401,7 @@ function renderGitHubTab(): string {
               </div>
             </div>
             ${
-              ci.checks && ci.checks.length > 0 && (!autoExpandedFailure || hiddenChecksCount > 0 || manuallyExpanded)
+              isOpenPr && ci.checks && ci.checks.length > 0 && (!autoExpandedFailure || hiddenChecksCount > 0 || manuallyExpanded)
                 ? `<div><button class="btn-link" data-action="toggle-expand" data-id="${esc(expKey)}">${
                     manuallyExpanded
                       ? '收起检查项 ▴'
@@ -1408,7 +1411,7 @@ function renderGitHubTab(): string {
                   }</button></div>`
                 : ''
             }
-            ${checksHtml}
+            ${isOpenPr ? checksHtml : ''}
           </div>
         `;
       })
@@ -1455,7 +1458,7 @@ function renderGitHubTab(): string {
   if (visibleRuns.length === 0) {
     return `${header}${errBanner}<div class="empty-state">${
       !state.ghShowAll && hiddenRuns > 0
-        ? `当前无运行中或失败的 CI 记录（已隐藏 ${hiddenRuns} 条成功/已取消记录）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 CI 记录</button></div>`
+        ? `当前无开启中 PR 的运行或失败 CI 记录（已隐藏 ${hiddenRuns} 条已合并/历史记录）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 CI 记录</button></div>`
         : '暂无近期 GitHub Actions 工作流记录。'
     }</div>`;
   }
@@ -1488,6 +1491,7 @@ function renderGitHubTab(): string {
               <div class="card-title">${esc(r.workflow)} — ${esc(r.title)}</div>
               <div class="card-meta">
                 <span class="pill pill-${tone}">${esc(label)}</span>
+                ${!isSuperseded && r.pr_number ? `<span class="pill pill-info">PR #${r.pr_number}</span>` : ''}
                 ${isSuperseded ? `<span class="pill pill-muted">${esc(r.superseded_reason || '已过期')}</span>` : ''}
                 ${r.is_current_branch ? '<span class="pill pill-info">当前分支</span>' : ''}
                 <code>${esc(r.branch)}</code>
