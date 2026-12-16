@@ -618,6 +618,11 @@ class AgentRuntime:
                 parsed = parse_jsonl_line(line)
                 if parsed is None:
                     return
+                if parsed["type"] == "user" and not parsed["tools"] and not parsed["texts"]:
+                    if sess.get("active_tool"):
+                        sess["active_tool"] = ""
+                        sess["active_tool_summary"] = ""
+                        force_flush = True
                 for tc in parsed["tools"]:
                     sess["steps"] = int(sess.get("steps") or 0) + 1
                     sess["tool_calls"].append(tc)

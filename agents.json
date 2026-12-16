@@ -17,13 +17,15 @@
         "--reasoning-effort",
         "high",
         "--permission-mode",
-        "bypass_permissions"
+        "bypass_permissions",
+        "-o",
+        "stream-json"
       ],
       "model_flag": "--model",
       "cwd_flag": "-w",
       "cwd_mode": "flag",
       "prompt_mode": "stdin",
-      "output_format": "text",
+      "output_format": "jsonl",
       "env": {},
       "timeout_ms": 600000
     },
