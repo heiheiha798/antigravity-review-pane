@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from server.agent_registry import load_adapters, probe_adapter
 from server.colab_info import COLAB_KEEPALIVE, COLAB_POLLER, get_live_colab_sessions, stop_colab_session
 from server.conversations import (
     dsh_telemetry_fingerprint,
@@ -175,6 +176,10 @@ def build_local_snapshot(
     )
     local_gpu = LOCAL_GPU_MANAGER.get_state()
     dsh_setup = DSH_SETUP_MANAGER.get_state()
+    try:
+        cli_adapters = [probe_adapter(spec) for spec in load_adapters().values()]
+    except Exception:
+        cli_adapters = []
     gh_cached, gh_stale = get_cached_github_data(active_repo, store=STORE) if active_repo else (None, True)
     if gh_cached is not None:
         _feed_pr_state_from_github(gh_cached)
@@ -207,6 +212,7 @@ def build_local_snapshot(
         },
         "local_gpu": local_gpu,
         "dsh_setup": dsh_setup,
+        "cli_adapters": cli_adapters,
         "colab_live": live_colab,
         "colab_poller": COLAB_POLLER.get_state(),
         "colab_keepalive": COLAB_KEEPALIVE.get_state(),
@@ -349,6 +355,18 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
             len((snap.get("dsh_setup") or {}).get("install_log") or []),
             (snap.get("dsh_setup") or {}).get("updated_at"),
         ),
+        "cli_adapters": [
+            (
+                a.get("id"),
+                a.get("label"),
+                bool(a.get("installed")),
+                a.get("default_model"),
+                a.get("output_format"),
+                a.get("resolved_binary"),
+                a.get("source"),
+            )
+            for a in (snap.get("cli_adapters") or [])
+        ],
         "sess_n": [(s.get("id"), s.get("run_state"), s.get("title")) for s in (snap.get("sessions") or [])[:8]],
     }
     raw = json.dumps(sig, sort_keys=True, ensure_ascii=False).encode("utf-8")

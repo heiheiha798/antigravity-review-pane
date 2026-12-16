@@ -35,7 +35,7 @@
 | :--- | :--- |
 | **待关注** | 展示 Antigravity App 原生会话名、当前焦点与步骤、Agent 最近一条总结回复，以及 PR/CI 失败项、运行中任务与子 Agent、未提交代码变更、活跃 Colab 实例，每张卡片一键直达对应详情页。 |
 | **PR 与 Issue** | 基于 `gh` CLI 并行拉取远端 PR（含 `statusCheckRollup` 检查明细）、Issue 与 GitHub Actions 记录；三栏默认隐藏 `merged` / `closed` / `success` / `cancelled` 及**已合并或已更新 PR 的过期失败 CI**，支持顶部一键 **`显示全部`**。 |
-| **任务与子 Agent** | 合并为单一「仅看活跃」视图，精确追踪并行后台命令、AGY 子 Agent、DeepSeek Harness（`dsh`）与通用 CLI Agent（`qoderclicn`/`claude`/`codex`/`gemini` 等），不展示已完成/已取消的历史噪音。 |
+| **任务与子 Agent** | 合并为单一「仅看活跃」视图，精确追踪并行后台命令、AGY 子 Agent、DeepSeek Harness（`dsh`）与通用 CLI Agent（`qoderclicn` 等），不展示已完成/已取消的历史噪音。 |
 | **代码变更** | 展示工作区未提交变更并支持一键在 IDE 侧边栏打开文件；**近期提交**支持一级展开（完整提交说明 + 文件列表）与二级展开（单文件高亮 Unified Diff）。 |
 | **Colab** | 仅展示 `~/.config/colab-cli/sessions.json` 中的实时活跃实例，活跃卡片提供独立 **`停止实例`** 按钮；内置 **1 分钟限频 GPU 轮询申请任务**（`COLAB_CLI_ASSIGN_RETRIES=0`），GPU 候选型号与 `--high-mem` 参数直接透传自 `colab new --help`。 |
 
@@ -71,7 +71,7 @@ ln -sfn "$(pwd)" ~/.gemini/config/plugins/review-pane
 
 ## 通用 CLI Agent 适配器与 `cli-agents` MCP
 
-插件内置零依赖声明式适配器注册表（[agents.json](agents.json) + [server/agent_registry.py](server/agent_registry.py)）与通用 MCP Server（`cli-agents` → `bin/review-pane-agent-mcp`），默认预置 `qoderclicn`、`dsh`、`claude`、`codex`、`gemini` 五个适配器，并可在侧边栏实时展示运行中状态与输出。
+插件内置零依赖声明式适配器注册表（[agents.json](agents.json) + [server/agent_registry.py](server/agent_registry.py)）与通用 MCP Server（`cli-agents` → `bin/review-pane-agent-mcp`），默认预置 `qoderclicn` 与 `dsh` 两个适配器（可通过用户配置文件扩展其他 CLI），并在侧边栏实时展示就绪状态、运行中工具调用与输出。
 
 ### MCP 工具（`cli-agents`）
 

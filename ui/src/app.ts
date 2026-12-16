@@ -52,6 +52,7 @@ interface AppState {
   localGpuRefreshing: boolean;
   dshInstallSubmitting: boolean;
   dshInfoExpanded: boolean;
+  cliAdaptersExpanded: boolean;
   pollInFlight: boolean;
   lastRevision: number | null;
 }
@@ -90,6 +91,7 @@ const state: AppState = {
   localGpuRefreshing: false,
   dshInstallSubmitting: false,
   dshInfoExpanded: false,
+  cliAdaptersExpanded: false,
   pollInFlight: false,
   lastRevision: null,
 };
@@ -1705,13 +1707,68 @@ function renderActivityTab(): string {
     }
   }
 
+  const cliAdapters: any[] = (Array.isArray(snap.cli_adapters) ? snap.cli_adapters : []).filter(
+    (a: any) => a && a.kind !== 'dsh_sdk'
+  );
+  let cliHeaderBtn = '';
+  if (cliAdapters.length === 1) {
+    const a = cliAdapters[0];
+    const name = a.label || a.id || 'CLI';
+    const statusText = a.installed ? `${name} 已就绪` : `${name} 未安装`;
+    cliHeaderBtn = `<button class="btn btn-sm" data-action="cli-adapters-toggle-info" title="查看 ${esc(name)} CLI 适配器配置与路径">${state.cliAdaptersExpanded ? `收起 ${esc(name)}` : esc(statusText)}</button>`;
+  } else if (cliAdapters.length > 1) {
+    const readyCount = cliAdapters.filter((a: any) => a.installed).length;
+    cliHeaderBtn = `<button class="btn btn-sm" data-action="cli-adapters-toggle-info" title="查看已配置的通用 CLI Agent 适配器">${state.cliAdaptersExpanded ? '收起 CLI 适配器' : `CLI 适配器 (${readyCount}/${cliAdapters.length})`}</button>`;
+  }
+
+  let cliAdaptersPanelHtml = '';
+  if (state.cliAdaptersExpanded && cliAdapters.length > 0) {
+    cliAdaptersPanelHtml = cliAdapters
+      .map((a: any) => {
+        const name = a.label || a.id;
+        const okPill = a.installed
+          ? `<span class="pill pill-ok">已就绪</span>`
+          : `<span class="pill pill-err">未安装</span>`;
+        const modelPill = a.default_model
+          ? `<span class="pill pill-cli">${esc(a.default_model)}</span>`
+          : '';
+        const fmtPill = a.output_format === 'jsonl'
+          ? `<span class="pill pill-info">stream-json</span>`
+          : `<span class="pill pill-muted">${esc(a.output_format || 'text')}</span>`;
+        const srcPill = a.source === 'user'
+          ? `<span class="pill pill-muted">user</span>`
+          : '';
+        return `
+          <div class="card card-cli">
+            <div class="card-top">
+              <div class="card-title-wrap">
+                <div class="card-title">${esc(name)} <span class="pill pill-muted">${esc(a.id)}</span></div>
+                <div class="card-meta">
+                  ${okPill}
+                  ${modelPill}
+                  ${fmtPill}
+                  ${srcPill}
+                </div>
+              </div>
+            </div>
+            ${a.resolved_binary ? `<div class="card-meta">路径：<code>${esc(a.resolved_binary)}</code></div>` : `<div class="card-meta">未在 PATH 中找到 <code>${esc(a.binary || a.id)}</code></div>`}
+            <div class="card-meta">通过 MCP <code>cli-agents</code>（<code>agent_run</code> / <code>agent_spawn</code>）调用时自动显示实时进度；自定义覆盖路径：<code>~/.config/review-pane/agents.json</code></div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  const subHeaderBtns = [cliHeaderBtn, dshHeaderBtn].filter(Boolean).join('');
+
   return `
     <div class="section-head"><span class="section-title">运行中任务（${totalRunningTasks}）</span></div>
     ${tasksHtml}
     <div class="section-head">
       <span class="section-title">运行中子 Agent（${runningSubs.length}）</span>
-      ${dshHeaderBtn ? `<div class="section-actions">${dshHeaderBtn}</div>` : ''}
+      ${subHeaderBtns ? `<div class="section-actions">${subHeaderBtns}</div>` : ''}
     </div>
+    ${cliAdaptersPanelHtml}
     ${dshPanelHtml}
     ${subCards}
   `;
@@ -2926,6 +2983,9 @@ function setupListeners(): void {
       }
     } else if (action === 'dsh-toggle-info') {
       state.dshInfoExpanded = !state.dshInfoExpanded;
+      renderMain();
+    } else if (action === 'cli-adapters-toggle-info') {
+      state.cliAdaptersExpanded = !state.cliAdaptersExpanded;
       renderMain();
     } else if (action === 'dsh-refresh') {
       try {

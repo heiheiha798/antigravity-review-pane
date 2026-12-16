@@ -34,14 +34,14 @@ def _write_exec_script(path: Path, body: str) -> Path:
 
 
 class TestAgentRegistryConfig(unittest.TestCase):
-    def test_builtin_agents_json_loads_all_five_adapters(self) -> None:
+    def test_builtin_agents_json_loads_used_adapters_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             missing_user = Path(td) / "nonexistent_user_agents.json"
             adapters = load_adapters(builtin_path=BUILTIN_AGENTS_CONFIG, user_path=missing_user)
 
             self.assertEqual(
                 list(adapters.keys()),
-                ["qoderclicn", "dsh", "claude", "codex", "gemini"],
+                ["qoderclicn", "dsh"],
             )
             for spec in adapters.values():
                 self.assertEqual(spec.source, "builtin")
@@ -54,27 +54,15 @@ class TestAgentRegistryConfig(unittest.TestCase):
             self.assertEqual(qoder.cwd_flag, "-w")
             self.assertEqual(qoder.cwd_mode, "flag")
             self.assertEqual(qoder.prompt_mode, "stdin")
+            self.assertEqual(qoder.output_format, "jsonl")
             self.assertIn("--context-window", qoder.default_args)
             self.assertIn("400000", qoder.default_args)
             self.assertIn("--reasoning-effort", qoder.default_args)
             self.assertIn("high", qoder.default_args)
+            self.assertIn("stream-json", qoder.default_args)
 
             dsh = adapters["dsh"]
             self.assertEqual(dsh.kind, "dsh_sdk")
-
-            claude = adapters["claude"]
-            self.assertEqual(claude.cwd_mode, "subprocess_cwd")
-            self.assertEqual(claude.model_flag, "--model")
-
-            codex = adapters["codex"]
-            self.assertEqual(codex.cwd_flag, "-C")
-            self.assertEqual(codex.cwd_mode, "flag")
-            self.assertEqual(codex.model_flag, "-m")
-
-            gemini = adapters["gemini"]
-            self.assertEqual(gemini.default_args, ["-p", ""])
-            self.assertEqual(gemini.cwd_mode, "subprocess_cwd")
-            self.assertEqual(gemini.model_flag, "-m")
 
     def test_user_override_merge_addition_and_disable(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -89,7 +77,7 @@ class TestAgentRegistryConfig(unittest.TestCase):
                                 "env": {"CUSTOM_FLAG": "1"},
                             },
                             {
-                                "id": "gemini",
+                                "id": "dsh",
                                 "disabled": True,
                             },
                             {
@@ -108,7 +96,7 @@ class TestAgentRegistryConfig(unittest.TestCase):
             )
 
             adapters = load_adapters(builtin_path=BUILTIN_AGENTS_CONFIG, user_path=user_cfg)
-            self.assertNotIn("gemini", adapters)
+            self.assertNotIn("dsh", adapters)
             self.assertIn("my-echo", adapters)
 
             qoder = adapters["qoderclicn"]
@@ -492,8 +480,8 @@ class TestAgentRuntimeAndMCP(unittest.TestCase):
                         "sessions": [
                             {
                                 "session_id": "ghost-cli-1",
-                                "adapter": "codex",
-                                "adapter_label": "Codex CLI",
+                                "adapter": "qoderclicn",
+                                "adapter_label": "Qoder CLI CN",
                                 "status": "running",
                                 "updated_at": now_iso,
                             }
@@ -813,6 +801,21 @@ class TestAgentRuntimeAndMCP(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+    def test_engine_snapshot_exposes_cli_adapters(self) -> None:
+        import server.engine as engine
+
+        snap = engine.build_local_snapshot()
+        adapters = snap.get("cli_adapters")
+        self.assertIsInstance(adapters, list)
+        ids = [a["id"] for a in adapters]
+        self.assertIn("qoderclicn", ids)
+        self.assertIn("dsh", ids)
+        self.assertNotIn("claude", ids)
+        self.assertNotIn("codex", ids)
+        self.assertNotIn("gemini", ids)
+        fp = engine._snapshot_fingerprint(snap)
+        self.assertEqual(len(fp), 16)
 
 
 if __name__ == "__main__":

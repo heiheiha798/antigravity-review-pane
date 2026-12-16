@@ -41,67 +41,6 @@
       "default_args": [],
       "env": {},
       "timeout_ms": 300000
-    },
-    {
-      "id": "claude",
-      "label": "Claude Code",
-      "kind": "oneshot_cli",
-      "binary": "claude",
-      "binary_candidates": [
-        "~/.local/bin/claude"
-      ],
-      "default_model": "",
-      "default_args": [
-        "-p",
-        "--dangerously-skip-permissions"
-      ],
-      "model_flag": "--model",
-      "cwd_mode": "subprocess_cwd",
-      "prompt_mode": "stdin",
-      "output_format": "text",
-      "env": {},
-      "timeout_ms": 600000
-    },
-    {
-      "id": "codex",
-      "label": "Codex CLI",
-      "kind": "oneshot_cli",
-      "binary": "codex",
-      "binary_candidates": [
-        "~/.local/bin/codex"
-      ],
-      "default_model": "",
-      "default_args": [
-        "exec",
-        "--full-auto"
-      ],
-      "model_flag": "-m",
-      "cwd_flag": "-C",
-      "cwd_mode": "flag",
-      "prompt_mode": "stdin",
-      "output_format": "text",
-      "env": {},
-      "timeout_ms": 600000
-    },
-    {
-      "id": "gemini",
-      "label": "Gemini CLI",
-      "kind": "oneshot_cli",
-      "binary": "gemini",
-      "binary_candidates": [
-        "~/.local/bin/gemini"
-      ],
-      "default_model": "",
-      "default_args": [
-        "-p",
-        ""
-      ],
-      "model_flag": "-m",
-      "cwd_mode": "subprocess_cwd",
-      "prompt_mode": "stdin",
-      "output_format": "text",
-      "env": {},
-      "timeout_ms": 600000
     }
   ]
 }
