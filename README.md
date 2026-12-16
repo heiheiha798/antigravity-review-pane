@@ -35,7 +35,7 @@
 | :--- | :--- |
 | **待关注** | 展示 Antigravity App 原生会话名、当前焦点与步骤、Agent 最近一条总结回复，以及 PR/CI 失败项、运行中任务与子 Agent、未提交代码变更、活跃 Colab 实例，每张卡片一键直达对应详情页。 |
 | **PR 与 Issue** | 基于 `gh` CLI 并行拉取远端 PR（含 `statusCheckRollup` 检查明细）、Issue 与 GitHub Actions 记录；三栏默认隐藏 `merged` / `closed` / `success` / `cancelled` 及**已合并或已更新 PR 的过期失败 CI**，支持顶部一键 **`显示全部`**。 |
-| **任务与子 Agent** | 合并为单一「仅看活跃」视图，精确追踪并行后台命令与子 Agent，不展示已完成/已取消的历史噪音。 |
+| **任务与子 Agent** | 合并为单一「仅看活跃」视图，精确追踪并行后台命令、AGY 子 Agent、DeepSeek Harness（`dsh`）与通用 CLI Agent（`qoderclicn`/`claude`/`codex`/`gemini` 等），不展示已完成/已取消的历史噪音。 |
 | **代码变更** | 展示工作区未提交变更并支持一键在 IDE 侧边栏打开文件；**近期提交**支持一级展开（完整提交说明 + 文件列表）与二级展开（单文件高亮 Unified Diff）。 |
 | **Colab** | 仅展示 `~/.config/colab-cli/sessions.json` 中的实时活跃实例，活跃卡片提供独立 **`停止实例`** 按钮；内置 **1 分钟限频 GPU 轮询申请任务**（`COLAB_CLI_ASSIGN_RETRIES=0`），GPU 候选型号与 `--high-mem` 参数直接透传自 `colab new --help`。 |
 
@@ -67,6 +67,50 @@ ln -sfn "$(pwd)" ~/.gemini/config/plugins/review-pane
 | `REVIEW_PANE_WORKSPACE_ROOT` | 扫描 Git 仓库的工作区根目录（支持 `:` 分隔多个路径） | 自动探测 `~/code`、`~/workspace`、`~/projects`、`~/src`、`~/dev` |
 | `COLAB_CLI_BIN` | 指定 `colab` CLI 可执行文件路径 | 自动探测 `PATH` 与 `~/.local/bin/colab` |
 | `COLAB_CLI_CONFIG_DIR` | `colab-cli` 配置目录 | `~/.config/colab-cli` |
+| `REVIEW_PANE_AGENTS_CONFIG` | 自定义 CLI Agent 适配器覆盖/扩展 JSON 路径 | `~/.config/review-pane/agents.json` |
+
+## 通用 CLI Agent 适配器与 `cli-agents` MCP
+
+插件内置零依赖声明式适配器注册表（[agents.json](agents.json) + [server/agent_registry.py](server/agent_registry.py)）与通用 MCP Server（`cli-agents` → `bin/review-pane-agent-mcp`），默认预置 `qoderclicn`、`dsh`、`claude`、`codex`、`gemini` 五个适配器，并可在侧边栏实时展示运行中状态与输出。
+
+### MCP 工具（`cli-agents`）
+
+| 工具 | 说明 |
+| :--- | :--- |
+| `agent_list_adapters` | 列出所有已配置适配器、安装探测状态、解析到的可执行路径、默认模型与来源（`builtin` / `user`）。 |
+| `agent_run` | 同步执行指定适配器并返回 `{session_id, adapter, model, status, elapsed_ms, exit_code, text, stderr_tail}`。 |
+| `agent_spawn` | 后台异步启动 CLI Agent，立即返回 `session_id` 支持多路并发。 |
+| `agent_wait` | 等待 `agent_spawn` 启动的会话完成并返回结果（支持 `timeout_ms` 超时自动终止）。 |
+| `agent_sessions` | 列出所有适配器下运行中与近期的会话摘要。 |
+
+### 用户自定义与覆盖配置
+
+在 `~/.config/review-pane/agents.json`（或 `$REVIEW_PANE_AGENTS_CONFIG`）中可覆盖内置默认参数、追加自定义 CLI，或通过 `"disabled": true` 隐藏不需要的适配器（修改即时生效，无需重启）：
+
+```json
+{
+  "adapters": [
+    {
+      "id": "qoderclicn",
+      "default_model": "DeepSeek-Flash",
+      "timeout_ms": 600000
+    },
+    {
+      "id": "my-cli",
+      "label": "My Custom CLI",
+      "kind": "oneshot_cli",
+      "binary": "my-cli",
+      "default_args": ["--non-interactive"],
+      "model_flag": "--model",
+      "cwd_mode": "subprocess_cwd",
+      "prompt_mode": "stdin",
+      "output_format": "text"
+    }
+  ]
+}
+```
+
+> 原有 `dsh-deepseek` MCP Server（`dsh_run` / `dsh_spawn` / `dsh_wait` / `dsh_sessions`）保持 100% 向后兼容；在 `cli-agents` 中选择 `adapter="dsh"` 同样会无缝委托至 `DshSdkRuntime`。
 
 ## 本地开发与测试
 

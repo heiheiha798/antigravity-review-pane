@@ -284,6 +284,10 @@ function formatSubagentCachePct(s: any): number | null {
 function renderSubagentTitle(s: any): string {
   if (s.role) return String(s.role);
   if (s.source === 'dsh') return `DeepSeek ${String(s.id || '').slice(-8)}`;
+  if (s.source === 'cli') {
+    const label = String(s.adapter_label || s.adapter || 'CLI Agent');
+    return `${label} ${String(s.id || '').slice(-8)}`;
+  }
   return `子 Agent ${String(s.id || '').slice(0, 8)}`;
 }
 
@@ -293,6 +297,15 @@ function renderSubagentPills(s: any): string {
     return [
       '<span class="pill pill-ok">运行中</span>',
       '<span class="pill pill-dsh">DeepSeek</span>',
+      model ? `<span class="pill pill-model">${esc(model)}</span>` : '',
+      s.reasoning_effort ? `<span class="pill pill-reasoning">${esc(s.reasoning_effort)}</span>` : '',
+    ].join('');
+  }
+  if (s.source === 'cli') {
+    const adapterLabel = String(s.adapter_label || s.adapter || 'CLI');
+    return [
+      '<span class="pill pill-ok">运行中</span>',
+      `<span class="pill pill-cli">${esc(adapterLabel)}</span>`,
       model ? `<span class="pill pill-model">${esc(model)}</span>` : '',
       s.reasoning_effort ? `<span class="pill pill-reasoning">${esc(s.reasoning_effort)}</span>` : '',
     ].join('');
@@ -1098,7 +1111,7 @@ function renderAttentionTab(): string {
     const cards = [
       colabPollCard,
       ...runningSubs.map((s: any) => `
-        <div class="card ${s.source === 'dsh' ? 'card-dsh' : 'card-info'}">
+        <div class="card ${s.source === 'dsh' ? 'card-dsh' : s.source === 'cli' ? 'card-cli' : 'card-info'}">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">${esc(renderSubagentTitle(s))}</div>
@@ -1564,7 +1577,7 @@ function renderActivityTab(): string {
                   .join('\n\n') || '暂无输出步骤'
               : '正在加载详情...';
             return `
-              <div class="card ${s.source === 'dsh' ? 'card-dsh' : 'card-ok'}">
+              <div class="card ${s.source === 'dsh' ? 'card-dsh' : s.source === 'cli' ? 'card-cli' : 'card-ok'}">
                 <div class="card-top">
                   <div class="card-title-wrap">
                     <div class="card-title">${esc(renderSubagentTitle(s))}</div>

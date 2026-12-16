@@ -405,6 +405,7 @@ select option {
   animation: pulse 1.6s infinite;
 }
 .pill-dsh { background: rgba(168, 85, 247, 0.16); color: #c084fc; }
+.pill-cli { background: rgba(14, 165, 233, 0.16); color: #38bdf8; }
 .pill-model {
   background: var(--bg-3);
   color: var(--fg-2);
@@ -527,6 +528,9 @@ select option {
 }
 .card.card-dsh {
   border-left: 3px solid #a855f7;
+}
+.card.card-cli {
+  border-left: 3px solid #0ea5e9;
 }
 
 .subagent-activity {

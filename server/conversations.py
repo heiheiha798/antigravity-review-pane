@@ -601,13 +601,21 @@ def _read_subagent_tail(tpath: Path, max_bytes: int = 80_000) -> dict[str, Any]:
     return out
 
 
+_TELEMETRY_FILE_GLOBS = ("dsh_subagents_*.json", "agent_subagents_*.json")
+
+
 def _get_dsh_telemetry_dirs(telemetry_dir: Path | None = None) -> list[Path]:
     if telemetry_dir is not None:
         return [Path(telemetry_dir)]
-    override = os.environ.get("DSH_TELEMETRY_DIR", "").strip()
-    if override:
-        return [Path(override).expanduser()]
     dirs: list[Path] = []
+    for env_key in ("DSH_TELEMETRY_DIR", "AGENT_TELEMETRY_DIR"):
+        override = os.environ.get(env_key, "").strip()
+        if override:
+            cand = Path(override).expanduser()
+            if cand not in dirs:
+                dirs.append(cand)
+    if dirs:
+        return dirs
     data_dir = os.environ.get("REVIEW_PANE_DATA_DIR", "").strip()
     if data_dir:
         dirs.append(Path(data_dir).expanduser() / "dsh-telemetry")
@@ -653,16 +661,22 @@ def _parse_iso_epoch(ts: str) -> float | None:
 
 def dsh_telemetry_fingerprint(telemetry_dir: Path | None = None) -> tuple[tuple[str, int, int], ...]:
     entries: list[tuple[str, int, int]] = []
+    seen_paths: set[str] = set()
     for tdir in _get_dsh_telemetry_dirs(telemetry_dir):
         try:
             if not tdir.is_dir():
                 continue
-            for fpath in tdir.glob("dsh_subagents_*.json"):
-                try:
-                    st = fpath.stat()
-                    entries.append((str(fpath), st.st_mtime_ns, st.st_size))
-                except OSError:
-                    continue
+            for pattern in _TELEMETRY_FILE_GLOBS:
+                for fpath in tdir.glob(pattern):
+                    key = str(fpath)
+                    if key in seen_paths:
+                        continue
+                    seen_paths.add(key)
+                    try:
+                        st = fpath.stat()
+                        entries.append((key, st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        continue
         except OSError:
             continue
     entries.sort()
@@ -680,7 +694,10 @@ def _iter_live_dsh_payloads(
     for tdir in _get_dsh_telemetry_dirs(telemetry_dir):
         if not tdir.is_dir():
             continue
-        for fpath in sorted(tdir.glob("dsh_subagents_*.json")):
+        matched: list[Path] = []
+        for pattern in _TELEMETRY_FILE_GLOBS:
+            matched.extend(tdir.glob(pattern))
+        for fpath in sorted(matched):
             fkey = str(fpath.resolve()) if fpath.exists() else str(fpath)
             if fkey in seen_files:
                 continue
@@ -706,18 +723,35 @@ def _iter_live_dsh_payloads(
             updated_epoch = _parse_iso_epoch(str(payload.get("updated_at") or ""))
             if updated_epoch is not None and (now - updated_epoch) > _DSH_MAX_STALE_SEC:
                 continue
-            payloads.append(payload)
+            is_cli_file = fpath.name.startswith("agent_subagents_") or payload.get("source") == "cli"
+            annotated = dict(payload)
+            annotated["_telemetry_source"] = "cli" if is_cli_file else "dsh"
+            payloads.append(annotated)
     return payloads
 
 
+def _resolve_session_source(payload: dict[str, Any], sess: dict[str, Any]) -> str:
+    explicit = str(sess.get("source") or "").strip().lower()
+    if explicit in ("cli", "dsh"):
+        return explicit
+    p_src = str(payload.get("_telemetry_source") or payload.get("source") or "").strip().lower()
+    if p_src == "cli":
+        return "cli"
+    if sess.get("adapter") and str(sess.get("adapter")).strip().lower() != "dsh":
+        return "cli"
+    return "dsh"
+
+
 def list_running_dsh_subagents(telemetry_dir: Path | None = None) -> list[dict[str, Any]]:
-    """Read live dsh-mcp-server telemetry files and return normalized running DSH subagents."""
+    """Read live DSH and generic CLI agent telemetry files and return normalized running subagents."""
     result: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for payload in _iter_live_dsh_payloads(telemetry_dir=telemetry_dir, prune_dead=True):
         default_model = str(payload.get("model") or "").strip()
         default_effort = str(payload.get("reasoning_effort") or "").strip()
         default_updated = str(payload.get("updated_at") or "").strip()
+        default_adapter = str(payload.get("adapter") or "").strip()
+        default_adapter_label = str(payload.get("adapter_label") or "").strip()
         for s in payload.get("sessions") or []:
             if not isinstance(s, dict):
                 continue
@@ -726,7 +760,9 @@ def list_running_dsh_subagents(telemetry_dir: Path | None = None) -> list[dict[s
             sid = str(s.get("session_id") or "").strip()
             if not sid:
                 continue
-            full_id = f"dsh:{sid}"
+            src = _resolve_session_source(payload, s)
+            prefix = "cli" if src == "cli" else "dsh"
+            full_id = f"{prefix}:{sid}"
             if full_id in seen_ids:
                 continue
             seen_ids.add(full_id)
@@ -747,33 +783,45 @@ def list_running_dsh_subagents(telemetry_dir: Path | None = None) -> list[dict[s
             }
             latest_output = str(s.get("latest_output") or "")[:600]
             prompt_preview = _clean_prompt_preview(str(s.get("prompt_preview") or ""), max_len=160)
-            result.append(
-                {
-                    "id": full_id,
-                    "source": "dsh",
-                    "role": str(s.get("role") or "").strip() or f"DeepSeek {sid[-8:]}",
-                    "type_name": "dsh",
-                    "model": str(s.get("model") or default_model).strip(),
-                    "reasoning_effort": str(s.get("reasoning_effort") or default_effort).strip(),
-                    "prompt": prompt_preview,
-                    "prompt_preview": prompt_preview,
-                    "cwd": str(s.get("cwd") or "").strip(),
-                    "run_state": "RUN_STATE_RUNNING",
-                    "update_time": _normalize_timestamp(str(s.get("updated_at") or default_updated)),
-                    "started_at": _normalize_timestamp(str(s.get("started_at") or "")),
-                    "elapsed_ms": int(s.get("elapsed_ms") or 0),
-                    "step_index": -1,
-                    "steps_count": int(s.get("steps") or 0),
-                    "tool_calls_count": int(s.get("tool_calls_count") or 0),
-                    "active_tool": active_tool,
-                    "active_tool_summary": active_tool_summary,
-                    "latest_focus": latest_focus,
-                    "latest_output": latest_output,
-                    "last_error": "",
-                    "usage": usage,
-                    "has_transcript": bool(s.get("recent_events") or latest_output),
-                }
-            )
+            if src == "cli":
+                adapter = str(s.get("adapter") or default_adapter or "cli").strip()
+                adapter_label = str(s.get("adapter_label") or default_adapter_label or adapter).strip()
+                role = str(s.get("role") or "").strip() or f"{adapter_label} {sid[-8:]}"
+                type_name = adapter
+            else:
+                adapter = "dsh"
+                adapter_label = "DeepSeek"
+                role = str(s.get("role") or "").strip() or f"DeepSeek {sid[-8:]}"
+                type_name = "dsh"
+            item: dict[str, Any] = {
+                "id": full_id,
+                "source": src,
+                "role": role,
+                "type_name": type_name,
+                "model": str(s.get("model") or default_model).strip(),
+                "reasoning_effort": str(s.get("reasoning_effort") or default_effort).strip(),
+                "prompt": prompt_preview,
+                "prompt_preview": prompt_preview,
+                "cwd": str(s.get("cwd") or "").strip(),
+                "run_state": "RUN_STATE_RUNNING",
+                "update_time": _normalize_timestamp(str(s.get("updated_at") or default_updated)),
+                "started_at": _normalize_timestamp(str(s.get("started_at") or "")),
+                "elapsed_ms": int(s.get("elapsed_ms") or 0),
+                "step_index": -1,
+                "steps_count": int(s.get("steps") or 0),
+                "tool_calls_count": int(s.get("tool_calls_count") or 0),
+                "active_tool": active_tool,
+                "active_tool_summary": active_tool_summary,
+                "latest_focus": latest_focus,
+                "latest_output": latest_output,
+                "last_error": "",
+                "usage": usage,
+                "has_transcript": bool(s.get("recent_events") or latest_output),
+            }
+            if src == "cli":
+                item["adapter"] = adapter
+                item["adapter_label"] = adapter_label
+            result.append(item)
     result.sort(key=lambda item: item.get("update_time") or "", reverse=True)
     return result
 
@@ -782,29 +830,52 @@ def get_dsh_subagent_detail(
     subagent_id: str,
     telemetry_dir: Path | None = None,
 ) -> dict[str, Any]:
-    target_sid = subagent_id[4:] if subagent_id.startswith("dsh:") else subagent_id
+    if subagent_id.startswith("cli:"):
+        expected_source: str | None = "cli"
+        target_sid = subagent_id[4:]
+    elif subagent_id.startswith("dsh:"):
+        expected_source = "dsh"
+        target_sid = subagent_id[4:]
+    else:
+        expected_source = None
+        target_sid = subagent_id
+
     for payload in _iter_live_dsh_payloads(telemetry_dir=telemetry_dir, prune_dead=False):
         default_model = str(payload.get("model") or "").strip()
         default_effort = str(payload.get("reasoning_effort") or "").strip()
         default_updated = str(payload.get("updated_at") or "").strip()
+        default_adapter = str(payload.get("adapter") or "").strip()
+        default_adapter_label = str(payload.get("adapter_label") or "").strip()
         for s in payload.get("sessions") or []:
             if not isinstance(s, dict):
                 continue
             if str(s.get("session_id") or "").strip() != target_sid:
                 continue
+            src = _resolve_session_source(payload, s)
+            if expected_source is not None and src != expected_source:
+                continue
             status = str(s.get("status") or "").lower()
-            meta = {
-                "id": f"dsh:{target_sid}",
-                "title": str(s.get("role") or "").strip() or f"DeepSeek {target_sid[-8:]}",
+            prefix = "cli" if src == "cli" else "dsh"
+            adapter = str(s.get("adapter") or default_adapter or ("cli" if src == "cli" else "dsh")).strip()
+            adapter_label = str(
+                s.get("adapter_label") or default_adapter_label or (adapter if src == "cli" else "DeepSeek")
+            ).strip()
+            default_title = f"{adapter_label} {target_sid[-8:]}" if src == "cli" else f"DeepSeek {target_sid[-8:]}"
+            meta: dict[str, Any] = {
+                "id": f"{prefix}:{target_sid}",
+                "title": str(s.get("role") or "").strip() or default_title,
                 "run_state": "RUN_STATE_RUNNING" if status == "running" else "RUN_STATE_IDLE",
                 "update_time": _normalize_timestamp(str(s.get("updated_at") or default_updated)),
                 "project_id": "",
                 "transcript_bytes": 0,
-                "source": "dsh",
+                "source": src,
                 "model": str(s.get("model") or default_model).strip(),
                 "reasoning_effort": str(s.get("reasoning_effort") or default_effort).strip(),
                 "cwd": str(s.get("cwd") or "").strip(),
             }
+            if src == "cli":
+                meta["adapter"] = adapter
+                meta["adapter_label"] = adapter_label
             events: list[dict[str, Any]] = []
             for ev in s.get("recent_events") or []:
                 if not isinstance(ev, dict):
@@ -836,15 +907,17 @@ def get_dsh_subagent_detail(
                 "meta": meta,
                 "events": events[-30:],
             }
+    fallback_source = expected_source or "dsh"
+    fallback_prefix = "CLI Agent" if fallback_source == "cli" else "DeepSeek"
     return {
         "meta": {
             "id": subagent_id,
-            "title": f"DeepSeek {target_sid[-8:]}" if target_sid else "DeepSeek Subagent",
+            "title": f"{fallback_prefix} {target_sid[-8:]}" if target_sid else f"{fallback_prefix} Subagent",
             "run_state": "RUN_STATE_IDLE",
             "update_time": "",
             "project_id": "",
             "transcript_bytes": 0,
-            "source": "dsh",
+            "source": fallback_source,
         },
         "events": [],
     }
@@ -854,7 +927,7 @@ def get_subagent_detail(
     subagent_id: str,
     telemetry_dir: Path | None = None,
 ) -> dict[str, Any]:
-    if subagent_id.startswith("dsh:"):
+    if subagent_id.startswith("dsh:") or subagent_id.startswith("cli:"):
         return get_dsh_subagent_detail(subagent_id, telemetry_dir=telemetry_dir)
 
     tpath = get_transcript_path(subagent_id)

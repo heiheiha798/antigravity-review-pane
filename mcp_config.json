@@ -9,6 +9,16 @@
         "DSH_TELEMETRY_DIR": "${PLUGIN_DATA}/dsh-telemetry"
       }
     },
+    "cli-agents": {
+      "command": "bash",
+      "args": ["${PLUGIN_ROOT}/bin/review-pane-agent-mcp"],
+      "env": {
+        "REVIEW_PANE_DATA_DIR": "${PLUGIN_DATA}",
+        "AGENT_TELEMETRY_DIR": "${PLUGIN_DATA}/dsh-telemetry",
+        "DSH_RUNTIME_DIR": "${PLUGIN_DATA}/dsh-runtime",
+        "DSH_TELEMETRY_DIR": "${PLUGIN_DATA}/dsh-telemetry"
+      }
+    },
     "pr-state": {
       "command": "bash",
       "args": ["${PLUGIN_ROOT}/bin/review-pane-pr-mcp"]

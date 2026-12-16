@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+"""Zero-dependency Universal CLI Agent MCP stdio server.
+
+Drives any CLI coding agent declared in `agents.json` (plus user overrides in
+`~/.config/review-pane/agents.json` or `$REVIEW_PANE_AGENTS_CONFIG`) with pure
+Python 3 stdlib:
+- Exposes 5 MCP tools: `agent_list_adapters`, `agent_run`, `agent_spawn`,
+  `agent_wait`, `agent_sessions`.
+- Supports `oneshot_cli` adapters (stdin/arg/flag prompts, flag/subprocess cwd,
+  text/jsonl output) and delegates `dsh_sdk` adapters cleanly to `DshSdkRuntime`.
+- Emits live telemetry (`agent_subagents_<pid>.json`) into the Review Pane
+  telemetry directory with atomic writes and `atexit` cleanup.
+"""
+from __future__ import annotations
+
+import atexit
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from server.agent_registry import (
+    AdapterSpec,
+    build_oneshot_command,
+    get_builtin_agents_config_path,
+    get_user_agents_config_path,
+    load_adapters,
+    parse_jsonl_line,
+    parse_jsonl_output,
+    probe_adapter,
+    resolve_adapter_binary,
+)
+from server.dsh_mcp import DshSdkRuntime
+
+
+MCP_SERVER_INFO = {"name": "review-pane-cli-agents", "version": "1.0.0"}
+_STDERR_TAIL_LIMIT = 2000
+_TELEMETRY_THROTTLE_SEC = 0.2
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _log(msg: str) -> None:
+    sys.stderr.write(f"[agent-mcp] {msg}\n")
+    sys.stderr.flush()
+
+
+def _resolve_default_cwd() -> str:
+    for env_key in ("AGENT_DEFAULT_CWD", "DSH_DEFAULT_CWD"):
+        env_cwd = os.environ.get(env_key, "").strip()
+        if env_cwd:
+            return str(Path(env_cwd).expanduser().resolve())
+    home = Path.home()
+    for name in ("code", "workspace", "projects", "src", "dev"):
+        cand = home / name
+        if cand.is_dir():
+            return str(cand.resolve())
+    return str(home.resolve())
+
+
+def _resolve_telemetry_dir() -> Path:
+    for env_key in ("AGENT_TELEMETRY_DIR", "DSH_TELEMETRY_DIR"):
+        override = os.environ.get(env_key, "").strip()
+        if override:
+            return Path(override).expanduser().resolve()
+    data_dir = os.environ.get("REVIEW_PANE_DATA_DIR", "").strip()
+    if data_dir:
+        return (Path(data_dir).expanduser() / "dsh-telemetry").resolve()
+    app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    base = Path(app_data).expanduser() if app_data else (Path.home() / ".gemini" / "antigravity")
+    return (base / "plugin_data" / "review-pane" / "dsh-telemetry").resolve()
+
+
+def _derive_role(role: Any, prompt: Any, adapter_label: str) -> str:
+    if isinstance(role, str) and role.strip():
+        return role.strip()[:80]
+    if isinstance(prompt, str) and prompt.strip():
+        first_line = prompt.strip().splitlines()[0].lstrip("#*` \t").strip()
+        if first_line:
+            return first_line[:72]
+    return adapter_label or "CLI Agent"
+
+
+def _terminate_process_tree(proc: subprocess.Popen[Any] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=0.5)
+        return
+    except Exception:
+        pass
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=1.0)
+    except Exception:
+        pass
+
+
+class AgentRuntime:
+    """Thread-safe universal runtime managing `oneshot_cli` sessions and delegated `dsh_sdk`."""
+
+    def __init__(
+        self,
+        *,
+        builtin_config_path: Path | str | None = None,
+        user_config_path: Path | str | None = None,
+        telemetry_dir: Path | str | None = None,
+        default_cwd: str | None = None,
+        dsh_runtime_dir: Path | str | None = None,
+        dsh_home: Path | str | None = None,
+        register_atexit: bool = False,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._telemetry_lock = threading.Lock()
+        self._builtin_config = Path(builtin_config_path) if builtin_config_path is not None else None
+        self._user_config = Path(user_config_path) if user_config_path is not None else None
+        self._telemetry_dir = (
+            Path(telemetry_dir).expanduser().resolve() if telemetry_dir is not None else _resolve_telemetry_dir()
+        )
+        self._telemetry_file = self._telemetry_dir / f"agent_subagents_{os.getpid()}.json"
+        self._default_cwd = default_cwd or _resolve_default_cwd()
+        self._dsh_runtime_dir = Path(dsh_runtime_dir) if dsh_runtime_dir is not None else None
+        self._dsh_home = Path(dsh_home) if dsh_home is not None else None
+
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._dsh_session_adapters: dict[str, tuple[str, str]] = {}
+        self._dsh_runtime: DshSdkRuntime | None = None
+        self._shutting_down = False
+        self._last_flush_mono = 0.0
+
+        if register_atexit:
+            atexit.register(self.shutdown)
+
+    @property
+    def telemetry_file(self) -> Path:
+        return self._telemetry_file
+
+    def _get_adapters(self) -> dict[str, AdapterSpec]:
+        return load_adapters(
+            builtin_path=self._builtin_config,
+            user_path=self._user_config,
+        )
+
+    def _get_dsh_runtime(self) -> DshSdkRuntime:
+        with self._lock:
+            if self._dsh_runtime is None:
+                self._dsh_runtime = DshSdkRuntime(
+                    telemetry_dir=self._telemetry_dir,
+                    dsh_home=self._dsh_home,
+                    runtime_dir=self._dsh_runtime_dir,
+                    default_cwd=self._default_cwd,
+                )
+            return self._dsh_runtime
+
+    def list_adapters(self) -> dict[str, Any]:
+        specs = self._get_adapters()
+        b_path = get_builtin_agents_config_path(self._builtin_config)
+        u_path = get_user_agents_config_path(self._user_config)
+        adapters = [
+            probe_adapter(
+                spec,
+                runtime_dir=self._dsh_runtime_dir,
+                dsh_home=self._dsh_home,
+            )
+            for spec in specs.values()
+        ]
+        return {
+            "builtin_config": str(b_path),
+            "user_config": str(u_path),
+            "user_config_exists": u_path.is_file(),
+            "adapters": adapters,
+        }
+
+    def _flush_telemetry(self, *, cleanup: bool = False, force: bool = True) -> None:
+        try:
+            with self._telemetry_lock:
+                if cleanup:
+                    try:
+                        self._telemetry_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return
+
+                with self._lock:
+                    if self._shutting_down:
+                        return
+                    now_mono = time.monotonic()
+                    if not force and (now_mono - self._last_flush_mono) < _TELEMETRY_THROTTLE_SEC:
+                        return
+                    self._last_flush_mono = now_mono
+
+                    now_ms = int(time.time() * 1000)
+                    now_iso = _utc_now_iso()
+                    sessions_out: list[dict[str, Any]] = []
+                    for s in self._sessions.values():
+                        if s.get("kind") != "oneshot_cli":
+                            continue
+                        is_running = s.get("status") == "running"
+                        elapsed_ms = (
+                            max(0, now_ms - int(s["started_at_ms"]))
+                            if is_running
+                            else int(s.get("elapsed_ms") or 0)
+                        )
+                        sessions_out.append(
+                            {
+                                "session_id": s["session_id"],
+                                "adapter": s["adapter"],
+                                "adapter_label": s["adapter_label"],
+                                "role": s["role"],
+                                "prompt_preview": s["prompt_preview"],
+                                "cwd": s["cwd"],
+                                "status": s["status"],
+                                "model": s["model"],
+                                "reasoning_effort": "",
+                                "steps": int(s.get("steps") or 0),
+                                "active_tool": s.get("active_tool", "") if is_running else "",
+                                "active_tool_summary": s.get("active_tool_summary", "") if is_running else "",
+                                "latest_output": str(s.get("latest_output") or "")[-600:],
+                                "recent_events": list((s.get("recent_events") or [])[-16:]),
+                                "tool_calls_count": len(s.get("tool_calls") or []),
+                                "usage": {
+                                    "inputTokens": 0,
+                                    "outputTokens": 0,
+                                    "cacheReadTokens": 0,
+                                },
+                                "started_at": s["created_at"],
+                                "updated_at": s["updated_at"],
+                                "elapsed_ms": elapsed_ms,
+                            }
+                        )
+
+                    payload = {
+                        "pid": os.getpid(),
+                        "source": "cli",
+                        "updated_at": now_iso,
+                        "sessions": sessions_out,
+                    }
+
+                self._telemetry_dir.mkdir(parents=True, exist_ok=True)
+                tmp = self._telemetry_file.with_name(f"{self._telemetry_file.name}.tmp")
+                tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                os.replace(str(tmp), str(self._telemetry_file))
+        except Exception:
+            # Telemetry failure must never interrupt MCP execution.
+            pass
+
+    def spawn_session(
+        self,
+        *,
+        adapter: str,
+        prompt: str,
+        model: str | None = None,
+        cwd: str | None = None,
+        role: str | None = None,
+        extra_args: list[str] | None = None,
+        timeout_ms: int | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        adapter_id = str(adapter or "").strip()
+        if not adapter_id:
+            raise ValueError("Missing required 'adapter'")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Missing non-empty string 'prompt'")
+
+        specs = self._get_adapters()
+        spec = specs.get(adapter_id)
+        if spec is None:
+            known = ", ".join(specs.keys())
+            raise ValueError(f"Unknown adapter '{adapter_id}'. Available adapters: {known}")
+
+        if extra_args is not None:
+            if not isinstance(extra_args, list):
+                raise ValueError("'extra_args' must be a list of strings")
+            extra_args = [str(a) for a in extra_args]
+
+        eff_timeout_ms = int(timeout_ms) if (timeout_ms is not None and int(timeout_ms) > 0) else spec.timeout_ms
+
+        if spec.kind == "dsh_sdk":
+            return self._spawn_dsh(
+                spec=spec,
+                prompt=prompt,
+                cwd=cwd,
+                role=role,
+                session_id=session_id,
+            )
+
+        return self._spawn_oneshot(
+            spec=spec,
+            prompt=prompt,
+            model=model,
+            cwd=cwd,
+            role=role,
+            extra_args=extra_args,
+            timeout_ms=eff_timeout_ms,
+            session_id=session_id,
+        )
+
+    def _spawn_dsh(
+        self,
+        *,
+        spec: AdapterSpec,
+        prompt: str,
+        cwd: str | None,
+        role: str | None,
+        session_id: str | None,
+    ) -> dict[str, Any]:
+        rt = self._get_dsh_runtime()
+        res = rt.spawn_turn(prompt=prompt, session_id=session_id, cwd=cwd, role=role)
+        sid = str(res["session_id"])
+        with self._lock:
+            self._dsh_session_adapters[sid] = (spec.id, spec.label)
+        return {
+            "session_id": sid,
+            "adapter": spec.id,
+            "adapter_label": spec.label,
+            "model": res.get("model") or spec.default_model,
+            "role": res.get("role") or _derive_role(role, prompt, spec.label),
+            "cwd": res.get("cwd") or self._default_cwd,
+            "status": "running",
+        }
+
+    def _spawn_oneshot(
+        self,
+        *,
+        spec: AdapterSpec,
+        prompt: str,
+        model: str | None,
+        cwd: str | None,
+        role: str | None,
+        extra_args: list[str] | None,
+        timeout_ms: int,
+        session_id: str | None,
+    ) -> dict[str, Any]:
+        resolved_binary = resolve_adapter_binary(spec, runtime_dir=self._dsh_runtime_dir)
+        if not resolved_binary:
+            raise RuntimeError(
+                f"Adapter '{spec.id}' ({spec.label}) executable '{spec.binary}' not found. "
+                f"Install it or configure its path in ~/.config/review-pane/agents.json."
+            )
+
+        if cwd and cwd.strip():
+            target_cwd = str(Path(cwd.strip()).expanduser().resolve())
+            if not os.path.isdir(target_cwd):
+                raise ValueError(f"Working directory does not exist: {target_cwd}")
+        else:
+            target_cwd = self._default_cwd if os.path.isdir(self._default_cwd) else str(Path.home())
+
+        eff_model = (model or "").strip() or spec.default_model
+        cmd, stdin_text = build_oneshot_command(
+            spec,
+            resolved_binary=resolved_binary,
+            prompt=prompt,
+            model=eff_model,
+            cwd=target_cwd,
+            extra_args=extra_args,
+        )
+
+        sid = (session_id or "").strip() or f"{spec.id}-{uuid.uuid4().hex[:12]}"
+        with self._lock:
+            existing = self._sessions.get(sid)
+            if existing is not None and existing.get("status") == "running":
+                raise ValueError(f"Session '{sid}' is already running")
+
+        now_ms = int(time.time() * 1000)
+        now_iso = _utc_now_iso()
+        derived_role = _derive_role(role, prompt, spec.label)
+        prompt_preview = " ".join(prompt.strip().split())[:140]
+
+        env = dict(os.environ)
+        local_bin = str(Path.home() / ".local" / "bin")
+        cur_path = env.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+        if local_bin not in cur_path.split(":"):
+            env["PATH"] = f"{local_bin}:{cur_path}"
+        for k, v in spec.env.items():
+            env[k] = v
+
+        sess: dict[str, Any] = {
+            "session_id": sid,
+            "adapter": spec.id,
+            "adapter_label": spec.label,
+            "kind": "oneshot_cli",
+            "role": derived_role,
+            "prompt_preview": prompt_preview,
+            "cwd": target_cwd,
+            "model": eff_model,
+            "output_format": spec.output_format,
+            "timeout_ms": timeout_ms,
+            "status": "running",
+            "exit_code": None,
+            "elapsed_ms": 0,
+            "text": "",
+            "stderr_tail": "",
+            "tool_calls": [],
+            "steps": 0,
+            "active_tool": "",
+            "active_tool_summary": "",
+            "latest_output": "",
+            "recent_events": [],
+            "started_at_ms": now_ms,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            "done_event": threading.Event(),
+            "proc": None,
+            "timed_out": False,
+        }
+
+        with self._lock:
+            self._sessions[sid] = sess
+
+        self._flush_telemetry(force=True)
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=target_cwd,
+                env=env,
+                stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+            )
+        except Exception as exc:
+            with self._lock:
+                sess["status"] = "error"
+                sess["exit_code"] = -1
+                sess["stderr_tail"] = str(exc)[:_STDERR_TAIL_LIMIT]
+                sess["elapsed_ms"] = max(0, int(time.time() * 1000) - now_ms)
+                sess["updated_at"] = _utc_now_iso()
+                sess["done_event"].set()
+            self._flush_telemetry(force=True)
+            raise RuntimeError(f"Failed to start adapter '{spec.id}': {exc}") from exc
+
+        with self._lock:
+            sess["proc"] = proc
+
+        worker = threading.Thread(
+            target=self._run_oneshot_worker,
+            args=(sess, proc, stdin_text),
+            name=f"agent-worker-{sid[:16]}",
+            daemon=True,
+        )
+        worker.start()
+
+        return {
+            "session_id": sid,
+            "adapter": spec.id,
+            "adapter_label": spec.label,
+            "model": eff_model,
+            "role": derived_role,
+            "cwd": target_cwd,
+            "status": "running",
+        }
+
+    def _run_oneshot_worker(
+        self,
+        sess: dict[str, Any],
+        proc: subprocess.Popen[str],
+        stdin_text: str | None,
+    ) -> None:
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+        output_format = sess["output_format"]
+
+        def _feed_stdin() -> None:
+            if stdin_text is None or proc.stdin is None:
+                return
+            try:
+                proc.stdin.write(stdin_text)
+                proc.stdin.flush()
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+        def _read_stdout() -> None:
+            if proc.stdout is None:
+                return
+            try:
+                for line in proc.stdout:
+                    stdout_chunks.append(line)
+                    self._on_oneshot_stdout_line(sess, line, output_format)
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+
+        def _read_stderr() -> None:
+            if proc.stderr is None:
+                return
+            try:
+                for line in proc.stderr:
+                    stderr_chunks.append(line)
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+
+        t_stdin = threading.Thread(target=_feed_stdin, daemon=True)
+        t_out = threading.Thread(target=_read_stdout, daemon=True)
+        t_err = threading.Thread(target=_read_stderr, daemon=True)
+        t_stdin.start()
+        t_out.start()
+        t_err.start()
+
+        timeout_sec = max(0.05, float(sess["timeout_ms"]) / 1000.0)
+        timed_out = False
+        exit_code: int | None = None
+        try:
+            exit_code = proc.wait(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _terminate_process_tree(proc)
+            exit_code = proc.poll()
+
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        t_stdin.join(timeout=0.5)
+
+        raw_stdout = "".join(stdout_chunks)
+        raw_stderr = "".join(stderr_chunks).strip()
+        if len(raw_stderr) > _STDERR_TAIL_LIMIT:
+            raw_stderr = raw_stderr[-_STDERR_TAIL_LIMIT:]
+
+        if output_format == "jsonl":
+            parsed = parse_jsonl_output(raw_stdout)
+            final_text = parsed["text"]
+            final_tools = parsed["tool_calls"]
+            final_events = parsed["events"]
+        else:
+            final_text = raw_stdout.strip()
+            final_tools = []
+            final_events = []
+
+        now_ms = int(time.time() * 1000)
+        elapsed_ms = max(0, now_ms - int(sess["started_at_ms"]))
+        now_iso = _utc_now_iso()
+
+        with self._lock:
+            if sess.get("timed_out"):
+                timed_out = True
+            if timed_out:
+                status = "timeout"
+            elif exit_code == 0:
+                status = "completed"
+            else:
+                status = "error"
+
+            sess["status"] = status
+            sess["exit_code"] = exit_code
+            sess["elapsed_ms"] = elapsed_ms
+            sess["text"] = final_text
+            sess["stderr_tail"] = raw_stderr
+            sess["active_tool"] = ""
+            sess["active_tool_summary"] = ""
+            if final_text:
+                sess["latest_output"] = final_text[-600:]
+            if final_tools:
+                sess["tool_calls"] = final_tools
+            if final_events:
+                sess["recent_events"] = final_events[-16:]
+            elif final_text:
+                sess["recent_events"] = [
+                    {
+                        "step": max(1, int(sess.get("steps") or 1)),
+                        "time": now_iso,
+                        "kind": "agent",
+                        "tools": [],
+                        "text": final_text[:600],
+                    }
+                ]
+            sess["updated_at"] = now_iso
+            sess["proc"] = None
+
+        self._flush_telemetry(force=True)
+        sess["done_event"].set()
+
+    def _on_oneshot_stdout_line(self, sess: dict[str, Any], line: str, output_format: str) -> None:
+        now_iso = _utc_now_iso()
+        force_flush = False
+        with self._lock:
+            if output_format == "jsonl":
+                parsed = parse_jsonl_line(line)
+                if parsed is None:
+                    return
+                for tc in parsed["tools"]:
+                    sess["steps"] = int(sess.get("steps") or 0) + 1
+                    sess["tool_calls"].append(tc)
+                    sess["active_tool"] = tc["tool"]
+                    sess["active_tool_summary"] = tc["summary"]
+                    sess["recent_events"].append(
+                        {
+                            "step": sess["steps"],
+                            "time": now_iso,
+                            "kind": "tool",
+                            "tools": [tc["tool"]],
+                            "text": f"{tc['tool']}: {tc['summary']}" if tc["summary"] else f"调用工具: {tc['tool']}",
+                        }
+                    )
+                    del sess["recent_events"][:-24]
+                    force_flush = True
+                for txt in parsed["texts"]:
+                    sess["steps"] = int(sess.get("steps") or 0) + 1
+                    sess["active_tool"] = ""
+                    sess["active_tool_summary"] = ""
+                    sess["latest_output"] = txt[-600:]
+                    sess["recent_events"].append(
+                        {
+                            "step": sess["steps"],
+                            "time": now_iso,
+                            "kind": "agent",
+                            "tools": [],
+                            "text": txt[:600],
+                        }
+                    )
+                    del sess["recent_events"][:-24]
+                sess["updated_at"] = now_iso
+            else:
+                stripped = line.rstrip()
+                if not stripped:
+                    return
+                if not sess.get("latest_output"):
+                    force_flush = True
+                if int(sess.get("steps") or 0) == 0:
+                    sess["steps"] = 1
+                prev = str(sess.get("latest_output") or "")
+                combined = f"{prev}\n{stripped}" if prev else stripped
+                sess["latest_output"] = combined[-600:]
+                sess["recent_events"] = [
+                    {
+                        "step": int(sess.get("steps") or 1),
+                        "time": now_iso,
+                        "kind": "agent",
+                        "tools": [],
+                        "text": sess["latest_output"],
+                    }
+                ]
+                sess["updated_at"] = now_iso
+        self._flush_telemetry(force=force_flush)
+
+    def wait_session(self, *, session_id: str, timeout_ms: int | None = None) -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise ValueError("Missing required 'session_id'")
+
+        with self._lock:
+            dsh_meta = self._dsh_session_adapters.get(sid)
+            sess = self._sessions.get(sid)
+
+        if dsh_meta is not None:
+            adapter_id, adapter_label = dsh_meta
+            rt = self._get_dsh_runtime()
+            res = rt.wait_turn(session_id=sid, timeout_ms=timeout_ms)
+            status = str(res.get("status") or "completed")
+            out: dict[str, Any] = {
+                "session_id": str(res.get("session_id") or sid),
+                "adapter": adapter_id,
+                "adapter_label": adapter_label,
+                "model": str(res.get("model") or ""),
+                "status": status,
+                "elapsed_ms": int(res.get("elapsed_ms") or 0),
+                "exit_code": 1 if status == "error" else 0,
+                "text": str(res.get("text") or ""),
+                "stderr_tail": str(res.get("error") or ""),
+            }
+            if res.get("tool_calls"):
+                out["tool_calls"] = res["tool_calls"]
+            if res.get("usage"):
+                out["usage"] = res["usage"]
+            return out
+
+        if sess is None:
+            raise ValueError(f"Unknown session_id '{sid}'. Start one with agent_run or agent_spawn first.")
+
+        wait_sec: float | None = None
+        if timeout_ms is not None and int(timeout_ms) > 0:
+            wait_sec = float(timeout_ms) / 1000.0
+
+        finished = sess["done_event"].wait(timeout=wait_sec)
+        if not finished:
+            with self._lock:
+                sess["timed_out"] = True
+                proc = sess.get("proc")
+            _terminate_process_tree(proc)
+            sess["done_event"].wait(timeout=2.0)
+
+        with self._lock:
+            out = {
+                "session_id": sess["session_id"],
+                "adapter": sess["adapter"],
+                "adapter_label": sess["adapter_label"],
+                "model": sess["model"],
+                "status": sess["status"],
+                "elapsed_ms": int(sess.get("elapsed_ms") or 0),
+                "exit_code": sess.get("exit_code"),
+                "text": str(sess.get("text") or ""),
+                "stderr_tail": str(sess.get("stderr_tail") or ""),
+            }
+            if sess.get("tool_calls"):
+                out["tool_calls"] = list(sess["tool_calls"])
+            return out
+
+    def run_session(
+        self,
+        *,
+        adapter: str,
+        prompt: str,
+        model: str | None = None,
+        cwd: str | None = None,
+        role: str | None = None,
+        extra_args: list[str] | None = None,
+        timeout_ms: int | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        spawned = self.spawn_session(
+            adapter=adapter,
+            prompt=prompt,
+            model=model,
+            cwd=cwd,
+            role=role,
+            extra_args=extra_args,
+            timeout_ms=timeout_ms,
+            session_id=session_id,
+        )
+        # For oneshot_cli, worker already enforces timeout_ms; for dsh_sdk pass timeout_ms to wait.
+        with self._lock:
+            is_dsh = spawned["session_id"] in self._dsh_session_adapters
+        return self.wait_session(
+            session_id=spawned["session_id"],
+            timeout_ms=timeout_ms if is_dsh else None,
+        )
+
+    def list_sessions(self) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        sessions_list: list[dict[str, Any]] = []
+        with self._lock:
+            for s in self._sessions.values():
+                is_running = s.get("status") == "running"
+                elapsed_ms = (
+                    max(0, now_ms - int(s["started_at_ms"]))
+                    if is_running
+                    else int(s.get("elapsed_ms") or 0)
+                )
+                sessions_list.append(
+                    {
+                        "session_id": s["session_id"],
+                        "adapter": s["adapter"],
+                        "adapter_label": s["adapter_label"],
+                        "kind": s["kind"],
+                        "role": s["role"],
+                        "model": s["model"],
+                        "cwd": s["cwd"],
+                        "status": s["status"],
+                        "elapsed_ms": elapsed_ms,
+                        "exit_code": s.get("exit_code"),
+                        "created_at": s["created_at"],
+                        "updated_at": s["updated_at"],
+                        "preview": str(s.get("text") or s.get("latest_output") or "")[:200],
+                    }
+                )
+            dsh_rt = self._dsh_runtime
+            dsh_adapters = dict(self._dsh_session_adapters)
+
+        if dsh_rt is not None:
+            dsh_info = dsh_rt.list_sessions()
+            dsh_model = str(dsh_info.get("model") or "")
+            for ds in dsh_info.get("sessions") or []:
+                dsid = str(ds.get("session_id") or "")
+                aid, alabel = dsh_adapters.get(dsid, ("dsh", "DeepSeek Harness"))
+                last_res = ds.get("last_result") if isinstance(ds.get("last_result"), dict) else {}
+                sessions_list.append(
+                    {
+                        "session_id": dsid,
+                        "adapter": aid,
+                        "adapter_label": alabel,
+                        "kind": "dsh_sdk",
+                        "role": "",
+                        "model": dsh_model,
+                        "cwd": ds.get("cwd") or "",
+                        "status": ds.get("status") or "idle",
+                        "elapsed_ms": int(last_res.get("elapsed_ms") or 0),
+                        "exit_code": 0 if last_res.get("status") != "error" else 1,
+                        "created_at": ds.get("created_at") or "",
+                        "updated_at": ds.get("updated_at") or "",
+                        "preview": str(last_res.get("preview") or ""),
+                    }
+                )
+
+        sessions_list.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
+        return {
+            "default_cwd": self._default_cwd,
+            "telemetry_file": str(self._telemetry_file),
+            "sessions": sessions_list,
+        }
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self._shutting_down:
+                return
+            self._shutting_down = True
+            procs = [s.get("proc") for s in self._sessions.values() if s.get("proc") is not None]
+            dsh_rt = self._dsh_runtime
+
+        for proc in procs:
+            _terminate_process_tree(proc)
+
+        if dsh_rt is not None:
+            try:
+                dsh_rt.shutdown()
+            except Exception:
+                pass
+
+        self._flush_telemetry(cleanup=True)
+
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "agent_list_adapters",
+        "description": (
+            "List all configured CLI agent adapters from built-in agents.json merged with "
+            "user overrides (~/.config/review-pane/agents.json or $REVIEW_PANE_AGENTS_CONFIG), "
+            "including installed status, resolved binary path, default model, and source."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "agent_run",
+        "description": (
+            "Run a configured CLI agent adapter synchronously and return its output, status, "
+            "exit code, elapsed time, and stderr tail."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "adapter": {
+                    "type": "string",
+                    "description": "Adapter ID from agent_list_adapters (e.g. qoderclicn, dsh, claude, codex, gemini).",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Task instruction or prompt for the CLI agent.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model override (overrides adapter default_model).",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional working directory (absolute path).",
+                },
+                "role": {
+                    "type": "string",
+                    "description": "Optional concise 2-6 word role/title shown in Review Pane monitor.",
+                },
+                "extra_args": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional extra CLI arguments passed to the adapter binary.",
+                },
+                "timeout_ms": {
+                    "type": "number",
+                    "description": "Optional timeout in milliseconds (overrides adapter timeout_ms).",
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional session ID (reuses session for dsh; tracks custom ID for oneshot_cli).",
+                },
+            },
+            "required": ["adapter", "prompt"],
+        },
+    },
+    {
+        "name": "agent_spawn",
+        "description": (
+            "Start a configured CLI agent adapter asynchronously in the background. Returns "
+            "session_id immediately so multiple CLI agents can run in parallel; collect each "
+            "result with agent_wait."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "adapter": {
+                    "type": "string",
+                    "description": "Adapter ID from agent_list_adapters.",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Task instruction or prompt for the CLI agent.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model override.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional working directory (absolute path).",
+                },
+                "role": {
+                    "type": "string",
+                    "description": "Optional concise role/title shown in Review Pane monitor.",
+                },
+                "extra_args": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional extra CLI arguments.",
+                },
+                "timeout_ms": {
+                    "type": "number",
+                    "description": "Optional timeout in milliseconds.",
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional explicit session ID.",
+                },
+            },
+            "required": ["adapter", "prompt"],
+        },
+    },
+    {
+        "name": "agent_wait",
+        "description": (
+            "Wait for a spawned CLI agent session (from agent_spawn) to complete and return "
+            "{session_id, adapter, adapter_label, model, status, elapsed_ms, exit_code, text, stderr_tail}."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "The session_id returned by agent_spawn.",
+                },
+                "timeout_ms": {
+                    "type": "number",
+                    "description": "Optional wait timeout in milliseconds.",
+                },
+            },
+            "required": ["session_id"],
+        },
+    },
+    {
+        "name": "agent_sessions",
+        "description": "List active and recent CLI agent sessions across all adapters.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+]
+
+
+def dispatch_tool_call(rt: AgentRuntime, name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Execute an MCP tool call and return `(result_obj, rpc_error_obj)`."""
+    args = arguments if isinstance(arguments, dict) else {}
+    try:
+        if name == "agent_list_adapters":
+            payload = rt.list_adapters()
+        elif name == "agent_run":
+            payload = rt.run_session(
+                adapter=str(args.get("adapter") or ""),
+                prompt=args.get("prompt"),  # type: ignore[arg-type]
+                model=args.get("model"),
+                cwd=args.get("cwd"),
+                role=args.get("role"),
+                extra_args=args.get("extra_args"),
+                timeout_ms=args.get("timeout_ms"),
+                session_id=args.get("session_id"),
+            )
+        elif name == "agent_spawn":
+            payload = rt.spawn_session(
+                adapter=str(args.get("adapter") or ""),
+                prompt=args.get("prompt"),  # type: ignore[arg-type]
+                model=args.get("model"),
+                cwd=args.get("cwd"),
+                role=args.get("role"),
+                extra_args=args.get("extra_args"),
+                timeout_ms=args.get("timeout_ms"),
+                session_id=args.get("session_id"),
+            )
+        elif name == "agent_wait":
+            payload = rt.wait_session(
+                session_id=str(args.get("session_id") or ""),
+                timeout_ms=args.get("timeout_ms"),
+            )
+        elif name == "agent_sessions":
+            payload = rt.list_sessions()
+        else:
+            return None, {"code": -32602, "message": f"Unknown tool: {name}"}
+
+        is_error = isinstance(payload, dict) and payload.get("status") in ("error", "timeout")
+        res: dict[str, Any] = {
+            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+        }
+        if is_error:
+            res["isError"] = True
+        return res, None
+    except Exception as exc:
+        _log(f"tool {name} error: {exc}")
+        return {
+            "isError": True,
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2),
+                }
+            ],
+        }, None
+
+
+def handle_rpc_request(rt: AgentRuntime, msg: dict[str, Any]) -> dict[str, Any] | None:
+    """Synchronous JSON-RPC 2.0 dispatcher for unit tests and single-request usage."""
+    if not isinstance(msg, dict) or "id" not in msg:
+        return None
+    req_id = msg["id"]
+    method = str(msg.get("method") or "")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if method == "initialize":
+        proto = params.get("protocolVersion")
+        protocol_version = proto if isinstance(proto, str) else "2024-11-05"
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": protocol_version,
+                "capabilities": {"tools": {}},
+                "serverInfo": MCP_SERVER_INFO,
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        name = str(params.get("name") or "")
+        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        res, err = dispatch_tool_call(rt, name, args)
+        if err is not None:
+            return {"jsonrpc": "2.0", "id": req_id, "error": err}
+        return {"jsonrpc": "2.0", "id": req_id, "result": res}
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def run_mcp_stdio(runtime: AgentRuntime | None = None) -> int:
+    rt = runtime if runtime is not None else AgentRuntime(register_atexit=True)
+    stdout_lock = threading.Lock()
+
+    def write_mcp(msg: dict[str, Any]) -> None:
+        line = json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with stdout_lock:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    def _run_tool_thread(req_id: Any, params: dict[str, Any]) -> None:
+        name = str(params.get("name") or "")
+        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        res, err = dispatch_tool_call(rt, name, args)
+        if err is not None:
+            write_mcp({"jsonrpc": "2.0", "id": req_id, "error": err})
+        else:
+            write_mcp({"jsonrpc": "2.0", "id": req_id, "result": res})
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        rt.shutdown()
+        raise SystemExit(0)
+
+    try:
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+    except Exception:
+        pass
+
+    try:
+        for raw_line in sys.stdin:
+            text = raw_line.strip()
+            if not text:
+                continue
+            try:
+                msg = json.loads(text)
+            except Exception as exc:
+                _log(f"ignoring malformed JSON line: {exc}")
+                continue
+            if not isinstance(msg, dict) or "id" not in msg:
+                continue
+
+            method = str(msg.get("method") or "")
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            if method == "tools/call":
+                t = threading.Thread(
+                    target=_run_tool_thread,
+                    args=(msg["id"], params),
+                    name="agent-mcp-tool",
+                    daemon=True,
+                )
+                t.start()
+            else:
+                resp = handle_rpc_request(rt, msg)
+                if resp is not None:
+                    write_mcp(resp)
+    finally:
+        rt.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_mcp_stdio())
