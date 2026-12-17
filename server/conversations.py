@@ -397,6 +397,16 @@ def _read_parent_subagent_invocations(parent_id: str) -> dict[str, dict[str, str
     return mapping
 
 
+def subagent_sort_key(item: dict[str, Any]) -> tuple[str, str, str]:
+    """Deterministic alphabetical sort key for running subagents (prevents reorder jitter)."""
+    role = str(item.get("role") or "").strip()
+    return (
+        role.casefold(),
+        role,
+        str(item.get("id") or "").casefold(),
+    )
+
+
 def list_running_child_subagents(
     parent_id: str,
     limit: int = 20,
@@ -487,6 +497,7 @@ def list_running_child_subagents(
                 "has_transcript": tpath.exists(),
             }
         )
+    result.sort(key=subagent_sort_key)
     return result
 
 
@@ -822,7 +833,7 @@ def list_running_dsh_subagents(telemetry_dir: Path | None = None) -> list[dict[s
                 item["adapter"] = adapter
                 item["adapter_label"] = adapter_label
             result.append(item)
-    result.sort(key=lambda item: item.get("update_time") or "", reverse=True)
+    result.sort(key=subagent_sort_key)
     return result
 
 

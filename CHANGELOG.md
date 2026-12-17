@@ -3,6 +3,21 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.6] - 2026-12-17
+
+### New Features
+- **Stable Alphabetical Subagent Ordering**:
+  - Sorted running subagent cards deterministically in case-insensitive alphabetical order by role (with unique ID tie-breaker) instead of `update_time`, preventing cards from jumping and reshuffling during high-concurrency streaming updates.
+
+### Major Infrastructure Changes
+- Added shared `subagent_sort_key()` in `server/conversations.py` and applied it consistently across `list_running_child_subagents()`, `list_running_dsh_subagents()`, and the merged `running_subagents` list in `server/engine.py`.
+
+### Verification
+- Verified `python3 -m unittest discover -s tests -v` (60/60 passing), `npm run build`, `agy plugin validate`, and `scripts/create_release.py --tag v0.1.6 --check-versions --render-only`.
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.5] - 2026-12-17
 
 ### New Features

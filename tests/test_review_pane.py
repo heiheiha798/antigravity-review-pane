@@ -2579,6 +2579,56 @@ class TestSubagentObservability(unittest.TestCase):
             self.assertNotEqual(fp_before, fp_after)
             self.assertEqual(len(fp_after), 1)
 
+    def test_subagents_sorted_alphabetically_stable_across_timestamp_updates(self) -> None:
+        from server import conversations
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            telem_file = tdir / f"agent_subagents_{os.getpid()}.json"
+            telem_file.write_text(
+                json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "source": "cli",
+                        "adapter": "qoderclicn",
+                        "updated_at": now_iso,
+                        "sessions": [
+                            {
+                                "session_id": "s-z",
+                                "role": "W2C Finisher",
+                                "status": "running",
+                                "updated_at": "2026-12-17T10:00:30Z",
+                            },
+                            {
+                                "session_id": "s-a2",
+                                "role": "W2A Reviewer",
+                                "status": "running",
+                                "updated_at": "2026-12-17T10:00:05Z",
+                            },
+                            {
+                                "session_id": "s-a1",
+                                "role": "W2A Reviewer",
+                                "status": "running",
+                                "updated_at": "2026-12-17T10:00:20Z",
+                            },
+                            {
+                                "session_id": "s-b",
+                                "role": "w2b coder",
+                                "status": "running",
+                                "updated_at": "2026-12-17T10:00:10Z",
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            running = conversations.list_running_dsh_subagents(telemetry_dir=tdir)
+            self.assertEqual(
+                [x["id"] for x in running],
+                ["cli:s-a1", "cli:s-a2", "cli:s-b", "cli:s-z"],
+            )
+
 
 class _MockLocalGPUManager(LocalGPUManager):
     """Test double that simulates nvidia-smi and holder child processes without touching real GPUs."""

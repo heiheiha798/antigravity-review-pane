@@ -25,6 +25,7 @@ from server.conversations import (
     list_running_child_subagents,
     list_running_dsh_subagents,
     list_sessions,
+    subagent_sort_key,
 )
 from server.dsh_setup import DSH_SETUP_MANAGER
 from server.git_info import (
@@ -175,8 +176,7 @@ def build_local_snapshot(
     dsh_subagents = list_running_dsh_subagents()
     running_subagents = sorted(
         [*agy_subagents, *dsh_subagents],
-        key=lambda s: s.get("update_time") or "",
-        reverse=True,
+        key=subagent_sort_key,
     )
     git_data = get_git_status(active_repo) if active_repo else {"ok": False, "files": [], "recent_commits": []}
     live_colab = get_live_colab_sessions(
