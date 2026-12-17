@@ -473,6 +473,11 @@ class TestColabKeepalive(unittest.TestCase):
                 self.assertEqual(state["sessions"]["colab-l4"]["last_status"], "skipped_recent")
                 self.assertEqual(state["sessions"]["colab-l4"]["ping_count"], 0)
 
+    def test_default_keepalive_interval_is_4_minutes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ka = ColabKeepaliveManager(config_dir=Path(td), tick_sec=0.05)
+            self.assertEqual(ka.get_state()["interval_sec"], 240)
+
     def test_no_active_sessions_does_not_spawn_colab(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td)
@@ -3616,6 +3621,204 @@ class TestDshSetupAndMCP(unittest.TestCase):
                     proc.stdout.close()
                 if proc.stderr:
                     proc.stderr.close()
+
+
+class TestColabSetup(unittest.TestCase):
+    def test_detect_colab_status_and_metadata_version(self) -> None:
+        from server.colab_setup import detect_colab_status
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime_dir = root / "colab-runtime"
+            cfg_dir = root / "cfg"
+            fake_home = root / "home"
+            fake_home.mkdir(parents=True, exist_ok=True)
+
+            with (
+                mock.patch.dict(os.environ, {"COLAB_CLI_BIN": "", "PATH": "/nonexistent-empty-bin"}),
+                mock.patch("server.colab_setup.shutil.which", return_value=None),
+            ):
+                st0 = detect_colab_status(runtime_dir=runtime_dir, config_dir=cfg_dir, home_dir=fake_home)
+                self.assertFalse(st0["installed"])
+                self.assertFalse(st0["ready"])
+                self.assertEqual(st0["colab_bin"], "")
+
+                # Create fake venv layout with dist-info METADATA + bin/colab
+                venv_bin = runtime_dir / "venv" / "bin"
+                venv_bin.mkdir(parents=True, exist_ok=True)
+                meta_dir = (
+                    runtime_dir
+                    / "venv"
+                    / "lib"
+                    / "python3.12"
+                    / "site-packages"
+                    / "google_colab_cli-0.8.1.dist-info"
+                )
+                meta_dir.mkdir(parents=True, exist_ok=True)
+                (meta_dir / "METADATA").write_text("Name: google-colab-cli\nVersion: 0.8.1\n", encoding="utf-8")
+                colab_exe = venv_bin / "colab"
+                colab_exe.write_text("#!/usr/bin/env bash\necho 'colab 0.8.1'\n", encoding="utf-8")
+                os.chmod(colab_exe, 0o755)
+
+                st1 = detect_colab_status(runtime_dir=runtime_dir, config_dir=cfg_dir, home_dir=fake_home)
+                self.assertTrue(st1["installed"])
+                self.assertTrue(st1["ready"])
+                self.assertEqual(st1["colab_bin"], str(colab_exe))
+                self.assertEqual(st1["colab_version"], "0.8.1")
+
+    def test_setup_colab_script_with_mock_uv_and_idempotency(self) -> None:
+        from server.colab_setup import DEFAULT_SETUP_SCRIPT
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            runtime_dir = root / "colab-runtime"
+            mock_bin = root / "mock-bin"
+            fake_home.mkdir(parents=True, exist_ok=True)
+            mock_bin.mkdir(parents=True, exist_ok=True)
+
+            # Mock uv that simulates `uv venv` and `uv pip install google-colab-cli`
+            mock_uv = mock_bin / "uv"
+            mock_uv.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "if [ \"${1:-}\" = \"--version\" ]; then echo 'uv 0.9.0'; exit 0; fi\n"
+                "if [ \"${1:-}\" = \"venv\" ]; then\n"
+                "  venv_dir=\"${@: -1}\"\n"
+                "  mkdir -p \"$venv_dir/bin\"\n"
+                "  printf '#!/usr/bin/env bash\\necho Python 3.12.3\\n' > \"$venv_dir/bin/python\"\n"
+                "  chmod +x \"$venv_dir/bin/python\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [ \"${1:-}\" = \"pip\" ] && [ \"${2:-}\" = \"install\" ]; then\n"
+                "  py=\"\"\n"
+                "  while [ $# -gt 0 ]; do\n"
+                "    if [ \"$1\" = \"--python\" ]; then py=\"$2\"; shift 2; continue; fi\n"
+                "    shift\n"
+                "  done\n"
+                "  vbin=\"$(dirname \"$py\")\"\n"
+                "  cat > \"$vbin/colab\" <<'EOF'\n"
+                "#!/usr/bin/env bash\n"
+                "if [ \"${1:-}\" = \"version\" ]; then echo '0.8.1'; exit 0; fi\n"
+                "echo 'Usage: colab [OPTIONS] COMMAND'\n"
+                "EOF\n"
+                "  chmod +x \"$vbin/colab\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_uv, 0o755)
+
+            env = {
+                "PATH": f"{mock_bin}:/usr/bin:/bin",
+                "HOME": str(fake_home),
+                "COLAB_RUNTIME_DIR": str(runtime_dir),
+                "UV_BIN": str(mock_uv),
+            }
+            # 1) Fresh install
+            p1 = subprocess.run(
+                ["bash", str(DEFAULT_SETUP_SCRIPT)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+            self.assertIn("[step] 安装 google-colab-cli", p1.stdout)
+            self.assertIn("[step] 安装完成", p1.stdout)
+            self.assertTrue((runtime_dir / "bin" / "colab").exists())
+            self.assertTrue((fake_home / ".local" / "bin" / "colab").exists())
+
+            # 2) Second run without --force reuses existing colab idempotently
+            p2 = subprocess.run(
+                ["bash", str(DEFAULT_SETUP_SCRIPT)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+            self.assertIn("Using existing colab CLI:", p2.stdout)
+
+    def test_colab_setup_manager_background_install_and_http_endpoints(self) -> None:
+        import urllib.request
+
+        from server.colab_setup import ColabSetupManager
+        from server.sidecar_http import create_sidecar_server
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime_dir = root / "colab-runtime"
+            cfg_dir = root / "cfg"
+            fake_home = root / "home"
+            fake_home.mkdir(parents=True, exist_ok=True)
+            mock_script = root / "mock-setup-colab.sh"
+            mock_script.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "echo '[step] 检测 uv / Python (>=3.12) 运行时'\n"
+                "mkdir -p \"$COLAB_RUNTIME_DIR/bin\"\n"
+                "cat > \"$COLAB_RUNTIME_DIR/bin/colab\" <<'EOF'\n"
+                "#!/usr/bin/env bash\n"
+                "if [ \"${1:-}\" = \"version\" ]; then echo 'google-colab-cli 0.8.1'; exit 0; fi\n"
+                "echo 'Supported: T4, L4, A100.'\n"
+                "EOF\n"
+                "chmod +x \"$COLAB_RUNTIME_DIR/bin/colab\"\n"
+                "echo '[step] 安装完成'\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_script, 0o755)
+
+            installed_cb_called = threading.Event()
+            mgr = ColabSetupManager(
+                setup_script=mock_script,
+                runtime_dir=runtime_dir,
+                config_dir=cfg_dir,
+                home_dir=fake_home,
+                on_installed=installed_cb_called.set,
+            )
+            httpd = create_sidecar_server(port=0, colab_manager=mgr)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/colab/install",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req, timeout=5) as resp:
+                    start_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(start_body["ok"])
+
+                deadline = time.monotonic() + 8.0
+                final_state = None
+                while time.monotonic() < deadline:
+                    with opener.open(f"http://127.0.0.1:{port}/api/colab/status?refresh=1", timeout=5) as resp:
+                        body = json.loads(resp.read().decode("utf-8"))
+                    st = body["state"]
+                    if st["install_state"] in ("succeeded", "failed"):
+                        final_state = st
+                        break
+                    time.sleep(0.05)
+
+                self.assertIsNotNone(final_state)
+                self.assertEqual(final_state["install_state"], "succeeded", final_state)
+                self.assertTrue(final_state["installed"])
+                self.assertTrue(final_state["ready"])
+                self.assertEqual(final_state["colab_version"], "0.8.1")
+                self.assertTrue(installed_cb_called.is_set())
+
+                dismissed = mgr.dismiss_banner()
+                self.assertEqual(dismissed["install_state"], "idle")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

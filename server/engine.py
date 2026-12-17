@@ -9,7 +9,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 from server.agent_registry import load_adapters, probe_adapter
-from server.colab_info import COLAB_KEEPALIVE, COLAB_POLLER, get_live_colab_sessions, stop_colab_session
+from server.colab_info import (
+    COLAB_KEEPALIVE,
+    COLAB_POLLER,
+    get_live_colab_sessions,
+    invalidate_colab_cli_options_cache,
+    stop_colab_session,
+)
+from server.colab_setup import COLAB_SETUP_MANAGER
 from server.conversations import (
     dsh_telemetry_fingerprint,
     get_session_meta,
@@ -53,6 +60,7 @@ _DATA_DIR = os.environ.get(
 STORE = ReviewStateStore(_DATA_DIR)
 TAILER = TranscriptTailer()
 PR_STATE_TRACKER = PRStateTracker(store=STORE)
+COLAB_SETUP_MANAGER.set_on_installed(invalidate_colab_cli_options_cache)
 _LAST_INGESTED_GH_TS: dict[str, str] = {}
 _PERF_LOCK = threading.Lock()
 _PERF_LOG_PATH = STORE.data_dir / "rpc_perf.log"
@@ -176,6 +184,7 @@ def build_local_snapshot(
     )
     local_gpu = LOCAL_GPU_MANAGER.get_state()
     dsh_setup = DSH_SETUP_MANAGER.get_state()
+    colab_setup = COLAB_SETUP_MANAGER.get_state()
     try:
         cli_adapters = [probe_adapter(spec) for spec in load_adapters().values()]
     except Exception:
@@ -212,6 +221,7 @@ def build_local_snapshot(
         },
         "local_gpu": local_gpu,
         "dsh_setup": dsh_setup,
+        "colab_setup": colab_setup,
         "cli_adapters": cli_adapters,
         "colab_live": live_colab,
         "colab_poller": COLAB_POLLER.get_state(),
@@ -354,6 +364,17 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
             (snap.get("dsh_setup") or {}).get("install_error"),
             len((snap.get("dsh_setup") or {}).get("install_log") or []),
             (snap.get("dsh_setup") or {}).get("updated_at"),
+        ),
+        "colab_setup": (
+            (snap.get("colab_setup") or {}).get("installed"),
+            (snap.get("colab_setup") or {}).get("colab_bin"),
+            (snap.get("colab_setup") or {}).get("colab_version"),
+            (snap.get("colab_setup") or {}).get("install_state"),
+            (snap.get("colab_setup") or {}).get("install_step"),
+            (snap.get("colab_setup") or {}).get("install_message"),
+            (snap.get("colab_setup") or {}).get("install_error"),
+            len((snap.get("colab_setup") or {}).get("install_log") or []),
+            (snap.get("colab_setup") or {}).get("updated_at"),
         ),
         "cli_adapters": [
             (
@@ -565,6 +586,7 @@ class BackgroundSnapshotEngine:
             snap["ui_hash"] = get_ui_hash()
             snap["local_gpu"] = LOCAL_GPU_MANAGER.get_state()
             snap["dsh_setup"] = DSH_SETUP_MANAGER.get_state()
+            snap["colab_setup"] = COLAB_SETUP_MANAGER.get_state()
             snap["colab_live"] = get_live_colab_sessions(
                 blocking_cli_probe=False,
                 on_cli_ready=self.trigger_refresh,
@@ -638,6 +660,8 @@ def _action_poll(args: dict[str, Any]) -> bytes:
     if args.get("force"):
         LOCAL_GPU_MANAGER.invalidate_cache()
         DSH_SETUP_MANAGER.invalidate_cache()
+        COLAB_SETUP_MANAGER.invalidate_cache()
+        invalidate_colab_cli_options_cache()
         return ENGINE.invalidate_and_refresh_now_bytes(session_id=sid, repo_path=repo, tail_mb=tail_mb)
     return ENGINE.get_instant_bytes(
         session_id=sid,
@@ -823,6 +847,28 @@ def _action_dsh_setup_dismiss(args: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "state": st}
 
 
+def _action_colab_setup_status(args: dict[str, Any]) -> dict[str, Any]:
+    force = bool(args.get("force", True))
+    if force:
+        invalidate_colab_cli_options_cache()
+    st = COLAB_SETUP_MANAGER.get_state(force=force)
+    if force:
+        ENGINE.trigger_refresh()
+    return {"ok": True, "state": st}
+
+
+def _action_colab_setup_install(args: dict[str, Any]) -> dict[str, Any]:
+    return COLAB_SETUP_MANAGER.start_install(
+        force=bool(args.get("force", False)),
+        on_change=ENGINE.trigger_refresh,
+    )
+
+
+def _action_colab_setup_dismiss(args: dict[str, Any]) -> dict[str, Any]:
+    st = COLAB_SETUP_MANAGER.dismiss_banner(on_change=ENGINE.trigger_refresh)
+    return {"ok": True, "state": st}
+
+
 ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
     "poll_local_state": _action_poll,
     "get_github_data": _action_github,
@@ -847,6 +893,9 @@ ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
     "dsh_setup_status": _action_dsh_setup_status,
     "dsh_setup_install": _action_dsh_setup_install,
     "dsh_setup_dismiss": _action_dsh_setup_dismiss,
+    "colab_setup_status": _action_colab_setup_status,
+    "colab_setup_install": _action_colab_setup_install,
+    "colab_setup_dismiss": _action_colab_setup_dismiss,
     "mark_reviewed": _action_mark_reviewed,
     "clear_watermark": _action_clear_watermark,
     "save_preferences": _action_save_prefs,

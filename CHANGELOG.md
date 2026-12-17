@@ -3,6 +3,25 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-17
+
+### New Features
+- **One-Click Google Colab CLI Setup (`bin/setup-colab` + Sidecar UI)**:
+  - Bundled an idempotent installer script (`bin/setup-colab`) that installs `google-colab-cli` into an isolated Python `>=3.12` virtual environment inside the plugin runtime directory (preferring `uv`, falling back to system Python `>=3.12` or portable `uv`, without requiring `sudo`) and exposes convenience symlinks at `~/.local/bin/colab`.
+  - Added **一键安装 Colab CLI** / **Colab CLI 已就绪** controls, real-time step & log banner, runtime path/version inspector, re-detect (`检测`), and force reinstall (`重装`) directly inside the **Colab** tab, plus an inline install button inside the missing-CLI warning banner.
+
+### Major Infrastructure Changes
+- **Colab Setup Manager & HTTP/Engine Wiring (`server/colab_setup.py`)**:
+  - Added thread-safe `ColabSetupManager` with fast venv `METADATA` version probing, background installation worker, live `[step]` progress streaming, and automatic `colab_info` CLI options cache invalidation upon install completion so `--gpu` candidates and `--high-mem` populate immediately.
+  - Exposed `GET /api/colab/status`, `POST /api/colab/install`, and Engine actions `colab_setup_status`, `colab_setup_install`, `colab_setup_dismiss`, with `colab_setup` tracked in snapshot fingerprints.
+  - Extended `resolve_colab_bin()` in `server/colab_info.py` to auto-discover binaries installed in `$COLAB_RUNTIME_DIR`.
+
+### Verification
+- Verified `python3 -m unittest discover -s tests -v` (55/55 passing), clean `npm run build` (`dist/sidecar.html`), `agy plugin validate`, `scripts/create_release.py --tag v0.1.3 --check-versions --render-only`, and live end-to-end execution of `bin/setup-colab` installing `google-colab-cli 0.8.1` with live GPU candidate discovery (`T4`, `L4`, `G4`, `H100`, `A100`).
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.2] - 2026-12-15
 
 ### New Features

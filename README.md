@@ -37,7 +37,7 @@
 | **PR 与 Issue** | 基于 `gh` CLI 并行拉取远端 PR（含 `statusCheckRollup` 检查明细）、Issue 与 GitHub Actions 记录；三栏默认隐藏 `merged` / `closed` / `success` / `cancelled` 及**已合并或已更新 PR 的过期失败 CI**，支持顶部一键 **`显示全部`**。 |
 | **任务与子 Agent** | 合并为单一「仅看活跃」视图，精确追踪并行后台命令、AGY 子 Agent、DeepSeek Harness（`dsh`）与通用 CLI Agent（`qoderclicn` 等），不展示已完成/已取消的历史噪音。 |
 | **代码变更** | 展示工作区未提交变更并支持一键在 IDE 侧边栏打开文件；**近期提交**支持一级展开（完整提交说明 + 文件列表）与二级展开（单文件高亮 Unified Diff）。 |
-| **Colab** | 仅展示 `~/.config/colab-cli/sessions.json` 中的实时活跃实例，活跃卡片提供独立 **`停止实例`** 按钮；内置 **1 分钟限频 GPU 轮询申请任务**（`COLAB_CLI_ASSIGN_RETRIES=0`），GPU 候选型号与 `--high-mem` 参数直接透传自 `colab new --help`。 |
+| **Colab** | 支持侧边栏**一键安装 Google Colab CLI**（内置 `bin/setup-colab`，隔离虚拟环境免 sudo）；实时展示 `~/.config/colab-cli/sessions.json` 活跃实例及空闲/占用状态，提供独立 **`停止实例`** 与 **自动保活（默认每 4 分钟）**；内置 **1 分钟限频 GPU 轮询申请任务**（`COLAB_CLI_ASSIGN_RETRIES=0`），GPU 候选型号与 `--high-mem` 参数直接透传自 `colab new --help`。 |
 
 ## 性能与架构
 
@@ -65,7 +65,8 @@ ln -sfn "$(pwd)" ~/.gemini/config/plugins/review-pane
 | 变量 | 说明 | 默认值 |
 | :--- | :--- | :--- |
 | `REVIEW_PANE_WORKSPACE_ROOT` | 扫描 Git 仓库的工作区根目录（支持 `:` 分隔多个路径） | 自动探测 `~/code`、`~/workspace`、`~/projects`、`~/src`、`~/dev` |
-| `COLAB_CLI_BIN` | 指定 `colab` CLI 可执行文件路径 | 自动探测 `PATH` 与 `~/.local/bin/colab` |
+| `COLAB_CLI_BIN` | 指定 `colab` CLI 可执行文件路径 | 自动探测插件运行时目录、`PATH` 与 `~/.local/bin/colab` |
+| `COLAB_RUNTIME_DIR` | 一键安装 `google-colab-cli` 的隔离运行时目录 | `~/.gemini/antigravity/plugin_data/review-pane/colab-runtime` |
 | `COLAB_CLI_CONFIG_DIR` | `colab-cli` 配置目录 | `~/.config/colab-cli` |
 | `REVIEW_PANE_AGENTS_CONFIG` | 自定义 CLI Agent 适配器覆盖/扩展 JSON 路径 | `~/.config/review-pane/agents.json` |
 

@@ -52,6 +52,8 @@ interface AppState {
   localGpuRefreshing: boolean;
   dshInstallSubmitting: boolean;
   dshInfoExpanded: boolean;
+  colabInstallSubmitting: boolean;
+  colabInfoExpanded: boolean;
   cliAdaptersExpanded: boolean;
   pollInFlight: boolean;
   lastRevision: number | null;
@@ -91,6 +93,8 @@ const state: AppState = {
   localGpuRefreshing: false,
   dshInstallSubmitting: false,
   dshInfoExpanded: false,
+  colabInstallSubmitting: false,
+  colabInfoExpanded: false,
   cliAdaptersExpanded: false,
   pollInFlight: false,
   lastRevision: null,
@@ -2305,6 +2309,104 @@ function renderColabTab(): string {
   const gpuCandidates: string[] = cliOpts.gpu_candidates || [];
   const poller = snap.colab_poller || { status: 'idle', logs: [] };
   const isPolling = poller.status === 'running';
+  const colabSetup: any = snap.colab_setup || null;
+  const colabInstalling =
+    state.colabInstallSubmitting || colabSetup?.install_state === 'running';
+
+  let colabHeaderBtn = '';
+  if (colabSetup) {
+    if (colabInstalling) {
+      colabHeaderBtn = `<button class="btn btn-sm btn-primary-soft" disabled>安装 Colab CLI 中...</button>`;
+    } else if (!colabSetup.installed) {
+      colabHeaderBtn = `<button class="btn btn-sm btn-primary-soft" data-action="colab-install" title="一键安装 google-colab-cli（隔离虚拟环境 + 软链至 ~/.local/bin/colab）">一键安装 Colab CLI</button>`;
+    } else {
+      colabHeaderBtn = `<button class="btn btn-sm" data-action="colab-toggle-info" title="查看 Google Colab CLI 运行时状态与重装入口">${state.colabInfoExpanded ? '收起 CLI' : 'Colab CLI 已就绪'}</button>`;
+    }
+  }
+
+  let colabSetupPanelHtml = '';
+  if (colabSetup) {
+    const istate = colabSetup.install_state || 'idle';
+    const logs: string[] = Array.isArray(colabSetup.install_log) ? colabSetup.install_log : [];
+    const logBlock = logs.length
+      ? `<div class="code-block dsh-install-log">${esc(logs.slice(-10).join('\n'))}</div>`
+      : '';
+    if (istate === 'running' || state.colabInstallSubmitting) {
+      colabSetupPanelHtml = `
+        <div class="card card-warn">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">正在安装 Google Colab CLI</div>
+              <div class="card-meta">
+                <span class="pill pill-warn">安装中</span>
+                <span>${esc(colabSetup.install_step || colabSetup.install_message || '准备环境...')}</span>
+              </div>
+            </div>
+          </div>
+          ${logBlock}
+        </div>
+      `;
+    } else if (istate === 'succeeded') {
+      colabSetupPanelHtml = `
+        <div class="card card-ok">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">Google Colab CLI 已就绪</div>
+              <div class="card-meta">
+                <span class="pill pill-ok">已安装</span>
+                ${colabSetup.colab_version ? `<span class="pill pill-muted">colab ${esc(colabSetup.colab_version)}</span>` : ''}
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm" data-action="colab-dismiss">关闭</button>
+            </div>
+          </div>
+          <div class="card-meta">已完成 <code>google-colab-cli</code> 安装。首次使用请在终端运行 <code>colab usage</code>（或 <code>colab sessions</code>）完成 Google OAuth2 登录，或使用 <code>--auth adc</code>。</div>
+          ${colabSetup.colab_bin ? `<div class="card-meta">路径：<code>${esc(colabSetup.colab_bin)}</code></div>` : ''}
+          ${logBlock}
+        </div>
+      `;
+    } else if (istate === 'failed') {
+      colabSetupPanelHtml = `
+        <div class="card card-err">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">Google Colab CLI 安装失败</div>
+              <div class="card-meta">
+                <span class="pill pill-err">失败</span>
+                <span>${esc(colabSetup.install_error || colabSetup.install_message || '未知错误')}</span>
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm btn-primary-soft" data-action="colab-install">重试</button>
+              <button class="btn btn-sm" data-action="colab-dismiss">关闭</button>
+            </div>
+          </div>
+          ${logBlock}
+        </div>
+      `;
+    } else if (state.colabInfoExpanded) {
+      colabSetupPanelHtml = `
+        <div class="card card-info">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">Google Colab CLI 运行时</div>
+              <div class="card-meta">
+                <span class="pill pill-ok">已就绪</span>
+                ${colabSetup.colab_version ? `<span class="pill pill-muted">colab ${esc(colabSetup.colab_version)}</span>` : ''}
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm" data-action="colab-refresh">检测</button>
+              <button class="btn btn-sm" data-action="colab-install" data-force="1">重装</button>
+            </div>
+          </div>
+          ${colabSetup.colab_bin ? `<div class="card-meta">路径：<code>${esc(colabSetup.colab_bin)}</code></div>` : ''}
+          <div class="card-meta">首次使用可在终端执行 <code>colab usage</code> 完成 Google OAuth2 登录；重装将更新独立虚拟环境中的 <code>google-colab-cli</code>。</div>
+        </div>
+      `;
+    }
+  }
   const keepalive = snap.colab_keepalive || {
     enabled: false,
     interval_sec: 240,
@@ -2477,7 +2579,18 @@ function renderColabTab(): string {
         </div>
       </div>
 
-      ${!cliOpts.available && cliOpts.error ? `<div class="banner-warn">${esc(cliOpts.error)}</div>` : ''}
+      ${
+        !cliOpts.available && cliOpts.error
+          ? `<div class="banner-warn banner-warn-row">
+              <span>${esc(cliOpts.error)}</span>
+              ${
+                colabSetup && !colabSetup.installed && !colabInstalling
+                  ? `<button class="btn btn-sm btn-primary-soft" data-action="colab-install">一键安装 Colab CLI</button>`
+                  : ''
+              }
+            </div>`
+          : ''
+      }
 
       <div class="colab-form-grid">
         <label class="input-wrap" title="候选型号透传自 colab new --help">
@@ -2519,7 +2632,11 @@ function renderColabTab(): string {
   return `
     ${localGpuHtml}
     <hr class="gpu-section-divider" />
-    <div class="section-head"><span class="section-title">Colab</span></div>
+    <div class="section-head">
+      <span class="section-title">Colab</span>
+      ${colabHeaderBtn ? `<div class="section-actions">${colabHeaderBtn}</div>` : ''}
+    </div>
+    ${colabSetupPanelHtml}
     ${keepaliveHtml}
     <div class="section-head"><span class="section-title">Colab 实例（${liveSessions.length}）</span></div>
     ${colabSummaryHtml}
@@ -2995,6 +3112,39 @@ function setupListeners(): void {
       try {
         await callTool('dsh_setup_status', { force: true });
         showToast('已重新检测 DeepSeek Harness 状态');
+      } finally {
+        await pollLocal(true);
+      }
+    } else if (action === 'colab-install') {
+      if (state.colabInstallSubmitting) return;
+      const force = el.dataset.force === '1';
+      state.colabInstallSubmitting = true;
+      renderMain();
+      showToast(force ? '已开始后台重装 Google Colab CLI...' : '已开始后台安装 Google Colab CLI...');
+      try {
+        const res = await callTool('colab_setup_install', { force });
+        if (!res?.ok) {
+          showToast(`启动安装失败：${res?.error || '未知错误'}`, true);
+        }
+      } catch (err: any) {
+        showToast(`启动安装失败：${err?.message || err}`, true);
+      } finally {
+        state.colabInstallSubmitting = false;
+        await pollLocal(true);
+      }
+    } else if (action === 'colab-dismiss') {
+      try {
+        await callTool('colab_setup_dismiss', {});
+      } finally {
+        await pollLocal(true);
+      }
+    } else if (action === 'colab-toggle-info') {
+      state.colabInfoExpanded = !state.colabInfoExpanded;
+      renderMain();
+    } else if (action === 'colab-refresh') {
+      try {
+        await callTool('colab_setup_status', { force: true });
+        showToast('已重新检测 Google Colab CLI 状态');
       } finally {
         await pollLocal(true);
       }

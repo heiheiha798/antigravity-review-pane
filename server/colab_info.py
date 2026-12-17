@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+from server.colab_setup import get_colab_runtime_dir
+
 COLAB_CONFIG_DIR = Path(
     os.environ.get("COLAB_CLI_CONFIG_DIR", str(Path.home() / ".config" / "colab-cli"))
 ).expanduser()
@@ -40,17 +42,27 @@ _CLI_OPTS_CACHE: tuple[str, int, dict[str, Any]] | None = None
 _CLI_OPTS_WARMING = False
 
 
+def invalidate_colab_cli_options_cache() -> None:
+    global _CLI_OPTS_CACHE
+    with _CLI_OPTS_LOCK:
+        _CLI_OPTS_CACHE = None
+
+
 def resolve_colab_bin() -> str | None:
     explicit = os.environ.get("COLAB_CLI_BIN", "").strip()
     if explicit:
         p = Path(explicit).expanduser()
-        if p.is_file():
+        if p.is_file() and os.access(str(p), os.X_OK):
             return str(p)
+    rdir = get_colab_runtime_dir()
+    for runtime_cand in (rdir / "bin" / "colab", rdir / "venv" / "bin" / "colab"):
+        if runtime_cand.is_file() and os.access(str(runtime_cand), os.X_OK):
+            return str(runtime_cand)
     found = shutil.which("colab")
     if found:
         return found
     for cand in _DEFAULT_COLAB_CANDIDATES:
-        if cand.is_file():
+        if cand.is_file() and os.access(str(cand), os.X_OK):
             return str(cand)
     return None
 

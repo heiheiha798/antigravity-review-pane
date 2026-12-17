@@ -910,6 +910,14 @@ select option {
   font-size: 12px;
 }
 
+.banner-warn-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 /* Colab Poller Form */
 .colab-form-grid {
   display: flex;

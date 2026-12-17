@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Google Colab CLI (google-colab-cli) idempotent installer for Antigravity Review Pane.
+# Installs google-colab-cli into an isolated Python >=3.12 virtualenv inside the plugin
+# runtime directory (preferring uv, falling back to system Python >=3.12 or portable uv)
+# and exposes convenience symlinks without requiring sudo.
+
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ $SOURCE != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+ROOT_DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+
+FORCE=0
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=1 ;;
+    -h|--help)
+      echo "Usage: $(basename "$0") [--force]"
+      exit 0
+      ;;
+  esac
+done
+
+APP_DATA_DIR="${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity}"
+REVIEW_PANE_DATA_DIR="${REVIEW_PANE_DATA_DIR:-$APP_DATA_DIR/plugin_data/review-pane}"
+COLAB_RUNTIME_DIR="${COLAB_RUNTIME_DIR:-$REVIEW_PANE_DATA_DIR/colab-runtime}"
+COLAB_VENV_DIR="${COLAB_VENV_DIR:-$COLAB_RUNTIME_DIR/venv}"
+COLAB_CLI_PKG="${COLAB_CLI_PKG:-google-colab-cli}"
+
+step() {
+  echo "[step] $*"
+}
+
+download_file() {
+  local url="$1"
+  local dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 --connect-timeout 15 "$url" -o "$dest"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$dest" "$url"
+  else
+    echo "Error: neither curl nor wget is available to download $url" >&2
+    return 1
+  fi
+}
+
+colab_is_working() {
+  local cbin="$1"
+  [ -x "$cbin" ] || return 1
+  "$cbin" version >/dev/null 2>&1 || "$cbin" --help >/dev/null 2>&1
+}
+
+find_existing_colab() {
+  local cand
+  for cand in \
+    "${COLAB_CLI_BIN:-}" \
+    "$COLAB_RUNTIME_DIR/bin/colab" \
+    "$COLAB_VENV_DIR/bin/colab" \
+    "$HOME/.local/bin/colab" \
+    "$HOME/.local/colab-cli-venv/bin/colab" \
+    "$(command -v colab 2>/dev/null || true)"; do
+    [ -n "$cand" ] || continue
+    if colab_is_working "$cand"; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_uv() {
+  local cand
+  for cand in \
+    "${UV_BIN:-}" \
+    "$COLAB_RUNTIME_DIR/uv/uv" \
+    "$HOME/.local/bin/uv" \
+    "$HOME/.cargo/bin/uv" \
+    "$(command -v uv 2>/dev/null || true)"; do
+    [ -n "$cand" ] && [ -x "$cand" ] && echo "$cand" && return 0
+  done
+  return 1
+}
+
+python_is_supported() {
+  local pbin="$1"
+  [ -x "$pbin" ] || return 1
+  "$pbin" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1
+}
+
+find_supported_python() {
+  local cand
+  for cand in \
+    "${COLAB_PYTHON_BIN:-}" \
+    "$(command -v python3.13 2>/dev/null || true)" \
+    "$(command -v python3.12 2>/dev/null || true)" \
+    "/usr/bin/python3" \
+    "$(command -v python3 2>/dev/null || true)"; do
+    [ -n "$cand" ] || continue
+    if python_is_supported "$cand"; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+install_portable_uv() {
+  local installer_url="${COLAB_UV_INSTALLER_URL:-https://astral.sh/uv/install.sh}"
+  local tmp_dir installer_script
+  mkdir -p "$COLAB_RUNTIME_DIR/uv"
+  tmp_dir="$(mktemp -d "${COLAB_RUNTIME_DIR}/.uv-dl.XXXXXX")"
+  trap 'rm -rf "$tmp_dir"' RETURN
+  installer_script="${tmp_dir}/install-uv.sh"
+
+  step "安装便携版 uv 运行时"
+  echo "Downloading ${installer_url} ..."
+  download_file "$installer_url" "$installer_script"
+  UV_UNMANAGED_INSTALL="$COLAB_RUNTIME_DIR/uv" UV_NO_MODIFY_PATH=1 sh "$installer_script"
+  if [ ! -x "$COLAB_RUNTIME_DIR/uv/uv" ]; then
+    echo "Error: portable uv installer finished but binary not found at $COLAB_RUNTIME_DIR/uv/uv" >&2
+    return 1
+  fi
+  echo "Installed portable uv $("$COLAB_RUNTIME_DIR/uv/uv" --version 2>/dev/null || true) to $COLAB_RUNTIME_DIR/uv"
+}
+
+step "检测现有 colab CLI"
+EXISTING_COLAB=""
+if [ "$FORCE" -eq 0 ]; then
+  EXISTING_COLAB="$(find_existing_colab || true)"
+fi
+
+if [ -n "$EXISTING_COLAB" ]; then
+  echo "Using existing colab CLI: ${EXISTING_COLAB}"
+  INSTALLED_COLAB="$EXISTING_COLAB"
+else
+  step "检测 uv / Python (>=3.12) 运行时"
+  UV_EXEC="$(find_uv || true)"
+  PY_EXEC=""
+  if [ -z "$UV_EXEC" ]; then
+    PY_EXEC="$(find_supported_python || true)"
+  fi
+
+  if [ -z "$UV_EXEC" ] && [ -z "$PY_EXEC" ]; then
+    install_portable_uv
+    UV_EXEC="$COLAB_RUNTIME_DIR/uv/uv"
+  fi
+
+  mkdir -p "$COLAB_RUNTIME_DIR" "$COLAB_RUNTIME_DIR/bin"
+
+  if [ -n "$UV_EXEC" ]; then
+    echo "Using uv: ${UV_EXEC} ($("$UV_EXEC" --version 2>/dev/null || true))"
+    step "创建 Python >=3.12 隔离虚拟环境 (uv)"
+    if [ "$FORCE" -eq 1 ] || [ ! -x "$COLAB_VENV_DIR/bin/python" ]; then
+      UV_NO_PROGRESS=1 NO_COLOR=1 "$UV_EXEC" venv --clear --python ">=3.12" "$COLAB_VENV_DIR"
+    fi
+    step "安装 ${COLAB_CLI_PKG}"
+    UV_NO_PROGRESS=1 NO_COLOR=1 "$UV_EXEC" pip install --python "$COLAB_VENV_DIR/bin/python" --upgrade "$COLAB_CLI_PKG"
+  else
+    echo "Using Python: ${PY_EXEC} ($("$PY_EXEC" --version 2>&1 || true))"
+    step "创建 Python >=3.12 隔离虚拟环境"
+    if [ "$FORCE" -eq 1 ] && [ -d "$COLAB_VENV_DIR" ]; then
+      rm -rf "$COLAB_VENV_DIR"
+    fi
+    if [ ! -x "$COLAB_VENV_DIR/bin/python" ]; then
+      "$PY_EXEC" -m venv "$COLAB_VENV_DIR"
+    fi
+    step "安装 ${COLAB_CLI_PKG}"
+    "$COLAB_VENV_DIR/bin/python" -m pip install --upgrade --no-input "$COLAB_CLI_PKG"
+  fi
+
+  INSTALLED_COLAB="${COLAB_VENV_DIR}/bin/colab"
+  if [ ! -x "$INSTALLED_COLAB" ]; then
+    echo "Error: ${COLAB_CLI_PKG} installed but binary not found at ${INSTALLED_COLAB}" >&2
+    exit 1
+  fi
+fi
+
+mkdir -p "$COLAB_RUNTIME_DIR/bin"
+if [ "$(readlink -f "$INSTALLED_COLAB" 2>/dev/null || echo "$INSTALLED_COLAB")" != "$(readlink -f "$COLAB_RUNTIME_DIR/bin/colab" 2>/dev/null || echo "")" ]; then
+  ln -sfn "$INSTALLED_COLAB" "$COLAB_RUNTIME_DIR/bin/colab"
+fi
+
+# Convenience symlink in ~/.local/bin if not already occupied by another working binary.
+mkdir -p "$HOME/.local/bin"
+if [ ! -e "$HOME/.local/bin/colab" ]; then
+  ln -sfn "$COLAB_RUNTIME_DIR/bin/colab" "$HOME/.local/bin/colab"
+fi
+
+step "验证 colab CLI 可用性"
+COLAB_VER="$("$INSTALLED_COLAB" version 2>/dev/null || true)"
+if [ -n "$COLAB_VER" ]; then
+  echo "Verified colab CLI: ${COLAB_VER}"
+else
+  "$INSTALLED_COLAB" --help >/dev/null
+  echo "Verified colab CLI at ${INSTALLED_COLAB}"
+fi
+
+step "安装完成"
+echo "Google Colab CLI is ready at: ${INSTALLED_COLAB}"
+echo "Next step: run 'colab usage' (or 'colab sessions') in a terminal once to complete Google OAuth2 login, or configure gcloud ADC (--auth adc)."
