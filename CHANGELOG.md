@@ -3,6 +3,23 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-12-17
+
+### New Features
+- **OS-Level Process-Tree Background Task Liveness (`server/proc_tasks.py`)**:
+  - Replaced fragile stdout string-matching task liveness heuristics with kernel-verified Linux `/proc` process-tree inspection: reads structured `ANTIGRAVITY_SOURCE_METADATA` (`tool.toolCall.name == "run_command"`) strictly from live non-zombie descendants of `language_server`, eliminating ghost tasks caused by command stdout (such as `=== STILL RUNNING ===`) and transcript tail truncation.
+
+### Major Infrastructure Changes
+- **Authoritative `/proc` Probe + Structured Transcript Fallback**:
+  - Wired `probe_live_run_command_tasks()` and `proc_tasks_fingerprint()` into `server/engine.py` snapshot builds, hot-cache invalidation, snapshot fingerprints, and disk-cache hydration.
+  - Upgraded `server/transcript.py` fallback (`_ingest_generic` / `_ingest_system_message`) to prefer structured JSON `status` (`RUNNING`/`DONE`/`CANCELED`/`ERROR`) and `exit_code` fields and inspect only the system-message envelope before `Command output:`.
+
+### Verification
+- Verified `python3 -m unittest discover -s tests -v` (59/59 passing, including `TestProcTasks` and structured transcript regression tests), `agy plugin validate`, `scripts/create_release.py --tag v0.1.5 --check-versions --render-only`, and live Sidecar verification on an active multi-task session.
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.4] - 2026-12-17
 
 ### New Features

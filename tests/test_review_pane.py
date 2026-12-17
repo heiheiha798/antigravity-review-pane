@@ -170,6 +170,303 @@ class TestTranscriptTailer(unittest.TestCase):
             snap = TranscriptTailer().poll("sess", tpath)
             self.assertEqual(snap["running_tasks"], [])
 
+    def test_system_message_stdout_still_running_does_not_keep_finished_task_running(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tpath = Path(td) / "transcript.jsonl"
+            self._write_lines(
+                tpath,
+                [
+                    {
+                        "step_index": 40,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-17T09:18:30Z",
+                        "content": "",
+                        "tool_calls": [
+                            {"name": "run_command", "args": {"CommandLine": '"python3 watcher.py"', "toolSummary": '"1Hz watcher"'}},
+                            {"name": "run_command", "args": {"CommandLine": '"python3 long_job.py --on-failed retry"', "toolSummary": '"Long job"'}},
+                            {"name": "run_command", "args": {"CommandLine": '"sleep 999"', "toolSummary": '"Cancel job"'}},
+                        ],
+                    },
+                    {
+                        "step_index": 41,
+                        "type": "GENERIC",
+                        "created_at": "2026-12-17T09:18:31Z",
+                        "content": "Created At: 2026-12-17T09:18:30Z\nTool is running as a background task with task id: sess/task-41\n",
+                    },
+                    {
+                        "step_index": 42,
+                        "type": "GENERIC",
+                        "created_at": "2026-12-17T09:18:31Z",
+                        "content": "Created At: 2026-12-17T09:18:30Z\nTool is running as a background task with task id: sess/task-42\n",
+                    },
+                    {
+                        "step_index": 43,
+                        "type": "GENERIC",
+                        "created_at": "2026-12-17T09:18:31Z",
+                        "content": "Created At: 2026-12-17T09:18:30Z\nTool is running as a background task with task id: sess/task-43\n",
+                    },
+                    {
+                        "step_index": 44,
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": "2026-12-17T09:20:14Z",
+                        "content": (
+                            "[Message] timestamp=2026-12-17T09:20:14Z sender=sess/task-41 "
+                            "priority=MESSAGE_PRIORITY_HIGH content=Task id \"sess/task-41\" finished with result:\n"
+                            "Duration: 1m40s\n"
+                            "Command exited with code 0.\n\n"
+                            "Command output:\n"
+                            "=== COMPLETED ===\n"
+                            "worker-a\n"
+                            "=== STILL RUNNING ===\n"
+                            "worker-b\n"
+                        ),
+                    },
+                    {
+                        "step_index": 45,
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": "2026-12-17T09:20:20Z",
+                        "content": (
+                            "[Message] timestamp=2026-12-17T09:20:20Z sender=sess/task-42 "
+                            "priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 110s: "
+                            "python3 long_job.py --on-failed retry\n"
+                        ),
+                    },
+                    {
+                        "step_index": 46,
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": "2026-12-17T09:20:22Z",
+                        "content": (
+                            "[Message] timestamp=2026-12-17T09:20:22Z sender=sess/task-43 "
+                            "priority=MESSAGE_PRIORITY_LOW content=Task id \"sess/task-43\" was canceled with result:\n"
+                            "Tool execution was canceled\n"
+                        ),
+                    },
+                ],
+            )
+            snap = TranscriptTailer().poll("sess", tpath)
+            self.assertEqual([t["task_id"] for t in snap["running_tasks"]], ["task-42"])
+
+    def test_generic_structured_status_and_exit_code_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tpath = Path(td) / "transcript.jsonl"
+            self._write_lines(
+                tpath,
+                [
+                    {
+                        "step_index": 50,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-17T09:21:00Z",
+                        "content": "",
+                        "tool_calls": [
+                            {"name": "run_command", "args": {"CommandLine": '"echo ok"', "toolSummary": '"Done cmd"'}},
+                            {"name": "run_command", "args": {"CommandLine": '"sleep 10"', "toolSummary": '"Running cmd"'}},
+                            {"name": "run_command", "args": {"CommandLine": '"abort"', "toolSummary": '"Canceled cmd"'}},
+                        ],
+                    },
+                    {
+                        "step_index": 51,
+                        "type": "GENERIC",
+                        "status": "DONE",
+                        "exit_code": 0,
+                        "created_at": "2026-12-17T09:21:01Z",
+                        "content": "Tool is running as a background task with task id: sess/task-999\n",
+                    },
+                    {
+                        "step_index": 52,
+                        "type": "GENERIC",
+                        "status": "RUNNING",
+                        "created_at": "2026-12-17T09:21:01Z",
+                        "content": "Background job launched\n",
+                    },
+                    {
+                        "step_index": 53,
+                        "type": "GENERIC",
+                        "status": "CANCELED",
+                        "created_at": "2026-12-17T09:21:01Z",
+                        "content": "arbitrary text\n",
+                    },
+                ],
+            )
+            snap = TranscriptTailer().poll("sess", tpath)
+            self.assertEqual([t["task_id"] for t in snap["running_tasks"]], ["task-52"])
+
+
+class TestProcTasks(unittest.TestCase):
+    @staticmethod
+    def _make_stat(pid: int, comm: str, state: str, ppid: int, start_ticks: int = 1000) -> str:
+        # 20 fields after ')': state(0), ppid(1), pgrp(2), ..., starttime(19)
+        fields = [state, str(ppid), str(pid), "0"] + ["0"] * 15 + [str(start_ticks)]
+        return f"{pid} ({comm}) " + " ".join(fields) + "\n"
+
+    def _add_proc(
+        self,
+        proc_root: Path,
+        pid: int,
+        comm: str,
+        state: str,
+        ppid: int,
+        env: dict[str, str] | None = None,
+        start_ticks: int = 1000,
+    ) -> None:
+        pdir = proc_root / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "stat").write_text(self._make_stat(pid, comm, state, ppid, start_ticks), encoding="ascii")
+        raw_env = b"\x00".join(f"{k}={v}".encode("utf-8") for k, v in (env or {}).items()) + b"\x00"
+        (pdir / "environ").write_bytes(raw_env)
+
+    def test_proc_tree_authoritative_liveness_filtering_and_dedup(self) -> None:
+        from server.proc_tasks import probe_live_run_command_tasks
+
+        with tempfile.TemporaryDirectory() as td:
+            proc_root = Path(td) / "proc"
+            proc_root.mkdir()
+            (proc_root / "stat").write_text("btime 1765900000\n", encoding="ascii")
+
+            # Live Antigravity language_server
+            self._add_proc(proc_root, 100, "language_server", "S", 1, start_ticks=100)
+
+            meta_a = json.dumps(
+                {
+                    "tool": {
+                        "conversationId": "sess-a",
+                        "stepIndex": 10165,
+                        "toolCall": {
+                            "id": "call_1",
+                            "name": "run_command",
+                            "argumentsJson": json.dumps(
+                                {
+                                    "CommandLine": "python3 watcher.py",
+                                    "toolSummary": "1Hz watcher",
+                                    "IsDaemon": False,
+                                }
+                            ),
+                        },
+                    }
+                }
+            )
+            # Root shell (PID 200) + child python worker (PID 201) -> dedup to PID 200
+            self._add_proc(
+                proc_root,
+                200,
+                "bash",
+                "S",
+                100,
+                env={"ANTIGRAVITY_CONVERSATION_ID": "sess-a", "ANTIGRAVITY_SOURCE_METADATA": meta_a},
+                start_ticks=500,
+            )
+            self._add_proc(
+                proc_root,
+                201,
+                "python3",
+                "S",
+                200,
+                env={"ANTIGRAVITY_CONVERSATION_ID": "sess-a", "ANTIGRAVITY_SOURCE_METADATA": meta_a},
+                start_ticks=520,
+            )
+
+            # Live task in a different conversation (sess-b) -> excluded when querying sess-a
+            meta_b = json.dumps(
+                {
+                    "tool": {
+                        "conversationId": "sess-b",
+                        "stepIndex": 99,
+                        "toolCall": {
+                            "id": "call_2",
+                            "name": "run_command",
+                            "argumentsJson": json.dumps({"CommandLine": "pytest", "toolSummary": "Other session"}),
+                        },
+                    }
+                }
+            )
+            self._add_proc(
+                proc_root,
+                202,
+                "bash",
+                "S",
+                100,
+                env={"ANTIGRAVITY_CONVERSATION_ID": "sess-b", "ANTIGRAVITY_SOURCE_METADATA": meta_b},
+                start_ticks=600,
+            )
+
+            # Sidecar process under language_server -> excluded (not run_command)
+            meta_sidecar = json.dumps({"sidecar": {"sidecarId": "review-pane/panel"}})
+            self._add_proc(
+                proc_root,
+                203,
+                "python3",
+                "S",
+                100,
+                env={"ANTIGRAVITY_SOURCE_METADATA": meta_sidecar},
+                start_ticks=400,
+            )
+
+            # Zombie run_command process -> excluded
+            meta_z = json.dumps(
+                {
+                    "tool": {
+                        "conversationId": "sess-a",
+                        "stepIndex": 10100,
+                        "toolCall": {
+                            "id": "call_z",
+                            "name": "run_command",
+                            "argumentsJson": json.dumps({"CommandLine": "done", "toolSummary": "Zombie"}),
+                        },
+                    }
+                }
+            )
+            self._add_proc(
+                proc_root,
+                204,
+                "bash",
+                "Z",
+                100,
+                env={"ANTIGRAVITY_CONVERSATION_ID": "sess-a", "ANTIGRAVITY_SOURCE_METADATA": meta_z},
+                start_ticks=450,
+            )
+
+            # Orphaned daemon reparented to PID 1 -> excluded (not descendant of language_server)
+            meta_orphan = json.dumps(
+                {
+                    "tool": {
+                        "conversationId": "sess-a",
+                        "stepIndex": 9999,
+                        "toolCall": {
+                            "id": "call_orphan",
+                            "name": "run_command",
+                            "argumentsJson": json.dumps({"CommandLine": "nohup bg &", "toolSummary": "Orphan"}),
+                        },
+                    }
+                }
+            )
+            self._add_proc(
+                proc_root,
+                205,
+                "python3",
+                "S",
+                1,
+                env={"ANTIGRAVITY_CONVERSATION_ID": "sess-a", "ANTIGRAVITY_SOURCE_METADATA": meta_orphan},
+                start_ticks=460,
+            )
+
+            ok_a, tasks_a = probe_live_run_command_tasks("sess-a", proc_root=proc_root, uid=os.getuid())
+            self.assertTrue(ok_a)
+            self.assertEqual(len(tasks_a), 1)
+            self.assertEqual(tasks_a[0]["task_id"], "task-10165")
+            self.assertEqual(tasks_a[0]["pid"], 200)
+            self.assertEqual(tasks_a[0]["summary"], "1Hz watcher")
+            self.assertEqual(tasks_a[0]["liveness_source"], "proc")
+
+            ok_b, tasks_b = probe_live_run_command_tasks("sess-b", proc_root=proc_root, uid=os.getuid())
+            self.assertTrue(ok_b)
+            self.assertEqual([t["task_id"] for t in tasks_b], ["task-99"])
+
+            # Empty /proc with no language_server -> authoritative=False (triggers fallback)
+            empty_proc = Path(td) / "empty_proc"
+            empty_proc.mkdir()
+            ok_empty, tasks_empty = probe_live_run_command_tasks("sess-a", proc_root=empty_proc, uid=os.getuid())
+            self.assertFalse(ok_empty)
+            self.assertEqual(tasks_empty, [])
+
 
 class TestGitHubSupersededRuns(unittest.TestCase):
     def test_superseded_merged_pr_and_updated_sha_and_newer_run(self) -> None:

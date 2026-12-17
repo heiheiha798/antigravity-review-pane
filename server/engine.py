@@ -37,6 +37,7 @@ from server.git_info import (
 from server.github_info import get_cached_github_data, get_github_data
 from server.local_gpu import LOCAL_GPU_MANAGER
 from server.pr_state import PRStateTracker
+from server.proc_tasks import probe_live_run_command_tasks, proc_tasks_fingerprint
 from server.state import ReviewStateStore
 from server.transcript import TranscriptTailer
 
@@ -194,9 +195,16 @@ def build_local_snapshot(
         _feed_pr_state_from_github(gh_cached)
     watermark = STORE.get_watermark(active_sid) if active_sid else None
 
+    proc_authoritative, proc_tasks = (
+        probe_live_run_command_tasks(session_id=active_sid)
+        if active_sid
+        else (False, [])
+    )
+    running_tasks = proc_tasks if proc_authoritative else transcript_data["running_tasks"]
+
     wm_step = watermark["last_reviewed_step"] if watermark else -1
     unread_running = sum(
-        1 for t in transcript_data.get("running_tasks", []) if t.get("step_index", 0) > wm_step
+        1 for t in running_tasks if t.get("step_index", 0) > wm_step
     )
 
     return {
@@ -216,7 +224,7 @@ def build_local_snapshot(
             "latest_agent_message": transcript_data.get("latest_agent_message", ""),
             "latest_agent_message_step": transcript_data.get("latest_agent_message_step", -1),
             "latest_agent_message_time": transcript_data.get("latest_agent_message_time", ""),
-            "running_tasks": transcript_data["running_tasks"],
+            "running_tasks": running_tasks,
             "inferred_repos": transcript_data["inferred_repos"],
         },
         "local_gpu": local_gpu,
@@ -232,7 +240,7 @@ def build_local_snapshot(
         "git": git_data,
         "watermark": watermark,
         "counts": {
-            "running_tasks": len(transcript_data["running_tasks"]),
+            "running_tasks": len(running_tasks),
             "running_subagents": len(running_subagents),
             "unread_timeline": unread_running,
             "dirty_files": git_data.get("dirty_count", 0) if git_data.get("ok") else 0,
@@ -333,6 +341,10 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
         "gh": (snap.get("github_cached") or {}).get("fetched_at"),
         "wm": snap.get("watermark"),
         "counts": snap.get("counts"),
+        "tasks": [
+            (t.get("id"), t.get("task_id"), t.get("pid"), t.get("status"), t.get("step_index"))
+            for t in ((snap.get("transcript") or {}).get("running_tasks") or [])
+        ],
         "subs": [
             (
                 s.get("id"),
@@ -401,10 +413,19 @@ class BackgroundSnapshotEngine:
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._active_targets: dict[tuple[str, str, int], float] = {("", "", 6): time.monotonic()}
-        # key -> (snap_dict, rev, fingerprint, preencoded_json_bytes, unchanged_json_bytes, transcript_mtime_ns, dsh_fp)
+        # key -> (snap_dict, rev, fingerprint, preencoded_json_bytes, unchanged_json_bytes, transcript_mtime_ns, dsh_fp, proc_fp)
         self._hot: dict[
             tuple[str, str, int],
-            tuple[dict[str, Any], int, str, bytes, bytes, int, tuple[tuple[str, int, int], ...]],
+            tuple[
+                dict[str, Any],
+                int,
+                str,
+                bytes,
+                bytes,
+                int,
+                tuple[tuple[str, int, int], ...],
+                tuple[tuple[str, int, int], ...],
+            ],
         ] = {}
         self._rev_counter = 0
         self._gh_inflight: set[str] = set()
@@ -456,6 +477,7 @@ class BackgroundSnapshotEngine:
         resolved_sid = snap.get("active_session_id") or ""
         _, t_mtime_ns = self._transcript_stat(resolved_sid)
         dsh_fp = dsh_telemetry_fingerprint()
+        proc_fp = proc_tasks_fingerprint(resolved_sid) if resolved_sid else ()
         changed = False
         with self._lock:
             prev = self._hot.get(key)
@@ -471,7 +493,7 @@ class BackgroundSnapshotEngine:
                 snap["revision"] = rev
                 encoded = json.dumps(snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 unchanged_bytes = f'{{"unchanged":true,"revision":{rev}}}'.encode("ascii")
-            entry = (snap, rev, fp, encoded, unchanged_bytes, t_mtime_ns, dsh_fp)
+            entry = (snap, rev, fp, encoded, unchanged_bytes, t_mtime_ns, dsh_fp, proc_fp)
             self._hot[key] = entry
             resolved_repo = snap.get("active_repo_path") or ""
             for alias in (
@@ -547,11 +569,14 @@ class BackgroundSnapshotEngine:
             hot = self._hot.get(key)
 
         if hot is not None:
-            snap, rev, _, encoded, unchanged_bytes, cached_mtime_ns, cached_dsh_fp = hot
-            # Instant stat check (~0.005ms): if transcript.jsonl or DSH telemetry was written on disk,
-            # perform an immediate sub-millisecond incremental refresh instead of waiting for _loop().
+            snap, rev, _, encoded, unchanged_bytes, cached_mtime_ns, cached_dsh_fp, cached_proc_fp = hot
+            # Instant stat check (~0.005ms): if transcript.jsonl, DSH telemetry, or live /proc
+            # tasks changed, perform an immediate incremental refresh instead of waiting for _loop().
             active_sid = snap.get("active_session_id") or key[0]
             needs_refresh = dsh_telemetry_fingerprint() != cached_dsh_fp
+            if not needs_refresh and active_sid:
+                if proc_tasks_fingerprint(active_sid) != cached_proc_fp:
+                    needs_refresh = True
             if not needs_refresh and active_sid:
                 cur_size, cur_mtime_ns = self._transcript_stat(active_sid)
                 cached_size = (snap.get("transcript") or {}).get("file_size", 0)
@@ -602,6 +627,14 @@ class BackgroundSnapshotEngine:
             snap["counts"]["idle_local_gpus"] = snap["local_gpu"].get("idle_count", 0)
             if sid:
                 snap["watermark"] = STORE.get_watermark(sid)
+                proc_ok, proc_tasks = probe_live_run_command_tasks(session_id=sid)
+                if proc_ok and isinstance(snap.get("transcript"), dict):
+                    snap["transcript"]["running_tasks"] = proc_tasks
+                    snap["counts"]["running_tasks"] = len(proc_tasks)
+                    wm_step = (snap["watermark"] or {}).get("last_reviewed_step", -1)
+                    snap["counts"]["unread_timeline"] = sum(
+                        1 for t in proc_tasks if t.get("step_index", 0) > wm_step
+                    )
             repo = snap.get("active_repo_path") or ""
             if repo:
                 gh_cached, gh_stale = get_cached_github_data(repo, store=STORE)

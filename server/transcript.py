@@ -407,14 +407,35 @@ class TranscriptTailer:
         if not target_task:
             return
 
-        # Inspect only the tool response header before "Command output:" so quoted stdout
-        # text can never be misclassified as a background task launch.
+        # Prefer structured JSON status/exit_code fields when present on GENERIC entries;
+        # fall back to response header (strictly before "Command output:") for minimal fixtures.
+        entry_status = str(obj.get("status") or "").strip().upper()
+        raw_exit_code = obj.get("exit_code")
+        has_structured_exit = isinstance(raw_exit_code, int) and not isinstance(raw_exit_code, bool)
+
         header_part = content.split("Command output:", 1)[0][:600]
         bg_m = _BG_TASK_HEADER_RE.search(header_part)
         exit_m = _EXIT_CODE_HEADER_RE.search(header_part) or _EXIT_CODE_RE.search(header_part)
         low_hdr = header_part.lower()
 
-        if exit_m:
+        if entry_status == "CANCELED":
+            target_task["status"] = "cancelled"
+            target_task["updated_at"] = ts
+        elif entry_status == "RUNNING":
+            target_task["task_id"] = bg_m.group(1) if bg_m else f"task-{step}"
+            target_task["status"] = "running"
+            target_task["updated_at"] = ts
+        elif has_structured_exit or entry_status in ("DONE", "ERROR"):
+            if has_structured_exit:
+                code = int(raw_exit_code)
+            elif exit_m:
+                code = int(exit_m.group(1))
+            else:
+                code = 0 if entry_status == "DONE" else 1
+            target_task["exit_code"] = code
+            target_task["updated_at"] = ts
+            target_task["status"] = "done" if (entry_status != "ERROR" and code == 0) else "failed"
+        elif exit_m:
             code = int(exit_m.group(1))
             target_task["exit_code"] = code
             target_task["updated_at"] = ts
@@ -445,13 +466,19 @@ class TranscriptTailer:
                 continue
             tid = tm.group(1)
             matched = next((t for t in state.tasks.values() if t.get("task_id") == tid), None)
-            low_blk = blk.lower()
-            if "still running" in low_blk:
+            # Only inspect the system-message envelope before "Command output:" so arbitrary
+            # stdout text (e.g., "=== STILL RUNNING ===" or "failed") can never override task state.
+            header_part = blk.split("Command output:", 1)[0]
+            content_m = re.search(r"\bcontent=([^\r\n]+)", header_part)
+            first_line = content_m.group(1).strip().lower() if content_m else header_part[:240].lower()
+            low_hdr = header_part[:600].lower()
+
+            if "still running" in first_line:
                 if matched:
                     matched["status"] = "running"
                     matched["updated_at"] = ts
                 else:
-                    cmd_m = re.search(r"still running after \d+s:\s*(.*)", blk)
+                    cmd_m = re.search(r"still running after \d+s:\s*(.*)", header_part)
                     summary = cmd_m.group(1)[:100] if cmd_m else f"Background {tid}"
                     cat = _classify_command(summary, summary)
                     state.tasks[tid] = {
@@ -467,14 +494,17 @@ class TranscriptTailer:
                         "exit_code": None,
                         "task_id": tid,
                     }
-            elif "finished with result" in low_blk or "command exited with code" in low_blk:
-                exit_m = _EXIT_CODE_RE.search(blk)
+            elif "finished with result" in first_line or _EXIT_CODE_HEADER_RE.search(header_part):
+                exit_m = _EXIT_CODE_HEADER_RE.search(header_part) or _EXIT_CODE_RE.search(header_part)
                 code = int(exit_m.group(1)) if exit_m else 0
                 if matched:
                     matched["exit_code"] = code
                     matched["updated_at"] = ts
                     matched["status"] = "done" if code == 0 else "failed"
-            elif any(k in low_blk for k in ("cancelled", "canceled", "killed", "terminated", "failed")):
+            elif any(
+                k in first_line
+                for k in ("was canceled", "was cancelled", "cancelled", "canceled", "killed", "terminated", "failed")
+            ) or "tool execution was canceled" in low_hdr:
                 self._mark_task_cancelled(state, tid, ts)
 
     def _serialize(self, state: SessionTranscriptState) -> dict[str, Any]:
