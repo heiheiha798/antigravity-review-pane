@@ -344,6 +344,7 @@ class TestColabAndState(unittest.TestCase):
             with mock.patch.dict(os.environ, {"COLAB_CLI_BIN": str(fake_bin)}):
                 opts = get_colab_cli_options(force=True)
                 self.assertEqual(opts["gpu_candidates"], ["T4", "A100"])
+                self.assertEqual(opts["gpu_sm_map"], {"T4": "sm75", "A100": "sm80"})
                 poller = ColabPollerManager()
                 self.assertFalse(poller.start(gpu="BOGUS")["ok"])
                 started = poller.start(gpu="A100", session_name="test-a100", interval_sec=10)
@@ -357,6 +358,31 @@ class TestColabAndState(unittest.TestCase):
                 self.assertTrue(stopped["was_running"])
                 self.assertEqual(poller.get_state()["status"], "cancelled")
                 self.assertTrue(stop_colab_session("test-a100")["ok"])
+
+    def test_colab_gpu_sm_table_and_passthrough(self) -> None:
+        from server.colab_info import COLAB_GPU_SM_MAP, format_colab_gpu_label, lookup_colab_gpu_sm
+
+        self.assertEqual(
+            COLAB_GPU_SM_MAP,
+            {
+                "T4": "sm75",
+                "L4": "sm89",
+                "G4": "sm120a",
+                "H100": "sm90a",
+                "A100": "sm80",
+            },
+        )
+        self.assertEqual(format_colab_gpu_label("T4"), "T4(sm75)")
+        self.assertEqual(format_colab_gpu_label("L4"), "L4(sm89)")
+        self.assertEqual(format_colab_gpu_label("G4"), "G4(sm120a)")
+        self.assertEqual(format_colab_gpu_label("H100"), "H100(sm90a)")
+        self.assertEqual(format_colab_gpu_label("A100"), "A100(sm80)")
+        # Already formatted -> no duplicate suffix
+        self.assertEqual(format_colab_gpu_label("H100(sm90a)"), "H100(sm90a)")
+        # Unsupported / unknown models pass through untouched
+        self.assertEqual(lookup_colab_gpu_sm("V100"), "")
+        self.assertEqual(format_colab_gpu_label("V100"), "V100")
+        self.assertEqual(format_colab_gpu_label("CPU"), "CPU")
 
     def test_state_store_and_slug(self) -> None:
         self.assertEqual(parse_github_slug("git@github.com:org/repo.git"), "org/repo")

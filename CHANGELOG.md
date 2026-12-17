@@ -3,6 +3,21 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] - 2026-12-17
+
+### New Features
+- **Colab GPU SM Architecture Labels**:
+  - Annotated currently supported Google Colab GPU tiers with their exact architecture-accelerated SM targets (`T4(sm75)`, `L4(sm89)`, `G4(sm120a)`, `H100(sm90a)`, `A100(sm80)`) across the Colab GPU selector dropdown, active Colab session pills, and GPU polling cards, while keeping raw CLI option values intact and passing unknown/unsupported names through unmodified.
+
+### Major Infrastructure Changes
+- Added `COLAB_GPU_SM_MAP`, `lookup_colab_gpu_sm()`, and `format_colab_gpu_label()` in `server/colab_info.py`, exposing `gpu_sm_map` on `get_colab_cli_options()` and `accelerator_sm` on parsed active Colab sessions without affecting local GPU cards.
+
+### Verification
+- Verified `python3 -m unittest discover -s tests -v` (56/56 passing), clean `npm run build` (`dist/sidecar.html`), `agy plugin validate`, and `scripts/create_release.py --tag v0.1.4 --check-versions --render-only`.
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.3] - 2026-12-17
 
 ### New Features

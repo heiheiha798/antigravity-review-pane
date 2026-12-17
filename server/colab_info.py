@@ -25,6 +25,40 @@ COLAB_BUSY_MEM_THRESHOLD_MIB = 500
 COLAB_BUSY_UTIL_THRESHOLD = 5
 _ACTIVE_COLAB_STATUSES = frozenset({"active", "connected", "running", "ready", "online"})
 
+# Hardcoded SM architecture labels strictly for currently supported Google Colab GPUs
+# (from `colab new --help`: T4, L4, G4, H100, A100). Unknown GPUs pass through unmodified.
+COLAB_GPU_SM_MAP: dict[str, str] = {
+    "T4": "sm75",
+    "L4": "sm89",
+    "G4": "sm120a",
+    "H100": "sm90a",
+    "A100": "sm80",
+}
+
+
+def lookup_colab_gpu_sm(gpu: str) -> str:
+    """Return architecture-accelerated SM code for a supported Colab GPU, or empty string."""
+    raw = (gpu or "").strip()
+    if not raw:
+        return ""
+    upper = raw.upper()
+    direct = COLAB_GPU_SM_MAP.get(upper)
+    if direct:
+        return direct
+    for model, sm in COLAB_GPU_SM_MAP.items():
+        if re.search(rf"(?<![A-Z0-9]){re.escape(model)}(?![A-Z0-9])", upper):
+            return sm
+    return ""
+
+
+def format_colab_gpu_label(gpu: str) -> str:
+    """Append '(smXX[a])' for supported Colab GPUs while leaving unknown values untouched."""
+    raw = (gpu or "").strip()
+    if not raw or re.search(r"\(sm\d+[a-z]?\)$", raw, re.I):
+        return raw
+    sm = lookup_colab_gpu_sm(raw)
+    return f"{raw}({sm})" if sm else raw
+
 _DEFAULT_COLAB_CANDIDATES = (
     Path.home() / ".local" / "bin" / "colab",
     Path.home() / ".local" / "colab-cli-venv" / "bin" / "colab",
@@ -118,6 +152,7 @@ def get_colab_cli_options(
             "available": False,
             "colab_bin": "",
             "gpu_candidates": [],
+            "gpu_sm_map": {},
             "tpu_candidates": [],
             "supports_high_mem": False,
             "error": "未找到 colab CLI（请确认已安装 google-colab-cli 并在 PATH 或 ~/.local/bin/colab 中）",
@@ -156,6 +191,7 @@ def get_colab_cli_options(
                 "loading": True,
                 "colab_bin": colab_bin,
                 "gpu_candidates": [],
+                "gpu_sm_map": {},
                 "tpu_candidates": [],
                 "supports_high_mem": False,
                 "error": "",
@@ -183,6 +219,7 @@ def get_colab_cli_options(
             "available": proc.returncode == 0,
             "colab_bin": colab_bin,
             "gpu_candidates": gpus,
+            "gpu_sm_map": {g: sm for g in gpus if (sm := lookup_colab_gpu_sm(g))},
             "tpu_candidates": tpus,
             "supports_high_mem": supports_high_mem,
             "error": "" if proc.returncode == 0 else help_out.strip()[:300],
@@ -192,6 +229,7 @@ def get_colab_cli_options(
             "available": False,
             "colab_bin": colab_bin,
             "gpu_candidates": [],
+            "gpu_sm_map": {},
             "tpu_candidates": [],
             "supports_high_mem": False,
             "error": str(exc),
@@ -575,10 +613,12 @@ def _parse_sessions_payload(raw: Any) -> list[dict[str, Any]]:
             machine_shape = str(info.get("machine_shape") or "").strip()
             last_exec_raw = info.get("last_execution")
             telemetry = _extract_gpu_telemetry(info)
+            accel_label = accel or (variant if variant and variant.upper() != "DEFAULT" else "CPU")
             active.append(
                 {
                     "name": str(info.get("name") or name),
-                    "accelerator": accel or (variant if variant and variant.upper() != "DEFAULT" else "CPU"),
+                    "accelerator": accel_label,
+                    "accelerator_sm": lookup_colab_gpu_sm(accel_label),
                     "variant": variant,
                     "machine_shape": machine_shape,
                     "endpoint": str(info.get("endpoint") or info.get("proxy_url") or ""),
@@ -599,10 +639,12 @@ def _parse_sessions_payload(raw: Any) -> list[dict[str, Any]]:
                     accel = ""
                 last_exec_raw = info.get("last_execution")
                 telemetry = _extract_gpu_telemetry(info)
+                accel_label = accel or "CPU"
                 active.append(
                     {
                         "name": str(info.get("name") or f"session-{idx + 1}"),
-                        "accelerator": accel or "CPU",
+                        "accelerator": accel_label,
+                        "accelerator_sm": lookup_colab_gpu_sm(accel_label),
                         "variant": str(info.get("variant") or ""),
                         "machine_shape": str(info.get("machine_shape") or ""),
                         "endpoint": str(info.get("endpoint") or ""),

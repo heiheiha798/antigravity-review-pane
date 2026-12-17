@@ -1055,6 +1055,7 @@ function renderAttentionTab(): string {
       </div>
     `;
     });
+    const colabSmMap: Record<string, string> | undefined = snap.colab_live?.cli_options?.gpu_sm_map;
     const colabCards = liveColabSessions.map((s: any) => {
       const stopping = state.colabStoppingSessions.has(s.name);
       const kaSess = kaSessions[s.name];
@@ -1071,7 +1072,7 @@ function renderAttentionTab(): string {
             <div class="card-title">Colab 实例：${esc(s.name)}</div>
             <div class="card-meta">
               ${renderColabStatusPill(s)}
-              ${s.accelerator ? `<span class="pill pill-info">${esc(s.accelerator)}</span>` : ''}
+              ${s.accelerator ? `<span class="pill pill-info">${esc(formatColabGpuLabel(s.accelerator, colabSmMap, s.accelerator_sm))}</span>` : ''}
               ${s.machine_shape === 'HIGH_MEM' ? '<span class="pill pill-muted">大内存</span>' : ''}
               ${kaState.enabled ? renderKeepaliveSessionPill(kaSess) : ''}
               ${s.created_at ? `<span>${relTime(s.created_at)}</span>` : ''}
@@ -1099,7 +1100,7 @@ function renderAttentionTab(): string {
         <div class="card card-warn">
           <div class="card-top">
             <div class="card-title-wrap">
-              <div class="card-title">Colab GPU 轮询申请：${esc(colabPoller.gpu)}（${esc(colabPoller.session_name)}）</div>
+              <div class="card-title">Colab GPU 轮询申请：${esc(formatColabGpuLabel(colabPoller.gpu, snap.colab_live?.cli_options?.gpu_sm_map))}（${esc(colabPoller.session_name)}）</div>
               <div class="card-meta">
                 <span class="pill pill-warn">每 ${colabPoller.interval_sec || 60}s 轮询中</span>
                 <span>第 ${colabPoller.attempt || 0} 次尝试</span>
@@ -1528,7 +1529,7 @@ function renderActivityTab(): string {
       <div class="card card-warn">
         <div class="card-top">
           <div class="card-title-wrap">
-            <div class="card-title">Colab GPU 轮询申请：${esc(colabPoller.gpu)}（${esc(colabPoller.session_name)}）</div>
+            <div class="card-title">Colab GPU 轮询申请：${esc(formatColabGpuLabel(colabPoller.gpu, snap.colab_live?.cli_options?.gpu_sm_map))}（${esc(colabPoller.session_name)}）</div>
             <div class="card-meta">
               <span class="pill pill-warn">运行中</span>
               <span class="pill pill-info">Colab</span>
@@ -1991,6 +1992,30 @@ function formatKeepaliveInterval(sec?: number): string {
   return `${Math.round(s)}s`;
 }
 
+const COLAB_GPU_SM_FALLBACK: Record<string, string> = {
+  T4: 'sm75',
+  L4: 'sm89',
+  G4: 'sm120a',
+  H100: 'sm90a',
+  A100: 'sm80',
+};
+
+function formatColabGpuLabel(
+  gpu: string,
+  smMap?: Record<string, string>,
+  explicitSm?: string,
+): string {
+  const raw = String(gpu || '').trim();
+  if (!raw || /\(sm\d+[a-z]?\)$/i.test(raw)) return raw;
+  const upper = raw.toUpperCase();
+  const sm =
+    String(explicitSm || '').trim() ||
+    (smMap && (smMap[raw] || smMap[upper])) ||
+    COLAB_GPU_SM_FALLBACK[upper] ||
+    '';
+  return sm ? `${raw}(${sm})` : raw;
+}
+
 function isColabSessionOccupied(s: any): boolean {
   return s?.usage_status === 'occupied' || Boolean(s?.in_use) || Boolean(s?.running);
 }
@@ -2305,8 +2330,9 @@ function renderColabTab(): string {
   const localGpuHtml = renderLocalGpuSection(snap);
   const live = snap.colab_live || { active_sessions: [], active_count: 0, cli_options: {} };
   const liveSessions: any[] = live.active_sessions || [];
-  const cliOpts = live.cli_options || { available: false, gpu_candidates: [], supports_high_mem: false };
+  const cliOpts = live.cli_options || { available: false, gpu_candidates: [], gpu_sm_map: {}, supports_high_mem: false };
   const gpuCandidates: string[] = cliOpts.gpu_candidates || [];
+  const gpuSmMap: Record<string, string> | undefined = cliOpts.gpu_sm_map;
   const poller = snap.colab_poller || { status: 'idle', logs: [] };
   const isPolling = poller.status === 'running';
   const colabSetup: any = snap.colab_setup || null;
@@ -2514,7 +2540,7 @@ function renderColabTab(): string {
                     <div class="card-title">${esc(s.name)}</div>
                     <div class="card-meta">
                       ${renderColabStatusPill(s)}
-                      ${s.accelerator ? `<span class="pill pill-info">${esc(s.accelerator)}</span>` : ''}
+                      ${s.accelerator ? `<span class="pill pill-info">${esc(formatColabGpuLabel(s.accelerator, gpuSmMap, s.accelerator_sm))}</span>` : ''}
                       ${s.machine_shape === 'HIGH_MEM' ? '<span class="pill pill-muted">大内存</span>' : ''}
                       ${kaPill}
                       ${s.created_at ? `<span>${relTime(s.created_at)}</span>` : ''}
@@ -2555,7 +2581,10 @@ function renderColabTab(): string {
   const gpuOptionsHtml =
     gpuCandidates.length > 0
       ? gpuCandidates
-          .map((g) => `<option value="${esc(g)}" ${g === selectedGpu ? 'selected' : ''}>${esc(g)}</option>`)
+          .map(
+            (g) =>
+              `<option value="${esc(g)}" ${g === selectedGpu ? 'selected' : ''}>${esc(formatColabGpuLabel(g, gpuSmMap))}</option>`,
+          )
           .join('')
       : cliOpts.loading
         ? '<option value="">正在读取 colab CLI 型号...</option>'
@@ -3038,7 +3067,7 @@ function setupListeners(): void {
         if (!res?.ok) {
           showToast(`启动轮询失败：${res?.error || '未知错误'}`, true);
         } else {
-          showToast(`已启动 ${gpu} 轮询申请（每 1 分钟）`);
+          showToast(`已启动 ${formatColabGpuLabel(gpu, state.snapshot?.colab_live?.cli_options?.gpu_sm_map)} 轮询申请（每 1 分钟）`);
         }
       } catch (err: any) {
         showToast(`启动轮询失败：${err?.message || err}`, true);

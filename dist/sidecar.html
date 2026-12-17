@@ -110,13 +110,13 @@
       <div id="toast" class="toast hidden"></div>
     </footer>
   </div>
-  <script>(()=>{var s={snapshot:null,github:null,githubLoading:!1,githubRepoLoaded:"",activeTab:"attention",unreadOnly:!1,paused:!1,stepsExpanded:!1,ghSection:"prs",ghShowAll:!1,selectedSessionId:"",hostSessionId:"",manualSessionPinned:!1,selectedRepoPath:"",tailMb:6,expandedIds:new Set,diffCache:new Map,commitFilesCache:new Map,commitDiffCache:new Map,subagentDetailCache:new Map,colabGpu:"",colabSessionName:"",colabSessionDirty:!1,colabHighMem:!1,colabPollSubmitting:!1,colabKeepaliveSubmitting:!1,colabStoppingSessions:new Set,localGpuHoldingIndices:new Set,localGpuReleasingIndices:new Set,localGpuReleasingAll:!1,localGpuRefreshing:!1,dshInstallSubmitting:!1,dshInfoExpanded:!1,colabInstallSubmitting:!1,colabInfoExpanded:!1,cliAdaptersExpanded:!1,pollInFlight:!1,lastRevision:null},it=null,lt=null,ot=null,ut=window.__RP_T0??performance.now(),bt=performance.now(),Q=0,vt=!1;function n(t){return String(t??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function V(t){let a=[],i=t.replace(/`([^`\n]+)`/g,(e,l)=>{let o=a.length;return a.push(`<code class="md-code">${n(l)}</code>`),`\0C${o}\0`});return i=n(i),i=i.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,(e,l,o)=>{let d=o.replace(/&amp;/g,"&");if(/^https?:\/\//i.test(d))return`<button class="md-link" data-action="open-url" data-url="${n(d)}">${l} ↗</button>`;if(/^file:\/\//i.test(d)){let r=d.replace(/^file:\/\//i,"").split("#")[0];return`<button class="md-link" data-action="open-file" data-path="${n(r)}" title="在侧边栏打开文件">${l}</button>`}return`<span class="md-code">${l}</span>`}),i=i.replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>"),i=i.replace(/\x00C(\d+)\x00/g,(e,l)=>a[Number(l)]||""),i}function xt(t){let a=t.replace(/\r\n/g,`
+  <script>(()=>{var s={snapshot:null,github:null,githubLoading:!1,githubRepoLoaded:"",activeTab:"attention",unreadOnly:!1,paused:!1,stepsExpanded:!1,ghSection:"prs",ghShowAll:!1,selectedSessionId:"",hostSessionId:"",manualSessionPinned:!1,selectedRepoPath:"",tailMb:6,expandedIds:new Set,diffCache:new Map,commitFilesCache:new Map,commitDiffCache:new Map,subagentDetailCache:new Map,colabGpu:"",colabSessionName:"",colabSessionDirty:!1,colabHighMem:!1,colabPollSubmitting:!1,colabKeepaliveSubmitting:!1,colabStoppingSessions:new Set,localGpuHoldingIndices:new Set,localGpuReleasingIndices:new Set,localGpuReleasingAll:!1,localGpuRefreshing:!1,dshInstallSubmitting:!1,dshInfoExpanded:!1,colabInstallSubmitting:!1,colabInfoExpanded:!1,cliAdaptersExpanded:!1,pollInFlight:!1,lastRevision:null},ot=null,ct=null,dt=null,vt=window.__RP_T0??performance.now(),gt=performance.now(),Z=0,mt=!1;function n(t){return String(t??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function Y(t){let a=[],i=t.replace(/`([^`\n]+)`/g,(e,l)=>{let o=a.length;return a.push(`<code class="md-code">${n(l)}</code>`),`\0C${o}\0`});return i=n(i),i=i.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,(e,l,o)=>{let p=o.replace(/&amp;/g,"&");if(/^https?:\/\//i.test(p))return`<button class="md-link" data-action="open-url" data-url="${n(p)}">${l} ↗</button>`;if(/^file:\/\//i.test(p)){let r=p.replace(/^file:\/\//i,"").split("#")[0];return`<button class="md-link" data-action="open-file" data-path="${n(r)}" title="在侧边栏打开文件">${l}</button>`}return`<span class="md-code">${l}</span>`}),i=i.replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>"),i=i.replace(/\x00C(\d+)\x00/g,(e,l)=>a[Number(l)]||""),i}function Pt(t){let a=t.replace(/\r\n/g,`
 `).split(`
-`),i=[],e=0;for(;e<a.length;){let o=a[e].trim();if(!o||/^-{3,}$/.test(o)){e++;continue}if(o.startsWith("```")){let u=[];for(e++;e<a.length&&!a[e].trim().startsWith("```");)u.push(a[e]),e++;e<a.length&&e++,i.push(`<div class="code-block">${n(u.join(`
-`))}</div>`);continue}if(o.startsWith("|")&&e+1<a.length&&/^\|[\s:|-]+\|?$/.test(a[e+1].trim())){let u=$=>$.trim().replace(/^\|/,"").replace(/\|$/,"").split("|").map(y=>y.trim()),b=u(o);e+=2;let k=[];for(;e<a.length&&a[e].trim().startsWith("|");)k.push(u(a[e])),e++;let I=`<thead><tr>${b.map($=>`<th>${V($)}</th>`).join("")}</tr></thead>`,_=`<tbody>${k.map($=>`<tr>${$.map(y=>`<td>${V(y)}</td>`).join("")}</tr>`).join("")}</tbody>`;i.push(`<div class="md-table-wrap"><table class="md-table">${I}${_}</table></div>`);continue}let d=o.match(/^#{1,4}\s+(.+)$/);if(d){i.push(`<div class="md-h">${V(d[1])}</div>`),e++;continue}if(/^[-*•]\s+/.test(o)){let u=[];for(;e<a.length&&/^\s*[-*•]\s+/.test(a[e]);)u.push(`<li>${V(a[e].replace(/^\s*[-*•]\s+/,""))}</li>`),e++;i.push(`<ul class="md-list">${u.join("")}</ul>`);continue}if(/^\d+\.\s+/.test(o)){let u=[];for(;e<a.length&&/^\s*\d+\.\s+/.test(a[e]);)u.push(`<li>${V(a[e].replace(/^\s*\d+\.\s+/,""))}</li>`),e++;i.push(`<ol class="md-list">${u.join("")}</ol>`);continue}let r=[];for(;e<a.length&&a[e].trim()&&!a[e].trim().startsWith("```")&&!a[e].trim().startsWith("|")&&!/^#{1,4}\s+/.test(a[e].trim())&&!/^\s*[-*•]\s+/.test(a[e])&&!/^\s*\d+\.\s+/.test(a[e])&&!/^-{3,}$/.test(a[e].trim());)r.push(V(a[e].trim())),e++;r.length>0&&i.push(`<p>${r.join("<br/>")}</p>`)}return i.join("")}function D(t,a=""){if(!t)return a;let i=Date.parse(t);if(Number.isNaN(i)||i<9466848e5)return a;let e=Math.max(0,Math.floor((Date.now()-i)/1e3));return e<10?"刚刚":e<60?`${e}秒前`:e<3600?`${Math.floor(e/60)}分钟前`:e<86400?`${Math.floor(e/3600)}小时前`:`${Math.floor(e/86400)}天前`}function Ct(t){let a=(t||"").trim();if(!a)return"";let i=a.lastIndexOf("/");return i>=0?a.slice(i+1):a}function Pt(t){let a=Number(t?.usage?.input_tokens||0),i=Number(t?.usage?.cache_read_tokens||0);return a+i<=0?null:t?.source==="dsh"&&a>0&&i<=a?Math.min(100,Math.round(i/a*100)):Math.min(100,Math.round(i/(a+i)*100))}function mt(t){return t.role?String(t.role):t.source==="dsh"?`DeepSeek ${String(t.id||"").slice(-8)}`:t.source==="cli"?`${String(t.adapter_label||t.adapter||"CLI Agent")} ${String(t.id||"").slice(-8)}`:`子 Agent ${String(t.id||"").slice(0,8)}`}function ft(t){let a=Ct(t.model);if(t.source==="dsh")return['<span class="pill pill-ok">运行中</span>','<span class="pill pill-dsh">DeepSeek</span>',a?`<span class="pill pill-model">${n(a)}</span>`:"",t.reasoning_effort?`<span class="pill pill-reasoning">${n(t.reasoning_effort)}</span>`:""].join("");if(t.source==="cli"){let e=String(t.adapter_label||t.adapter||"CLI");return['<span class="pill pill-ok">运行中</span>',`<span class="pill pill-cli">${n(e)}</span>`,a?`<span class="pill pill-model">${n(a)}</span>`:"",t.reasoning_effort?`<span class="pill pill-reasoning">${n(t.reasoning_effort)}</span>`:""].join("")}let i=t.type_name?`AGY · ${t.type_name}`:"AGY";return['<span class="pill pill-ok">运行中</span>',`<span class="pill pill-info">${n(i)}</span>`,a?`<span class="pill pill-model">${n(a)}</span>`:""].join("")}function ht(t){let a=[`${Number(t.steps_count||0)} 步`],i=Number(t.tool_calls_count||0);i>0&&a.push(`${i} 次工具`);let e=Pt(t);return e!==null&&a.push(`缓存 ${e}%`),a.push(D(t.update_time)||"刚刚启动"),a.join(" · ")}function $t(t){let a=[];if(t.latest_focus)a.push(`<div class="card-meta subagent-activity">当前焦点：${n(t.latest_focus)}</div>`);else if(t.active_tool){let i=t.active_tool_summary?` — ${n(t.active_tool_summary)}`:"";a.push(`<div class="card-meta subagent-activity">当前工具：<code>${n(t.active_tool)}</code>${i}</div>`)}return t.prompt_preview&&a.push(`<div class="card-meta subagent-prompt" title="${n(t.prompt_preview)}">任务：${n(t.prompt_preview)}</div>`),a.join("")}function Et(t){let a=t.kind==="error"?"错误":t.kind==="tool"?"工具":"输出",i=Array.isArray(t.tools)?t.tools.filter(Boolean):[],e=i.length>0?` ⚙ ${i.join(", ")}`:"",l=D(t.time),o=l?` · ${l}`:"";return`[#${t.step??0} ${a}${e}${o}] ${t.text||""}`}function _t(t){return{test:"测试",colab:"Colab",ci:"CI",git:"Git",cmd:"命令",error:"错误",subagent:"子 Agent"}[(t||"").toLowerCase()]||t||"任务"}function yt(t){return{success:"通过",failure:"失败",pending:"运行中",none:"无检查"}[(t||"").toLowerCase()]||t||"未知"}function h(t,a=!1){let i=document.getElementById("toast");i&&(i.textContent=t,i.classList.toggle("toast-err",a),i.classList.remove("hidden"),lt&&window.clearTimeout(lt),lt=window.setTimeout(()=>i.classList.add("hidden"),3200))}function Gt(){let t=window.sidecar?.conversationId;if(typeof t=="string"&&t.trim())return t.trim();let a=window.__ANTIGRAVITY_SIDECAR_CONFIG__?.conversationId;if(typeof a=="string"&&a.trim())return a.trim();try{let i=new URLSearchParams(window.location.search).get("conversationId");if(i&&i.trim())return i.trim()}catch{}return""}function X(t=!1){let a=Gt();return a?(s.hostSessionId=a,t&&(s.manualSessionPinned=!1),!s.manualSessionPinned&&s.selectedSessionId!==a?(s.selectedSessionId=a,s.selectedRepoPath="",s.lastRevision=null,s.github=null,s.githubRepoLoaded="",!0):!1):!1}async function at(t,a={}){let e=await(window.sidecar?.fetch?window.sidecar.fetch:(l,o)=>fetch(l,{...o,headers:{"Content-Type":"application/json",...o?.headers||{}}}))(t,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(a)});if(!e.ok)throw new Error(`HTTP ${e.status}: ${await e.text()}`);return e.json()}async function L(t,a={}){return at("/api/action",{name:t,arguments:a})}async function G(t=!1){if(!s.pollInFlight){X(!1)&&(t=!1),s.pollInFlight=!0;try{let a=await L("poll_local_state",{session_id:s.selectedSessionId||null,repo_path:s.selectedRepoPath||null,tail_mb:s.tailMb,last_revision:t?null:s.lastRevision,force:t});a&&!a.unchanged&&Lt(a)}catch(a){console.error("poll_local_state failed:",a)}finally{s.pollInFlight=!1}}}async function Y(t=!1){let a=s.selectedRepoPath||s.snapshot?.active_repo_path||"";if(a&&!(s.githubLoading&&!t)){s.githubLoading=!0,s.activeTab==="github"&&x();try{let i=await L("get_github_data",{repo_path:a,force:t});i&&(s.github=i,s.githubRepoLoaded=a)}catch(i){s.github={ok:!1,errors:[String(i?.message||i)],prs:[],issues:[],runs:[]}}finally{s.githubLoading=!1,Z(),x()}}}function Lt(t,a="poll"){if(typeof t.ui_hash=="number"&&t.ui_hash>0){if(ot===null)ot=t.ui_hash;else if(t.ui_hash!==ot){window.location.reload();return}}let i=performance.now(),e=s.selectedRepoPath;s.snapshot=t,typeof t.revision=="number"&&(s.lastRevision=t.revision),!s.selectedSessionId&&t.active_session_id&&(s.selectedSessionId=t.active_session_id),!s.selectedRepoPath&&t.active_repo_path&&(s.selectedRepoPath=t.active_repo_path);let l=s.selectedRepoPath||t.active_repo_path||"";t.github_cached&&l&&t.github_cached.repo_path===l&&(s.github=t.github_cached,s.githubRepoLoaded=l);let o=t.colab_live?.cli_options?.gpu_candidates||[];!s.colabGpu&&o.length>0&&(s.colabGpu=o.includes("A100")?"A100":o[0],s.colabSessionDirty||(s.colabSessionName=`colab-${s.colabGpu.toLowerCase()}`));let d=t.colab_poller;if(d?.status==="running"&&(d.gpu&&(s.colabGpu=d.gpu),d.session_name&&!s.colabSessionDirty&&(s.colabSessionName=d.session_name),s.colabHighMem=!!d.high_mem),Ht(),st(),Z(),x(),!vt){vt=!0;let r=performance.now(),u=Math.round(bt-ut),b=Q?Math.round(Q-bt):0,k=Q?Math.max(0,Math.round(i-Q)):0,I=Math.round(r-i),_=Math.round(r-ut),$=document.getElementById("perf-readout");$&&($.textContent=`首屏 ${_}ms (JS ${u} · 握手 ${b} · 数据 ${k} · 渲染 ${I})`),L("report_perf",{total_ms:_,js_ms:u,connect_ms:b,data_ms:k,render_ms:I,source:a}).catch(()=>{})}l&&l!==s.githubRepoLoaded&&(!e||l!==e)&&Y(!1)}async function Tt(t){if(!t)return;let a=window.sidecar;if(!a?.ui?.toggleAuxPane){h("当前视图不支持在侧边栏打开文件",!0);return}let i=t.startsWith("file://")?t:`file://${t}`;a.ui.toggleAuxPane({tabType:"fileView",uri:i}),h(`已打开 ${t.split("/").pop()}`)}async function Rt(t){t&&window.open(t,"_blank","noopener,noreferrer")}function Ht(){let t=s.snapshot;if(!t)return;let a=document.getElementById("sel-session");if(a){let e=s.selectedSessionId||t.active_session_id||"",l=[...t.sessions||[]];e&&!l.some(d=>d.id===e)&&l.unshift({id:e,title:t.session_meta?.title||`会话 ${e.slice(0,8)}`,run_state:t.session_meta?.run_state||"RUN_STATE_IDLE"});let o=l.map(d=>{let r=d.run_state==="RUN_STATE_RUNNING"?"● ":"",u=s.hostSessionId&&d.id===s.hostSessionId?"[当前] ":"",b=`${r}${u}${d.title||`会话 ${d.id.slice(0,8)}`}`;return`<option value="${n(d.id)}" ${d.id===e?"selected":""}>${n(b)}</option>`}).join("");a.innerHTML!==o&&(a.innerHTML=o),a.value=e}let i=document.getElementById("sel-repo");if(i){let e=s.selectedRepoPath||t.active_repo_path||"",l=new Set(t.transcript?.inferred_repos||[]),d=(t.repos||[]).map(r=>{let u=l.has(r.path)?"★ ":"",b=r.branch?` (${r.branch})`:"";return`<option value="${n(r.path)}" ${r.path===e?"selected":""}>${n(u+r.name+b)}</option>`}).join("")||'<option value="">未发现 Git 仓库</option>';i.innerHTML!==d&&(i.innerHTML=d),i.value=e}}function st(){let t=s.snapshot;if(!t)return;let i=(t.session_meta?.run_state||"RUN_STATE_IDLE")==="RUN_STATE_RUNNING",e=document.getElementById("live-dot"),l=document.getElementById("run-badge");e&&(e.className=`dot ${s.paused?"dot-paused":i?"dot-running":"dot-idle"}`),l&&(l.textContent=s.paused?"已暂停":i?"运行中":"空闲",l.className=`pill ${s.paused?"pill-warn":i?"pill-ok":"pill-muted"}`);let o=document.getElementById("btn-pause");o&&(o.textContent=s.paused?"▶":"⏸");let d=document.getElementById("btn-unread"),r=document.getElementById("unread-count"),u=t.counts?.unread_timeline||0;r&&(r.textContent=String(u)),d&&d.classList.toggle("btn-active",s.unreadOnly);let b=document.getElementById("focus-strip"),k=document.getElementById("focus-text"),I=document.getElementById("btn-toggle-steps"),_=document.getElementById("steps-list"),$=t.transcript?.focus||"",y=t.transcript?.steps||[];if(b&&k&&I&&_)if($||y.length>0)if(b.classList.remove("hidden"),k.textContent=$||`已完成 ${y.filter(c=>c.status==="done").length}/${y.length} 个步骤`,y.length>0){I.classList.remove("hidden");let c=y.filter(p=>p.status==="done").length;I.textContent=`步骤 ${c}/${y.length} ${s.stepsExpanded?"▴":"▾"}`,_.classList.toggle("hidden",!s.stepsExpanded),s.stepsExpanded&&(_.innerHTML=y.map(p=>`<div class="step-row"><span>${p.status==="done"?"✓":p.status==="in_progress"?"●":p.status==="failed"?"✗":"○"}</span><span>${n(p.title)}</span></div>`).join(""))}else I.classList.add("hidden"),_.classList.add("hidden");else b.classList.add("hidden");let f=document.getElementById("watermark-bar"),v=document.getElementById("watermark-text");f&&v&&(t.watermark?(f.classList.remove("hidden"),v.textContent=`已审阅至步骤 #${t.watermark.last_reviewed_step}（${D(t.watermark.last_reviewed_at)}）`):f.classList.add("hidden"))}function Z(){let t=s.snapshot;if(!t)return;let a=t.counts||{},i=s.github?.summary||{},e=i.failing_prs||0,l=i.failing_runs||0,o=a.live_colab_sessions||0,d=a.occupied_colab_sessions??(t.colab_live?.active_sessions||[]).filter(p=>J(p)).length,r=a.held_local_gpus||0,u=a.leased_local_gpus||0,b=a.pending_rehold_local_gpus||0,I=r+u+b+o,_=t.colab_poller?.status==="running"?1:0,$=(a.running_tasks||0)+_,y=a.running_subagents||0,f=$+y,v=e+l+f+o,c=(p,g,R)=>{let T=document.getElementById(p);T&&(T.textContent=String(g),T.className=`tab-badge ${g>0&&R==="err"?"has-err":g>0&&R==="warn"?"has-warn":g>0&&R==="ok"?"has-ok":""}`)};c("badge-attention",v,e+l>0?"err":f+o>0?"warn":void 0),c("badge-github",(i.open_prs||0)+(i.open_issues||0),e>0||l>0?"err":i.pending_prs>0?"warn":void 0),c("badge-activity",f,f>0?"warn":void 0),c("badge-diff",a.dirty_files||0),c("badge-colab",I,d>0||u>0||_>0?"warn":I>0?"ok":void 0),document.querySelectorAll("#tab-bar .tab").forEach(p=>{p.classList.toggle("active",p.dataset.tab===s.activeTab)})}function x(){let t=document.getElementById("content");if(!t)return;if(!s.snapshot){t.innerHTML='<div class="empty-state">正在加载会话状态...</div>';return}let a=document.activeElement,i=a?.id||"",e=i==="colab-session-input"?a?.selectionStart:null,l=i==="colab-session-input"?a?.selectionEnd:null,o="";switch(s.activeTab){case"attention":o=Mt();break;case"github":o=Bt();break;case"activity":o=jt();break;case"diff":o=Ut();break;case"colab":o=Kt();break}if(t.innerHTML=o,i==="colab-session-input"){let d=document.getElementById("colab-session-input");if(d&&(d.focus(),e!==null&&l!==null))try{d.setSelectionRange(e,l)}catch{}}}function Mt(){let t=s.snapshot,a=t.counts||{},i=s.github?.summary||{},e=t.session_meta?.title||t.active_session_id?.slice(0,8)||"当前会话",l=t.session_meta?.run_state==="RUN_STATE_RUNNING",o=t.transcript?.running_tasks||[],d=(t.subagents||[]).filter(w=>w.run_state==="RUN_STATE_RUNNING"),r=t.colab_live?.active_sessions||[],u=t.colab_poller||{status:"idle"},b=u.status==="running",k=o.length+(b?1:0),I=(s.github?.prs||[]).filter(w=>w.state==="OPEN"),_=I.filter(w=>w.ci?.overall==="failure"),$=(s.github?.runs||[]).filter(w=>w.conclusion==="failure"&&!w.superseded).slice(0,3),y=_.length+$.length,v=[`
+`),i=[],e=0;for(;e<a.length;){let o=a[e].trim();if(!o||/^-{3,}$/.test(o)){e++;continue}if(o.startsWith("```")){let g=[];for(e++;e<a.length&&!a[e].trim().startsWith("```");)g.push(a[e]),e++;e<a.length&&e++,i.push(`<div class="code-block">${n(g.join(`
+`))}</div>`);continue}if(o.startsWith("|")&&e+1<a.length&&/^\|[\s:|-]+\|?$/.test(a[e+1].trim())){let g=_=>_.trim().replace(/^\|/,"").replace(/\|$/,"").split("|").map(y=>y.trim()),d=g(o);e+=2;let k=[];for(;e<a.length&&a[e].trim().startsWith("|");)k.push(g(a[e])),e++;let S=`<thead><tr>${d.map(_=>`<th>${Y(_)}</th>`).join("")}</tr></thead>`,w=`<tbody>${k.map(_=>`<tr>${_.map(y=>`<td>${Y(y)}</td>`).join("")}</tr>`).join("")}</tbody>`;i.push(`<div class="md-table-wrap"><table class="md-table">${S}${w}</table></div>`);continue}let p=o.match(/^#{1,4}\s+(.+)$/);if(p){i.push(`<div class="md-h">${Y(p[1])}</div>`),e++;continue}if(/^[-*•]\s+/.test(o)){let g=[];for(;e<a.length&&/^\s*[-*•]\s+/.test(a[e]);)g.push(`<li>${Y(a[e].replace(/^\s*[-*•]\s+/,""))}</li>`),e++;i.push(`<ul class="md-list">${g.join("")}</ul>`);continue}if(/^\d+\.\s+/.test(o)){let g=[];for(;e<a.length&&/^\s*\d+\.\s+/.test(a[e]);)g.push(`<li>${Y(a[e].replace(/^\s*\d+\.\s+/,""))}</li>`),e++;i.push(`<ol class="md-list">${g.join("")}</ol>`);continue}let r=[];for(;e<a.length&&a[e].trim()&&!a[e].trim().startsWith("```")&&!a[e].trim().startsWith("|")&&!/^#{1,4}\s+/.test(a[e].trim())&&!/^\s*[-*•]\s+/.test(a[e])&&!/^\s*\d+\.\s+/.test(a[e])&&!/^-{3,}$/.test(a[e].trim());)r.push(Y(a[e].trim())),e++;r.length>0&&i.push(`<p>${r.join("<br/>")}</p>`)}return i.join("")}function D(t,a=""){if(!t)return a;let i=Date.parse(t);if(Number.isNaN(i)||i<9466848e5)return a;let e=Math.max(0,Math.floor((Date.now()-i)/1e3));return e<10?"刚刚":e<60?`${e}秒前`:e<3600?`${Math.floor(e/60)}分钟前`:e<86400?`${Math.floor(e/3600)}小时前`:`${Math.floor(e/86400)}天前`}function Et(t){let a=(t||"").trim();if(!a)return"";let i=a.lastIndexOf("/");return i>=0?a.slice(i+1):a}function Gt(t){let a=Number(t?.usage?.input_tokens||0),i=Number(t?.usage?.cache_read_tokens||0);return a+i<=0?null:t?.source==="dsh"&&a>0&&i<=a?Math.min(100,Math.round(i/a*100)):Math.min(100,Math.round(i/(a+i)*100))}function ht(t){return t.role?String(t.role):t.source==="dsh"?`DeepSeek ${String(t.id||"").slice(-8)}`:t.source==="cli"?`${String(t.adapter_label||t.adapter||"CLI Agent")} ${String(t.id||"").slice(-8)}`:`子 Agent ${String(t.id||"").slice(0,8)}`}function $t(t){let a=Et(t.model);if(t.source==="dsh")return['<span class="pill pill-ok">运行中</span>','<span class="pill pill-dsh">DeepSeek</span>',a?`<span class="pill pill-model">${n(a)}</span>`:"",t.reasoning_effort?`<span class="pill pill-reasoning">${n(t.reasoning_effort)}</span>`:""].join("");if(t.source==="cli"){let e=String(t.adapter_label||t.adapter||"CLI");return['<span class="pill pill-ok">运行中</span>',`<span class="pill pill-cli">${n(e)}</span>`,a?`<span class="pill pill-model">${n(a)}</span>`:"",t.reasoning_effort?`<span class="pill pill-reasoning">${n(t.reasoning_effort)}</span>`:""].join("")}let i=t.type_name?`AGY · ${t.type_name}`:"AGY";return['<span class="pill pill-ok">运行中</span>',`<span class="pill pill-info">${n(i)}</span>`,a?`<span class="pill pill-model">${n(a)}</span>`:""].join("")}function _t(t){let a=[`${Number(t.steps_count||0)} 步`],i=Number(t.tool_calls_count||0);i>0&&a.push(`${i} 次工具`);let e=Gt(t);return e!==null&&a.push(`缓存 ${e}%`),a.push(D(t.update_time)||"刚刚启动"),a.join(" · ")}function yt(t){let a=[];if(t.latest_focus)a.push(`<div class="card-meta subagent-activity">当前焦点：${n(t.latest_focus)}</div>`);else if(t.active_tool){let i=t.active_tool_summary?` — ${n(t.active_tool_summary)}`:"";a.push(`<div class="card-meta subagent-activity">当前工具：<code>${n(t.active_tool)}</code>${i}</div>`)}return t.prompt_preview&&a.push(`<div class="card-meta subagent-prompt" title="${n(t.prompt_preview)}">任务：${n(t.prompt_preview)}</div>`),a.join("")}function Lt(t){let a=t.kind==="error"?"错误":t.kind==="tool"?"工具":"输出",i=Array.isArray(t.tools)?t.tools.filter(Boolean):[],e=i.length>0?` ⚙ ${i.join(", ")}`:"",l=D(t.time),o=l?` · ${l}`:"";return`[#${t.step??0} ${a}${e}${o}] ${t.text||""}`}function wt(t){return{test:"测试",colab:"Colab",ci:"CI",git:"Git",cmd:"命令",error:"错误",subagent:"子 Agent"}[(t||"").toLowerCase()]||t||"任务"}function It(t){return{success:"通过",failure:"失败",pending:"运行中",none:"无检查"}[(t||"").toLowerCase()]||t||"未知"}function $(t,a=!1){let i=document.getElementById("toast");i&&(i.textContent=t,i.classList.toggle("toast-err",a),i.classList.remove("hidden"),ct&&window.clearTimeout(ct),ct=window.setTimeout(()=>i.classList.add("hidden"),3200))}function Tt(){let t=window.sidecar?.conversationId;if(typeof t=="string"&&t.trim())return t.trim();let a=window.__ANTIGRAVITY_SIDECAR_CONFIG__?.conversationId;if(typeof a=="string"&&a.trim())return a.trim();try{let i=new URLSearchParams(window.location.search).get("conversationId");if(i&&i.trim())return i.trim()}catch{}return""}function tt(t=!1){let a=Tt();return a?(s.hostSessionId=a,t&&(s.manualSessionPinned=!1),!s.manualSessionPinned&&s.selectedSessionId!==a?(s.selectedSessionId=a,s.selectedRepoPath="",s.lastRevision=null,s.github=null,s.githubRepoLoaded="",!0):!1):!1}async function et(t,a={}){let e=await(window.sidecar?.fetch?window.sidecar.fetch:(l,o)=>fetch(l,{...o,headers:{"Content-Type":"application/json",...o?.headers||{}}}))(t,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(a)});if(!e.ok)throw new Error(`HTTP ${e.status}: ${await e.text()}`);return e.json()}async function G(t,a={}){return et("/api/action",{name:t,arguments:a})}async function P(t=!1){if(!s.pollInFlight){tt(!1)&&(t=!1),s.pollInFlight=!0;try{let a=await G("poll_local_state",{session_id:s.selectedSessionId||null,repo_path:s.selectedRepoPath||null,tail_mb:s.tailMb,last_revision:t?null:s.lastRevision,force:t});a&&!a.unchanged&&Rt(a)}catch(a){console.error("poll_local_state failed:",a)}finally{s.pollInFlight=!1}}}async function J(t=!1){let a=s.selectedRepoPath||s.snapshot?.active_repo_path||"";if(a&&!(s.githubLoading&&!t)){s.githubLoading=!0,s.activeTab==="github"&&C();try{let i=await G("get_github_data",{repo_path:a,force:t});i&&(s.github=i,s.githubRepoLoaded=a)}catch(i){s.github={ok:!1,errors:[String(i?.message||i)],prs:[],issues:[],runs:[]}}finally{s.githubLoading=!1,at(),C()}}}function Rt(t,a="poll"){if(typeof t.ui_hash=="number"&&t.ui_hash>0){if(dt===null)dt=t.ui_hash;else if(t.ui_hash!==dt){window.location.reload();return}}let i=performance.now(),e=s.selectedRepoPath;s.snapshot=t,typeof t.revision=="number"&&(s.lastRevision=t.revision),!s.selectedSessionId&&t.active_session_id&&(s.selectedSessionId=t.active_session_id),!s.selectedRepoPath&&t.active_repo_path&&(s.selectedRepoPath=t.active_repo_path);let l=s.selectedRepoPath||t.active_repo_path||"";t.github_cached&&l&&t.github_cached.repo_path===l&&(s.github=t.github_cached,s.githubRepoLoaded=l);let o=t.colab_live?.cli_options?.gpu_candidates||[];!s.colabGpu&&o.length>0&&(s.colabGpu=o.includes("A100")?"A100":o[0],s.colabSessionDirty||(s.colabSessionName=`colab-${s.colabGpu.toLowerCase()}`));let p=t.colab_poller;if(p?.status==="running"&&(p.gpu&&(s.colabGpu=p.gpu),p.session_name&&!s.colabSessionDirty&&(s.colabSessionName=p.session_name),s.colabHighMem=!!p.high_mem),Nt(),nt(),at(),C(),!mt){mt=!0;let r=performance.now(),g=Math.round(gt-vt),d=Z?Math.round(Z-gt):0,k=Z?Math.max(0,Math.round(i-Z)):0,S=Math.round(r-i),w=Math.round(r-vt),_=document.getElementById("perf-readout");_&&(_.textContent=`首屏 ${w}ms (JS ${g} · 握手 ${d} · 数据 ${k} · 渲染 ${S})`),G("report_perf",{total_ms:w,js_ms:g,connect_ms:d,data_ms:k,render_ms:S,source:a}).catch(()=>{})}l&&l!==s.githubRepoLoaded&&(!e||l!==e)&&J(!1)}async function Ht(t){if(!t)return;let a=window.sidecar;if(!a?.ui?.toggleAuxPane){$("当前视图不支持在侧边栏打开文件",!0);return}let i=t.startsWith("file://")?t:`file://${t}`;a.ui.toggleAuxPane({tabType:"fileView",uri:i}),$(`已打开 ${t.split("/").pop()}`)}async function Mt(t){t&&window.open(t,"_blank","noopener,noreferrer")}function Nt(){let t=s.snapshot;if(!t)return;let a=document.getElementById("sel-session");if(a){let e=s.selectedSessionId||t.active_session_id||"",l=[...t.sessions||[]];e&&!l.some(p=>p.id===e)&&l.unshift({id:e,title:t.session_meta?.title||`会话 ${e.slice(0,8)}`,run_state:t.session_meta?.run_state||"RUN_STATE_IDLE"});let o=l.map(p=>{let r=p.run_state==="RUN_STATE_RUNNING"?"● ":"",g=s.hostSessionId&&p.id===s.hostSessionId?"[当前] ":"",d=`${r}${g}${p.title||`会话 ${p.id.slice(0,8)}`}`;return`<option value="${n(p.id)}" ${p.id===e?"selected":""}>${n(d)}</option>`}).join("");a.innerHTML!==o&&(a.innerHTML=o),a.value=e}let i=document.getElementById("sel-repo");if(i){let e=s.selectedRepoPath||t.active_repo_path||"",l=new Set(t.transcript?.inferred_repos||[]),p=(t.repos||[]).map(r=>{let g=l.has(r.path)?"★ ":"",d=r.branch?` (${r.branch})`:"";return`<option value="${n(r.path)}" ${r.path===e?"selected":""}>${n(g+r.name+d)}</option>`}).join("")||'<option value="">未发现 Git 仓库</option>';i.innerHTML!==p&&(i.innerHTML=p),i.value=e}}function nt(){let t=s.snapshot;if(!t)return;let i=(t.session_meta?.run_state||"RUN_STATE_IDLE")==="RUN_STATE_RUNNING",e=document.getElementById("live-dot"),l=document.getElementById("run-badge");e&&(e.className=`dot ${s.paused?"dot-paused":i?"dot-running":"dot-idle"}`),l&&(l.textContent=s.paused?"已暂停":i?"运行中":"空闲",l.className=`pill ${s.paused?"pill-warn":i?"pill-ok":"pill-muted"}`);let o=document.getElementById("btn-pause");o&&(o.textContent=s.paused?"▶":"⏸");let p=document.getElementById("btn-unread"),r=document.getElementById("unread-count"),g=t.counts?.unread_timeline||0;r&&(r.textContent=String(g)),p&&p.classList.toggle("btn-active",s.unreadOnly);let d=document.getElementById("focus-strip"),k=document.getElementById("focus-text"),S=document.getElementById("btn-toggle-steps"),w=document.getElementById("steps-list"),_=t.transcript?.focus||"",y=t.transcript?.steps||[];if(d&&k&&S&&w)if(_||y.length>0)if(d.classList.remove("hidden"),k.textContent=_||`已完成 ${y.filter(c=>c.status==="done").length}/${y.length} 个步骤`,y.length>0){S.classList.remove("hidden");let c=y.filter(u=>u.status==="done").length;S.textContent=`步骤 ${c}/${y.length} ${s.stepsExpanded?"▴":"▾"}`,w.classList.toggle("hidden",!s.stepsExpanded),s.stepsExpanded&&(w.innerHTML=y.map(u=>`<div class="step-row"><span>${u.status==="done"?"✓":u.status==="in_progress"?"●":u.status==="failed"?"✗":"○"}</span><span>${n(u.title)}</span></div>`).join(""))}else S.classList.add("hidden"),w.classList.add("hidden");else d.classList.add("hidden");let f=document.getElementById("watermark-bar"),b=document.getElementById("watermark-text");f&&b&&(t.watermark?(f.classList.remove("hidden"),b.textContent=`已审阅至步骤 #${t.watermark.last_reviewed_step}（${D(t.watermark.last_reviewed_at)}）`):f.classList.add("hidden"))}function at(){let t=s.snapshot;if(!t)return;let a=t.counts||{},i=s.github?.summary||{},e=i.failing_prs||0,l=i.failing_runs||0,o=a.live_colab_sessions||0,p=a.occupied_colab_sessions??(t.colab_live?.active_sessions||[]).filter(u=>X(u)).length,r=a.held_local_gpus||0,g=a.leased_local_gpus||0,d=a.pending_rehold_local_gpus||0,S=r+g+d+o,w=t.colab_poller?.status==="running"?1:0,_=(a.running_tasks||0)+w,y=a.running_subagents||0,f=_+y,b=e+l+f+o,c=(u,v,T)=>{let L=document.getElementById(u);L&&(L.textContent=String(v),L.className=`tab-badge ${v>0&&T==="err"?"has-err":v>0&&T==="warn"?"has-warn":v>0&&T==="ok"?"has-ok":""}`)};c("badge-attention",b,e+l>0?"err":f+o>0?"warn":void 0),c("badge-github",(i.open_prs||0)+(i.open_issues||0),e>0||l>0?"err":i.pending_prs>0?"warn":void 0),c("badge-activity",f,f>0?"warn":void 0),c("badge-diff",a.dirty_files||0),c("badge-colab",S,p>0||g>0||w>0?"warn":S>0?"ok":void 0),document.querySelectorAll("#tab-bar .tab").forEach(u=>{u.classList.toggle("active",u.dataset.tab===s.activeTab)})}function C(){let t=document.getElementById("content");if(!t)return;if(!s.snapshot){t.innerHTML='<div class="empty-state">正在加载会话状态...</div>';return}let a=document.activeElement,i=a?.id||"",e=i==="colab-session-input"?a?.selectionStart:null,l=i==="colab-session-input"?a?.selectionEnd:null,o="";switch(s.activeTab){case"attention":o=At();break;case"github":o=jt();break;case"activity":o=Dt();break;case"diff":o=Ot();break;case"colab":o=qt();break}if(t.innerHTML=o,i==="colab-session-input"){let p=document.getElementById("colab-session-input");if(p&&(p.focus(),e!==null&&l!==null))try{p.setSelectionRange(e,l)}catch{}}}function At(){let t=s.snapshot,a=t.counts||{},i=s.github?.summary||{},e=t.session_meta?.title||t.active_session_id?.slice(0,8)||"当前会话",l=t.session_meta?.run_state==="RUN_STATE_RUNNING",o=t.transcript?.running_tasks||[],p=(t.subagents||[]).filter(I=>I.run_state==="RUN_STATE_RUNNING"),r=t.colab_live?.active_sessions||[],g=t.colab_poller||{status:"idle"},d=g.status==="running",k=o.length+(d?1:0),S=(s.github?.prs||[]).filter(I=>I.state==="OPEN"),w=S.filter(I=>I.ci?.overall==="failure"),_=(s.github?.runs||[]).filter(I=>I.conclusion==="failure"&&!I.superseded).slice(0,3),y=w.length+_.length,b=[`
     <div class="kpi-grid">
       <button class="kpi" data-action="goto-tab" data-tab="github" data-gh-section="prs">
-        <div class="kpi-val" style="color:${_.length>0?"var(--err-fg)":"var(--info-fg)"}">${i.open_prs??"–"} / ${i.open_issues??"–"}</div>
+        <div class="kpi-val" style="color:${w.length>0?"var(--err-fg)":"var(--info-fg)"}">${i.open_prs??"–"} / ${i.open_issues??"–"}</div>
         <div class="kpi-lbl">PR / Issue</div>
       </button>
       <button class="kpi" data-action="goto-tab" data-tab="github" data-gh-section="runs">
@@ -124,7 +124,7 @@
         <div class="kpi-lbl">CI 失败项</div>
       </button>
       <button class="kpi" data-action="goto-tab" data-tab="activity">
-        <div class="kpi-val" style="color:${k+d.length>0?"var(--warn-fg)":"var(--fg-1)"}">${k} / ${d.length}</div>
+        <div class="kpi-val" style="color:${k+p.length>0?"var(--warn-fg)":"var(--fg-1)"}">${k} / ${p.length}</div>
         <div class="kpi-lbl">运行任务 / 子Agent</div>
       </button>
       <button class="kpi" data-action="goto-tab" data-tab="diff">
@@ -132,20 +132,20 @@
         <div class="kpi-lbl">未提交变更</div>
       </button>
     </div>
-  `],c=t.transcript?.latest_agent_message||"",p=t.transcript?.latest_agent_message_time||t.session_meta?.update_time||"",g=t.transcript?.steps||[],R=g.filter(w=>w.status==="done").length,T=g.length>0?Math.round(R/g.length*100):0,H=s.expandedIds.has("latest-agent-msg"),M=c.length>260||c.split(`
-`).length>6,j=g.length>0?`
+  `],c=t.transcript?.latest_agent_message||"",u=t.transcript?.latest_agent_message_time||t.session_meta?.update_time||"",v=t.transcript?.steps||[],T=v.filter(I=>I.status==="done").length,L=v.length>0?Math.round(T/v.length*100):0,R=s.expandedIds.has("latest-agent-msg"),M=c.length>260||c.split(`
+`).length>6,N=v.length>0?`
         <div class="progress-bar-wrap">
-          <div class="progress-track"><div class="progress-fill" style="width:${T}%"></div></div>
+          <div class="progress-track"><div class="progress-fill" style="width:${L}%"></div></div>
           <div class="progress-steps">
-            ${g.map(w=>{let E=w.status==="done"?"step-done":w.status==="in_progress"?"step-active":w.status==="failed"?"step-failed":"",C=w.status==="done"?"✓":w.status==="in_progress"?"●":w.status==="failed"?"✗":"○";return`<div class="progress-step ${E}"><span class="progress-step-icon">${C}</span><span>${n(w.title)}</span></div>`}).join("")}
+            ${v.map(I=>{let E=I.status==="done"?"step-done":I.status==="in_progress"?"step-active":I.status==="failed"?"step-failed":"",x=I.status==="done"?"✓":I.status==="in_progress"?"●":I.status==="failed"?"✗":"○";return`<div class="progress-step ${E}"><span class="progress-step-icon">${x}</span><span>${n(I.title)}</span></div>`}).join("")}
           </div>
         </div>
       `:"",A=c?`
       <div class="prose-wrap">
-        <div class="prose ${M&&!H?"prose-collapsed":""}">${xt(c)}</div>
-        ${M?`<div class="prose-toggle-row"><button class="btn-link" data-action="toggle-expand" data-id="latest-agent-msg">${H?"收起 ▴":"展开全文 ▾"}</button></div>`:""}
+        <div class="prose ${M&&!R?"prose-collapsed":""}">${Pt(c)}</div>
+        ${M?`<div class="prose-toggle-row"><button class="btn-link" data-action="toggle-expand" data-id="latest-agent-msg">${R?"收起 ▴":"展开全文 ▾"}</button></div>`:""}
       </div>
-    `:'<div class="card-meta">暂无近期总结输出。</div>';v.push(`
+    `:'<div class="card-meta">暂无近期总结输出。</div>';b.push(`
     <div class="section-head">
       <span class="section-title">会话高层进展</span>
     </div>
@@ -155,47 +155,47 @@
           <div class="card-title">${n(e)}</div>
           <div class="card-meta">
             <span class="pill ${l?"pill-ok":"pill-muted"}">${l?"运行中":"空闲"}</span>
-            ${g.length>0?`<span class="pill pill-info">步骤 ${R}/${g.length}</span>`:""}
-            ${p?`<span>最近更新 ${D(p)}</span>`:""}
+            ${v.length>0?`<span class="pill pill-info">步骤 ${T}/${v.length}</span>`:""}
+            ${u?`<span>最近更新 ${D(u)}</span>`:""}
           </div>
         </div>
       </div>
-      ${j}
+      ${N}
       ${A}
     </div>
-  `);let F=(t.local_gpu?.visible_gpus||[]).filter(w=>w.is_held||w.is_leased||w.is_pending_rehold||w.status==="pending_rehold");if(F.length>0||r.length>0){let w=t.colab_keepalive||{},E=w.sessions||{},C=F.map(m=>{let O=Number(m.index),U=m.holder||{},W=s.localGpuReleasingIndices.has(O)||s.localGpuReleasingAll;if(m.is_pending_rehold||m.status==="pending_rehold"){let K=m.pending_rehold||{},q=String(K.label||"").trim(),z=[`${B(m.memory_used_mib)} / ${B(m.memory_total_mib)} GB`,m.external_app_count>0?`${m.external_app_count} 个本用户进程`:""].filter(Boolean).join(" · ");return`
+  `);let K=(t.local_gpu?.visible_gpus||[]).filter(I=>I.is_held||I.is_leased||I.is_pending_rehold||I.status==="pending_rehold");if(K.length>0||r.length>0){let I=t.colab_keepalive||{},E=I.sessions||{},x=K.map(h=>{let F=Number(h.index),j=h.holder||{},q=s.localGpuReleasingIndices.has(F)||s.localGpuReleasingAll;if(h.is_pending_rehold||h.status==="pending_rehold"){let O=h.pending_rehold||{},z=String(O.label||"").trim(),V=[`${U(h.memory_used_mib)} / ${U(h.memory_total_mib)} GB`,h.external_app_count>0?`${h.external_app_count} 个本用户进程`:""].filter(Boolean).join(" · ");return`
       <div class="card card-info">
         <div class="card-top">
           <div class="card-title-wrap">
-            <div class="card-title">本地 GPU ${O} · ${n(m.name)}</div>
+            <div class="card-title">本地 GPU ${F} · ${n(h.name)}</div>
             <div class="card-meta">
               <span class="pill pill-info">等待回占中</span>
               <span>等待本用户进程释放显存后自动回占...</span>
             </div>
-            ${q?`<div class="gpu-lease-label" title="${n(q)}">${n(q)}</div>`:""}
-            ${z?`<div class="card-meta"><span>${n(z)}</span></div>`:""}
+            ${z?`<div class="gpu-lease-label" title="${n(z)}">${n(z)}</div>`:""}
+            ${V?`<div class="card-meta"><span>${n(V)}</span></div>`:""}
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
-            <button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${O}" title="取消自动回占" ${W?"disabled":""}>${W?"释放中...":"释放"}</button>
+            <button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${F}" title="取消自动回占" ${q?"disabled":""}>${q?"释放中...":"释放"}</button>
           </div>
         </div>
       </div>
-    `}if(m.is_leased){let K=m.lease||U,q=String(K.lease_id||U.leased_to||""),z=String(K.label||U.label||"").trim(),dt=K.owner_pid??U.owner_pid,rt=String(K.acquired_at||U.acquired_at||U.leased_at||""),kt=!!(K.rehold_on_release??U.rehold_on_release),pt=[dt?`PID ${dt}`:"",rt?`已借用 ${tt(rt)}`:"",`${B(m.memory_used_mib)} / ${B(m.memory_total_mib)} GB`].filter(Boolean).join(" · ");return`
+    `}if(h.is_leased){let O=h.lease||j,z=String(O.lease_id||j.leased_to||""),V=String(O.label||j.label||"").trim(),pt=O.owner_pid??j.owner_pid,ut=String(O.acquired_at||j.acquired_at||j.leased_at||""),xt=!!(O.rehold_on_release??j.rehold_on_release),bt=[pt?`PID ${pt}`:"",ut?`已借用 ${st(ut)}`:"",`${U(h.memory_used_mib)} / ${U(h.memory_total_mib)} GB`].filter(Boolean).join(" · ");return`
       <div class="card card-warn card-leased">
         <div class="card-top">
           <div class="card-title-wrap">
-            <div class="card-title">本地 GPU ${O} · ${n(m.name)}</div>
+            <div class="card-title">本地 GPU ${F} · ${n(h.name)}</div>
             <div class="card-meta">
               <span class="pill pill-warn">任务借用中</span>
-              ${kt?'<span class="pill pill-info">完成后自动回占</span>':""}
+              ${xt?'<span class="pill pill-info">完成后自动回占</span>':""}
             </div>
-            ${z?`<div class="gpu-lease-label" title="${n(z)}">${n(z)}</div>`:q?`<div class="gpu-lease-label" title="${n(q)}">租约 ${n(q)}</div>`:""}
-            ${pt?`<div class="card-meta"><span>${n(pt)}</span></div>`:""}
+            ${V?`<div class="gpu-lease-label" title="${n(V)}">${n(V)}</div>`:z?`<div class="gpu-lease-label" title="${n(z)}">租约 ${n(z)}</div>`:""}
+            ${bt?`<div class="card-meta"><span>${n(bt)}</span></div>`:""}
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
-            ${q?`<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${n(q)}" data-gpu-index="${O}" ${W?"disabled":""}>${W?"归还中...":"归还占位"}</button>`:""}
+            ${z?`<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${n(z)}" data-gpu-index="${F}" ${q?"disabled":""}>${q?"归还中...":"归还占位"}</button>`:""}
           </div>
         </div>
       </div>
@@ -203,48 +203,48 @@
       <div class="card card-ok">
         <div class="card-top">
           <div class="card-title-wrap">
-            <div class="card-title">本地 GPU ${O} · ${n(m.name)}</div>
+            <div class="card-title">本地 GPU ${F} · ${n(h.name)}</div>
             <div class="card-meta">
               <span class="pill pill-ok">已占用</span>
-              <span>已占位 ${B(U.mib??m.memory_used_mib)} GB · ${m.utilization_gpu??0}% 算力</span>
-              ${U.started_at?`<span>已保持 ${tt(U.started_at)}</span>`:""}
+              <span>已占位 ${U(j.mib??h.memory_used_mib)} GB · ${h.utilization_gpu??0}% 算力</span>
+              ${j.started_at?`<span>已保持 ${st(j.started_at)}</span>`:""}
             </div>
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
-            <button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${O}" ${W?"disabled":""}>${W?"释放中...":"释放"}</button>
+            <button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${F}" ${q?"disabled":""}>${q?"释放中...":"释放"}</button>
           </div>
         </div>
       </div>
-    `}),S=r.map(m=>{let O=s.colabStoppingSessions.has(m.name),U=E[m.name];return`
-      <div class="card ${J(m)?"card-warn card-leased":U?.last_status==="error"?"card-err":"card-ok"}">
+    `}),W=t.colab_live?.cli_options?.gpu_sm_map,m=r.map(h=>{let F=s.colabStoppingSessions.has(h.name),j=E[h.name];return`
+      <div class="card ${X(h)?"card-warn card-leased":j?.last_status==="error"?"card-err":"card-ok"}">
         <div class="card-top">
           <div class="card-title-wrap">
-            <div class="card-title">Colab 实例：${n(m.name)}</div>
+            <div class="card-title">Colab 实例：${n(h.name)}</div>
             <div class="card-meta">
-              ${wt(m)}
-              ${m.accelerator?`<span class="pill pill-info">${n(m.accelerator)}</span>`:""}
-              ${m.machine_shape==="HIGH_MEM"?'<span class="pill pill-muted">大内存</span>':""}
-              ${w.enabled?St(U):""}
-              ${m.created_at?`<span>${D(m.created_at)}</span>`:""}
+              ${St(h)}
+              ${h.accelerator?`<span class="pill pill-info">${n(Q(h.accelerator,W,h.accelerator_sm))}</span>`:""}
+              ${h.machine_shape==="HIGH_MEM"?'<span class="pill pill-muted">大内存</span>':""}
+              ${I.enabled?Ct(j):""}
+              ${h.created_at?`<span>${D(h.created_at)}</span>`:""}
             </div>
-            ${It(m)}
+            ${kt(h)}
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
-            <button class="btn btn-sm btn-danger-soft" data-action="colab-stop" data-session="${n(m.name)}" ${O?"disabled":""}>${O?"停止中...":"停止实例"}</button>
+            <button class="btn btn-sm btn-danger-soft" data-action="colab-stop" data-session="${n(h.name)}" ${F?"disabled":""}>${F?"停止中...":"停止实例"}</button>
           </div>
         </div>
       </div>
-    `}),P=F.length+r.length;v.push(`<div class="section-head"><span class="section-title">已管理 GPU（${P}）</span></div><div class="card-list">${[...C,...S].join("")}</div>`)}if(d.length>0||o.length>0||b){let E=[b?`
+    `}),B=K.length+r.length;b.push(`<div class="section-head"><span class="section-title">已管理 GPU（${B}）</span></div><div class="card-list">${[...x,...m].join("")}</div>`)}if(p.length>0||o.length>0||d){let E=[d?`
         <div class="card card-warn">
           <div class="card-top">
             <div class="card-title-wrap">
-              <div class="card-title">Colab GPU 轮询申请：${n(u.gpu)}（${n(u.session_name)}）</div>
+              <div class="card-title">Colab GPU 轮询申请：${n(Q(g.gpu,t.colab_live?.cli_options?.gpu_sm_map))}（${n(g.session_name)}）</div>
               <div class="card-meta">
-                <span class="pill pill-warn">每 ${u.interval_sec||60}s 轮询中</span>
-                <span>第 ${u.attempt||0} 次尝试</span>
-                <span data-colab-countdown="${u.next_attempt_at||0}">${nt(u.next_attempt_at)}</span>
+                <span class="pill pill-warn">每 ${g.interval_sec||60}s 轮询中</span>
+                <span>第 ${g.attempt||0} 次尝试</span>
+                <span data-colab-countdown="${g.next_attempt_at||0}">${lt(g.next_attempt_at)}</span>
               </div>
             </div>
             <div class="card-actions">
@@ -253,31 +253,31 @@
             </div>
           </div>
         </div>
-      `:"",...d.map(C=>`
-        <div class="card ${C.source==="dsh"?"card-dsh":C.source==="cli"?"card-cli":"card-info"}">
+      `:"",...p.map(x=>`
+        <div class="card ${x.source==="dsh"?"card-dsh":x.source==="cli"?"card-cli":"card-info"}">
           <div class="card-top">
             <div class="card-title-wrap">
-              <div class="card-title">${n(mt(C))}</div>
+              <div class="card-title">${n(ht(x))}</div>
               <div class="card-meta">
-                ${ft(C)}
-                <span>${n(ht(C))}</span>
+                ${$t(x)}
+                <span>${n(_t(x))}</span>
               </div>
             </div>
             <div class="card-actions">
-              <button class="btn btn-sm" data-action="goto-tab" data-tab="activity" data-inspect-subagent="${n(C.id)}">详情 →</button>
+              <button class="btn btn-sm" data-action="goto-tab" data-tab="activity" data-inspect-subagent="${n(x.id)}">详情 →</button>
             </div>
           </div>
-          ${$t(C)}
+          ${yt(x)}
         </div>
-      `),...o.map(C=>`
+      `),...o.map(x=>`
         <div class="card card-warn">
           <div class="card-top">
             <div class="card-title-wrap">
-              <div class="card-title">${n(C.summary)}</div>
+              <div class="card-title">${n(x.summary)}</div>
               <div class="card-meta">
                 <span class="pill pill-warn">运行中</span>
-                <span class="pill pill-muted">${n(_t(C.category))}</span>
-                <span>${n(e)} · ${D(C.updated_at)}</span>
+                <span class="pill pill-muted">${n(wt(x.category))}</span>
+                <span>${n(e)} · ${D(x.updated_at)}</span>
               </div>
             </div>
             <div class="card-actions">
@@ -285,13 +285,13 @@
             </div>
           </div>
         </div>
-      `)].join("");v.push(`<div class="section-head"><span class="section-title">正在进行</span></div><div class="card-list">${E}</div>`)}if(I.length>0||$.length>0){let w=[...I.slice(0,4).map(E=>{let C=E.ci||{overall:"none",failed:0,passed:0,pending:0,total:0,checks:[]},S=C.overall==="failure"?"err":C.overall==="pending"?"warn":C.overall==="success"?"ok":"info",P=(C.checks||[]).filter(m=>m.bucket==="failed").map(m=>m.name).join(", ");return`
-          <div class="card card-${S}">
+      `)].join("");b.push(`<div class="section-head"><span class="section-title">正在进行</span></div><div class="card-list">${E}</div>`)}if(S.length>0||_.length>0){let I=[...S.slice(0,4).map(E=>{let x=E.ci||{overall:"none",failed:0,passed:0,pending:0,total:0,checks:[]},W=x.overall==="failure"?"err":x.overall==="pending"?"warn":x.overall==="success"?"ok":"info",m=(x.checks||[]).filter(B=>B.bucket==="failed").map(B=>B.name).join(", ");return`
+          <div class="card card-${W}">
             <div class="card-top">
               <div class="card-title-wrap">
                 <div class="card-title">PR #${E.number}: ${n(E.title)}</div>
                 <div class="card-meta">
-                  <span class="pill pill-${S==="info"?"muted":S}">CI ${n(yt(C.overall))} (${C.passed}✓ ${C.failed}✗ ${C.pending}◷)</span>
+                  <span class="pill pill-${W==="info"?"muted":W}">CI ${n(It(x.overall))} (${x.passed}✓ ${x.failed}✗ ${x.pending}◷)</span>
                   ${E.is_current_branch?'<span class="pill pill-info">当前分支</span>':""}
                   <span>${n(E.head_branch)}</span>
                 </div>
@@ -301,9 +301,9 @@
                 <button class="btn btn-sm" data-action="open-url" data-url="${n(E.url)}" title="在 GitHub 打开">↗</button>
               </div>
             </div>
-            ${P?`<div class="card-meta" style="color:var(--err-fg)">失败检查：${n(P)}</div>`:""}
+            ${m?`<div class="card-meta" style="color:var(--err-fg)">失败检查：${n(m)}</div>`:""}
           </div>
-        `}),...$.map(E=>`
+        `}),..._.map(E=>`
           <div class="card card-err">
             <div class="card-top">
               <div class="card-title-wrap">
@@ -320,32 +320,32 @@
               </div>
             </div>
           </div>
-        `)].join("");v.push(`<div class="section-head"><span class="section-title">远端 PR 与 CI 状态</span><button class="btn-link" data-action="goto-tab" data-tab="github" data-gh-section="issues">查看 ${i.open_issues??0} 个 Issue →</button></div><div class="card-list">${w}</div>`)}let N=t.git;if(N?.ok&&N.dirty_count>0){let w=(N.recent_commits||[])[0];v.push(`
+        `)].join("");b.push(`<div class="section-head"><span class="section-title">远端 PR 与 CI 状态</span><button class="btn-link" data-action="goto-tab" data-tab="github" data-gh-section="issues">查看 ${i.open_issues??0} 个 Issue →</button></div><div class="card-list">${I}</div>`)}let H=t.git;if(H?.ok&&H.dirty_count>0){let I=(H.recent_commits||[])[0];b.push(`
       <div class="section-head"><span class="section-title">工作区代码变更</span></div>
       <div class="card">
         <div class="card-top">
           <div class="card-title-wrap">
-            <div class="card-title">${n(N.repo_name)} <span class="pill pill-info">${n(N.branch)}</span></div>
+            <div class="card-title">${n(H.repo_name)} <span class="pill pill-info">${n(H.branch)}</span></div>
             <div class="card-meta">
-              <span>${N.dirty_count} 个未提交文件</span>
-              <span style="color:var(--ok-fg)">+${N.total_additions}</span>
-              <span style="color:var(--err-fg)">-${N.total_deletions}</span>
+              <span>${H.dirty_count} 个未提交文件</span>
+              <span style="color:var(--ok-fg)">+${H.total_additions}</span>
+              <span style="color:var(--err-fg)">-${H.total_deletions}</span>
             </div>
-            ${w?`<div class="card-meta">最新提交：<code>${n(w.hash)}</code> ${n(w.subject)}</div>`:""}
+            ${I?`<div class="card-meta">最新提交：<code>${n(I.hash)}</code> ${n(I.subject)}</div>`:""}
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-action="goto-tab" data-tab="diff">查看 Diff →</button>
           </div>
         </div>
       </div>
-    `)}return v.join("")}var Nt=new Set(["success","cancelled","canceled","skipped","neutral","stale"]);function At(t){return t.superseded?!1:t.status!=="completed"?!0:!Nt.has((t.conclusion||"").toLowerCase())}function Bt(){let t=s.github,a=t?.repo_slug||s.snapshot?.git?.remote_slug||"",i=t?.prs||[],e=t?.issues||[],l=t?.runs||[],o=i.filter(v=>(v.state||"").toUpperCase()==="OPEN"),d=e.filter(v=>(v.state||"OPEN").toUpperCase()==="OPEN"),r=l.filter(At),u=s.ghShowAll?i:o,b=s.ghShowAll?e:d,k=s.ghShowAll?l:r,I=i.length-o.length+(e.length-d.length)+(l.length-r.length),_=`
+    `)}return b.join("")}var Bt=new Set(["success","cancelled","canceled","skipped","neutral","stale"]);function Ut(t){return t.superseded?!1:t.status!=="completed"?!0:!Bt.has((t.conclusion||"").toLowerCase())}function jt(){let t=s.github,a=t?.repo_slug||s.snapshot?.git?.remote_slug||"",i=t?.prs||[],e=t?.issues||[],l=t?.runs||[],o=i.filter(b=>(b.state||"").toUpperCase()==="OPEN"),p=e.filter(b=>(b.state||"OPEN").toUpperCase()==="OPEN"),r=l.filter(Ut),g=s.ghShowAll?i:o,d=s.ghShowAll?e:p,k=s.ghShowAll?l:r,S=i.length-o.length+(e.length-p.length)+(l.length-r.length),w=`
     <div class="section-head">
       <div class="filter-bar">
         <button class="chip-filter ${s.ghSection==="prs"?"active":""}" data-action="gh-section" data-section="prs">
-          PR 与 CI（${u.length}）
+          PR 与 CI（${g.length}）
         </button>
         <button class="chip-filter ${s.ghSection==="issues"?"active":""}" data-action="gh-section" data-section="issues">
-          Issue（${b.length}）
+          Issue（${d.length}）
         </button>
         <button class="chip-filter ${s.ghSection==="runs"?"active":""}" data-action="gh-section" data-section="runs">
           CI 记录（${k.length}）
@@ -353,7 +353,7 @@
       </div>
       <div class="card-actions">
         <button class="btn btn-sm ${s.ghShowAll?"btn-active":""}" data-action="gh-toggle-all" title="默认隐藏 merged / closed / success / cancelled 等已结束项，点击切换显示全部">
-          ${s.ghShowAll?"✓ 显示全部":`显示全部${I>0?` (+${I})`:""}`}
+          ${s.ghShowAll?"✓ 显示全部":`显示全部${S>0?` (+${S})`:""}`}
         </button>
         <button class="btn btn-sm" data-action="refresh-gh" ${s.githubLoading?"disabled":""}>
           ${s.githubLoading?"拉取中...":"↻ 刷新"}
@@ -366,83 +366,83 @@
       ${t?.fetched_at?`<span>· 更新于 ${D(t.fetched_at)}${t.from_cache?"（缓存）":""}</span>`:""}
       ${s.ghShowAll?"":"<span>· 默认隐藏已结束项</span>"}
     </div>
-  `;if(!t&&s.githubLoading||t?.loading)return`${_}<div class="empty-state">正在后台拉取远端 Issue、PR 与 CI 状态，完成后自动刷新...</div>`;if(!t)return`${_}<div class="empty-state">点击「刷新」拉取远端仓库的 Issue、PR 与 CI 检查状态。</div>`;let $=t.errors&&t.errors.length>0?`<div class="banner-warn">${n(t.errors.join(" | "))}</div>`:"";if(s.ghSection==="prs"){let v=i.length-o.length;if(u.length===0)return`${_}${$}<div class="empty-state">${!s.ghShowAll&&v>0?`当前无开启中的 PR（已隐藏 ${v} 个已合并/已关闭 PR）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 PR</button></div>`:"当前仓库暂无 PR 记录。"}</div>`;let c=u.map(p=>{let g=p.ci||{overall:"none",passed:0,failed:0,pending:0,total:0,checks:[]},R=g.overall==="failure"?"err":g.overall==="pending"?"warn":g.overall==="success"?"ok":"muted",T=g.total>0?`CI ${yt(g.overall)} (${g.passed}✓ ${g.failed}✗ ${g.pending}◷)`:"无 CI 检查",H=p.state==="OPEN"?p.is_draft?'<span class="pill pill-muted">草稿</span>':'<span class="pill pill-ok">开启中</span>':p.state==="MERGED"?'<span class="pill pill-info">已合并</span>':'<span class="pill pill-muted">已关闭</span>',M=`pr-checks-${p.number}`,j=s.expandedIds.has(M),A=g.overall==="failure",F=j||A,N=!s.ghShowAll&&A&&!j?(g.checks||[]).filter(P=>P.bucket==="failed"||P.bucket==="pending"):g.checks||[],w=(g.checks||[]).length-N.length,E=N.length>0&&F?`<div class="check-list">${N.map(P=>{let m=P.bucket==="failed"?"✗":P.bucket==="pending"?"◷":P.bucket==="passed"?"✓":"–";return`
+  `;if(!t&&s.githubLoading||t?.loading)return`${w}<div class="empty-state">正在后台拉取远端 Issue、PR 与 CI 状态，完成后自动刷新...</div>`;if(!t)return`${w}<div class="empty-state">点击「刷新」拉取远端仓库的 Issue、PR 与 CI 检查状态。</div>`;let _=t.errors&&t.errors.length>0?`<div class="banner-warn">${n(t.errors.join(" | "))}</div>`:"";if(s.ghSection==="prs"){let b=i.length-o.length;if(g.length===0)return`${w}${_}<div class="empty-state">${!s.ghShowAll&&b>0?`当前无开启中的 PR（已隐藏 ${b} 个已合并/已关闭 PR）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 PR</button></div>`:"当前仓库暂无 PR 记录。"}</div>`;let c=g.map(u=>{let v=u.ci||{overall:"none",passed:0,failed:0,pending:0,total:0,checks:[]},T=v.overall==="failure"?"err":v.overall==="pending"?"warn":v.overall==="success"?"ok":"muted",L=v.total>0?`CI ${It(v.overall)} (${v.passed}✓ ${v.failed}✗ ${v.pending}◷)`:"无 CI 检查",R=u.state==="OPEN"?u.is_draft?'<span class="pill pill-muted">草稿</span>':'<span class="pill pill-ok">开启中</span>':u.state==="MERGED"?'<span class="pill pill-info">已合并</span>':'<span class="pill pill-muted">已关闭</span>',M=`pr-checks-${u.number}`,N=s.expandedIds.has(M),A=v.overall==="failure",K=N||A,H=!s.ghShowAll&&A&&!N?(v.checks||[]).filter(m=>m.bucket==="failed"||m.bucket==="pending"):v.checks||[],I=(v.checks||[]).length-H.length,E=H.length>0&&K?`<div class="check-list">${H.map(m=>{let B=m.bucket==="failed"?"✗":m.bucket==="pending"?"◷":m.bucket==="passed"?"✓":"–";return`
                     <div class="check-row">
-                      <span class="pill ${P.bucket==="failed"?"pill-err":P.bucket==="pending"?"pill-warn":P.bucket==="passed"?"pill-ok":"pill-muted"}">${m}</span>
-                      <span class="check-name" title="${n(P.workflow?`${P.workflow} / ${P.name}`:P.name)}">${n(P.name)}</span>
-                      <span style="color:var(--fg-3);font-size:10.5px">${n(P.status)}</span>
-                      ${P.url?`<button class="btn-link" data-action="open-url" data-url="${n(P.url)}">日志 ↗</button>`:""}
+                      <span class="pill ${m.bucket==="failed"?"pill-err":m.bucket==="pending"?"pill-warn":m.bucket==="passed"?"pill-ok":"pill-muted"}">${B}</span>
+                      <span class="check-name" title="${n(m.workflow?`${m.workflow} / ${m.name}`:m.name)}">${n(m.name)}</span>
+                      <span style="color:var(--fg-3);font-size:10.5px">${n(m.status)}</span>
+                      ${m.url?`<button class="btn-link" data-action="open-url" data-url="${n(m.url)}">日志 ↗</button>`:""}
                     </div>
-                  `}).join("")}</div>`:"",C=(p.state||"").toUpperCase()==="OPEN";return`
-          <div class="card card-${C?R==="muted"?"info":R:"info"}">
+                  `}).join("")}</div>`:"",x=(u.state||"").toUpperCase()==="OPEN";return`
+          <div class="card card-${x?T==="muted"?"info":T:"info"}">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">#${p.number} ${n(p.title)}</div>
+                <div class="card-title">#${u.number} ${n(u.title)}</div>
                 <div class="card-meta">
-                  ${H}
-                  ${p.is_current_branch?'<span class="pill pill-info">当前分支</span>':""}
-                  ${C?`<span class="pill pill-${R}">${n(T)}</span>`:""}
-                  <span>+${p.additions}/-${p.deletions}</span>
-                  <span>@${n(p.author)} · ${D(p.updated_at)}</span>
+                  ${R}
+                  ${u.is_current_branch?'<span class="pill pill-info">当前分支</span>':""}
+                  ${x?`<span class="pill pill-${T}">${n(L)}</span>`:""}
+                  <span>+${u.additions}/-${u.deletions}</span>
+                  <span>@${n(u.author)} · ${D(u.updated_at)}</span>
                 </div>
                 <div class="card-meta">
-                  <code>${n(p.head_branch)}</code> → <code>${n(p.base_branch)}</code>
-                  ${p.review_decision?`<span class="label-tag">${n(p.review_decision)}</span>`:""}
-                  ${(p.labels||[]).map(P=>`<span class="label-tag">${n(P)}</span>`).join("")}
+                  <code>${n(u.head_branch)}</code> → <code>${n(u.base_branch)}</code>
+                  ${u.review_decision?`<span class="label-tag">${n(u.review_decision)}</span>`:""}
+                  ${(u.labels||[]).map(m=>`<span class="label-tag">${n(m)}</span>`).join("")}
                 </div>
               </div>
               <div class="card-actions">
-                <button class="btn btn-sm" data-action="open-url" data-url="${n(p.url)}" title="在 GitHub 打开 PR">↗</button>
+                <button class="btn btn-sm" data-action="open-url" data-url="${n(u.url)}" title="在 GitHub 打开 PR">↗</button>
               </div>
             </div>
-            ${C&&g.checks&&g.checks.length>0&&(!A||w>0||j)?`<div><button class="btn-link" data-action="toggle-expand" data-id="${n(M)}">${j?"收起检查项 ▴":A&&w>0?`展开全部 ${g.checks.length} 项检查（已隐藏 ${w} 项通过/跳过）▾`:`展开 ${g.checks.length} 项 CI 检查 ▾`}</button></div>`:""}
-            ${C?E:""}
+            ${x&&v.checks&&v.checks.length>0&&(!A||I>0||N)?`<div><button class="btn-link" data-action="toggle-expand" data-id="${n(M)}">${N?"收起检查项 ▴":A&&I>0?`展开全部 ${v.checks.length} 项检查（已隐藏 ${I} 项通过/跳过）▾`:`展开 ${v.checks.length} 项 CI 检查 ▾`}</button></div>`:""}
+            ${x?E:""}
           </div>
-        `}).join("");return`${_}${$}<div class="card-list">${c}</div>`}if(s.ghSection==="issues"){let v=e.length-d.length;if(b.length===0)return`${_}${$}<div class="empty-state">${!s.ghShowAll&&v>0?`${n(a)} 当前无开启中的 Issue（已隐藏 ${v} 个已关闭 Issue）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 Issue</button></div>`:`${n(a)} 暂无开启中的 Issue。`}</div>`;let c=b.map(p=>{let g=(p.state||"OPEN").toUpperCase()==="OPEN";return`
+        `}).join("");return`${w}${_}<div class="card-list">${c}</div>`}if(s.ghSection==="issues"){let b=e.length-p.length;if(d.length===0)return`${w}${_}<div class="empty-state">${!s.ghShowAll&&b>0?`${n(a)} 当前无开启中的 Issue（已隐藏 ${b} 个已关闭 Issue）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 Issue</button></div>`:`${n(a)} 暂无开启中的 Issue。`}</div>`;let c=d.map(u=>{let v=(u.state||"OPEN").toUpperCase()==="OPEN";return`
           <div class="card">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">#${p.number} ${n(p.title)}</div>
+                <div class="card-title">#${u.number} ${n(u.title)}</div>
                 <div class="card-meta">
-                  <span class="pill ${g?"pill-ok":"pill-muted"}">${g?"开启中":"已关闭"}</span>
-                  <span>@${n(p.author)} · ${p.comments_count} 条评论 · ${D(p.updated_at)}</span>
-                  ${(p.labels||[]).map(R=>`<span class="label-tag">${n(R)}</span>`).join("")}
+                  <span class="pill ${v?"pill-ok":"pill-muted"}">${v?"开启中":"已关闭"}</span>
+                  <span>@${n(u.author)} · ${u.comments_count} 条评论 · ${D(u.updated_at)}</span>
+                  ${(u.labels||[]).map(T=>`<span class="label-tag">${n(T)}</span>`).join("")}
                 </div>
               </div>
               <div class="card-actions">
-                <button class="btn btn-sm" data-action="open-url" data-url="${n(p.url)}" title="在 GitHub 打开 Issue">↗</button>
+                <button class="btn btn-sm" data-action="open-url" data-url="${n(u.url)}" title="在 GitHub 打开 Issue">↗</button>
               </div>
             </div>
           </div>
-        `}).join("");return`${_}${$}<div class="card-list">${c}</div>`}let y=l.length-r.length;if(k.length===0)return`${_}${$}<div class="empty-state">${!s.ghShowAll&&y>0?`当前无开启中 PR 的运行或失败 CI 记录（已隐藏 ${y} 条已合并/历史记录）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 CI 记录</button></div>`:"暂无近期 GitHub Actions 工作流记录。"}</div>`;let f=k.map(v=>{let c=!!v.superseded,p=c?"muted":v.conclusion==="failure"?"err":v.status!=="completed"?"warn":v.conclusion==="success"?"ok":"muted",g=v.status!=="completed"?"运行中":v.conclusion==="success"?"成功":v.conclusion==="failure"?"失败":v.conclusion==="cancelled"?"已取消":v.conclusion||"完成";return`
-        <div class="card card-${p==="muted"?"info":p}">
+        `}).join("");return`${w}${_}<div class="card-list">${c}</div>`}let y=l.length-r.length;if(k.length===0)return`${w}${_}<div class="empty-state">${!s.ghShowAll&&y>0?`当前无开启中 PR 的运行或失败 CI 记录（已隐藏 ${y} 条已合并/历史记录）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 CI 记录</button></div>`:"暂无近期 GitHub Actions 工作流记录。"}</div>`;let f=k.map(b=>{let c=!!b.superseded,u=c?"muted":b.conclusion==="failure"?"err":b.status!=="completed"?"warn":b.conclusion==="success"?"ok":"muted",v=b.status!=="completed"?"运行中":b.conclusion==="success"?"成功":b.conclusion==="failure"?"失败":b.conclusion==="cancelled"?"已取消":b.conclusion||"完成";return`
+        <div class="card card-${u==="muted"?"info":u}">
           <div class="card-top">
             <div class="card-title-wrap">
-              <div class="card-title">${n(v.workflow)} — ${n(v.title)}</div>
+              <div class="card-title">${n(b.workflow)} — ${n(b.title)}</div>
               <div class="card-meta">
-                <span class="pill pill-${p}">${n(g)}</span>
-                ${!c&&v.pr_number?`<span class="pill pill-info">PR #${v.pr_number}</span>`:""}
-                ${c?`<span class="pill pill-muted">${n(v.superseded_reason||"已过期")}</span>`:""}
-                ${v.is_current_branch?'<span class="pill pill-info">当前分支</span>':""}
-                <code>${n(v.branch)}</code>
-                <span>${n(v.event)} · ${D(v.updated_at||v.created_at)}</span>
+                <span class="pill pill-${u}">${n(v)}</span>
+                ${!c&&b.pr_number?`<span class="pill pill-info">PR #${b.pr_number}</span>`:""}
+                ${c?`<span class="pill pill-muted">${n(b.superseded_reason||"已过期")}</span>`:""}
+                ${b.is_current_branch?'<span class="pill pill-info">当前分支</span>':""}
+                <code>${n(b.branch)}</code>
+                <span>${n(b.event)} · ${D(b.updated_at||b.created_at)}</span>
               </div>
             </div>
             <div class="card-actions">
-              <button class="btn btn-sm" data-action="open-url" data-url="${n(v.url)}" title="在 GitHub 查看">↗</button>
+              <button class="btn btn-sm" data-action="open-url" data-url="${n(b.url)}" title="在 GitHub 查看">↗</button>
             </div>
           </div>
         </div>
-      `}).join("");return`${_}${$}<div class="card-list">${f}</div>`}function jt(){let t=s.snapshot,a=t.transcript?.running_tasks||[],i=t.colab_poller||{status:"idle"},e=i.status==="running",l=(t.subagents||[]).filter(c=>c.run_state==="RUN_STATE_RUNNING"),o=a.length+(e?1:0),d=e?`
+      `}).join("");return`${w}${_}<div class="card-list">${f}</div>`}function Dt(){let t=s.snapshot,a=t.transcript?.running_tasks||[],i=t.colab_poller||{status:"idle"},e=i.status==="running",l=(t.subagents||[]).filter(c=>c.run_state==="RUN_STATE_RUNNING"),o=a.length+(e?1:0),p=e?`
       <div class="card card-warn">
         <div class="card-top">
           <div class="card-title-wrap">
-            <div class="card-title">Colab GPU 轮询申请：${n(i.gpu)}（${n(i.session_name)}）</div>
+            <div class="card-title">Colab GPU 轮询申请：${n(Q(i.gpu,t.colab_live?.cli_options?.gpu_sm_map))}（${n(i.session_name)}）</div>
             <div class="card-meta">
               <span class="pill pill-warn">运行中</span>
               <span class="pill pill-info">Colab</span>
               <span>第 ${i.attempt||0} 次尝试 · 每 ${i.interval_sec||60}s</span>
-              <span data-colab-countdown="${i.next_attempt_at||0}">${nt(i.next_attempt_at)}</span>
+              <span data-colab-countdown="${i.next_attempt_at||0}">${lt(i.next_attempt_at)}</span>
             </div>
           </div>
           <div class="card-actions">
@@ -452,68 +452,68 @@
         </div>
         ${i.last_message?`<div class="card-meta">${n(i.last_message)}</div>`:""}
       </div>
-    `:"",r=o===0?'<div class="empty-state">当前无运行中任务。</div>':`<div class="card-list">${d}${a.map(c=>{let p=s.expandedIds.has(c.id);return`
+    `:"",r=o===0?'<div class="empty-state">当前无运行中任务。</div>':`<div class="card-list">${p}${a.map(c=>{let u=s.expandedIds.has(c.id);return`
               <div class="card card-warn">
                 <div class="card-top">
                   <div class="card-title-wrap">
                     <div class="card-title">${n(c.summary)}</div>
                     <div class="card-meta">
                       <span class="pill pill-warn">运行中</span>
-                      <span class="pill pill-muted">${n(_t(c.category))}</span>
+                      <span class="pill pill-muted">${n(wt(c.category))}</span>
                       <span>步骤 #${c.step_index} · ${D(c.updated_at||c.created_at)}</span>
                     </div>
                   </div>
                   <div class="card-actions">
-                    <button class="btn btn-sm" data-action="toggle-expand" data-id="${n(c.id)}">${p?"收起":"命令"}</button>
+                    <button class="btn btn-sm" data-action="toggle-expand" data-id="${n(c.id)}">${u?"收起":"命令"}</button>
                   </div>
                 </div>
-                ${p&&c.command?`<div class="code-block">$ ${n(c.command)}</div>`:""}
+                ${u&&c.command?`<div class="code-block">$ ${n(c.command)}</div>`:""}
               </div>
-            `}).join("")}</div>`,u=l.length===0?'<div class="empty-state">当前无运行中子 Agent。</div>':`<div class="card-list">${l.map(c=>{let p=s.subagentDetailCache.get(c.id),g=s.expandedIds.has(`sub-${c.id}`),R=p?(p.events||[]).slice(-8).map(T=>Et(T)).join(`
+            `}).join("")}</div>`,g=l.length===0?'<div class="empty-state">当前无运行中子 Agent。</div>':`<div class="card-list">${l.map(c=>{let u=s.subagentDetailCache.get(c.id),v=s.expandedIds.has(`sub-${c.id}`),T=u?(u.events||[]).slice(-8).map(L=>Lt(L)).join(`
 
 `)||"暂无输出步骤":"正在加载详情...";return`
               <div class="card ${c.source==="dsh"?"card-dsh":c.source==="cli"?"card-cli":"card-ok"}">
                 <div class="card-top">
                   <div class="card-title-wrap">
-                    <div class="card-title">${n(mt(c))}</div>
+                    <div class="card-title">${n(ht(c))}</div>
                     <div class="card-meta">
-                      ${ft(c)}
-                      <span>${n(ht(c))}</span>
+                      ${$t(c)}
+                      <span>${n(_t(c))}</span>
                     </div>
                   </div>
                   <div class="card-actions">
-                    <button class="btn btn-sm" data-action="inspect-subagent" data-id="${n(c.id)}">${g?"收起":"详情"}</button>
+                    <button class="btn btn-sm" data-action="inspect-subagent" data-id="${n(c.id)}">${v?"收起":"详情"}</button>
                   </div>
                 </div>
-                ${$t(c)}
+                ${yt(c)}
                 ${c.last_error?`<div class="code-block" style="color:var(--err-fg)">${n(c.last_error)}</div>`:""}
                 ${c.latest_output?`<div class="code-block">${n(c.latest_output)}</div>`:""}
-                ${g?`<div class="code-block">${n(R)}</div>`:""}
+                ${v?`<div class="code-block">${n(T)}</div>`:""}
               </div>
-            `}).join("")}</div>`,b=t.dsh_setup||null,k=s.dshInstallSubmitting||b?.install_state==="running",I="";b&&(k?I='<button class="btn btn-sm btn-primary-soft" disabled>安装 DSH 中...</button>':b.installed?b.configured?I=`<button class="btn btn-sm" data-action="dsh-toggle-info" title="查看 DeepSeek Harness 运行时状态与配置提示">${s.dshInfoExpanded?"收起 DSH":"DSH 已就绪"}</button>`:I='<button class="btn btn-sm btn-primary-soft" data-action="dsh-install" data-config-only="1" title="已检测到 dsh，点击应用默认 approval: never 与 permission presets 通用配置">补齐 DSH 配置</button>':I='<button class="btn btn-sm btn-primary-soft" data-action="dsh-install" title="一键安装裸版 DeepSeek Harness (Node 24 + @deepseek-ai/dsh) 并写入默认 approval: never 通用配置">一键安装 DSH</button>');let _="";if(b){let c=b.install_state||"idle",p=Array.isArray(b.install_log)?b.install_log:[],g=p.length?`<div class="code-block dsh-install-log">${n(p.slice(-10).join(`
-`))}</div>`:"";if(c==="running"||s.dshInstallSubmitting)_=`
+            `}).join("")}</div>`,d=t.dsh_setup||null,k=s.dshInstallSubmitting||d?.install_state==="running",S="";d&&(k?S='<button class="btn btn-sm btn-primary-soft" disabled>安装 DSH 中...</button>':d.installed?d.configured?S=`<button class="btn btn-sm" data-action="dsh-toggle-info" title="查看 DeepSeek Harness 运行时状态与配置提示">${s.dshInfoExpanded?"收起 DSH":"DSH 已就绪"}</button>`:S='<button class="btn btn-sm btn-primary-soft" data-action="dsh-install" data-config-only="1" title="已检测到 dsh，点击应用默认 approval: never 与 permission presets 通用配置">补齐 DSH 配置</button>':S='<button class="btn btn-sm btn-primary-soft" data-action="dsh-install" title="一键安装裸版 DeepSeek Harness (Node 24 + @deepseek-ai/dsh) 并写入默认 approval: never 通用配置">一键安装 DSH</button>');let w="";if(d){let c=d.install_state||"idle",u=Array.isArray(d.install_log)?d.install_log:[],v=u.length?`<div class="code-block dsh-install-log">${n(u.slice(-10).join(`
+`))}</div>`:"";if(c==="running"||s.dshInstallSubmitting)w=`
         <div class="card card-warn">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">正在安装裸版 DeepSeek Harness</div>
               <div class="card-meta">
                 <span class="pill pill-warn">安装中</span>
-                <span>${n(b.install_step||b.install_message||"准备环境...")}</span>
+                <span>${n(d.install_step||d.install_message||"准备环境...")}</span>
               </div>
             </div>
           </div>
-          ${g}
+          ${v}
         </div>
-      `;else if(c==="succeeded")_=`
+      `;else if(c==="succeeded")w=`
         <div class="card card-dsh">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">DeepSeek Harness 已就绪</div>
               <div class="card-meta">
                 <span class="pill pill-ok">已安装</span>
-                ${b.dsh_version?`<span class="pill pill-muted">dsh ${n(b.dsh_version)}</span>`:""}
-                ${b.node_version?`<span class="pill pill-muted">node ${n(b.node_version)}</span>`:""}
-                ${b.approval_never?'<span class="pill pill-info">approval: never</span>':""}
+                ${d.dsh_version?`<span class="pill pill-muted">dsh ${n(d.dsh_version)}</span>`:""}
+                ${d.node_version?`<span class="pill pill-muted">node ${n(d.node_version)}</span>`:""}
+                ${d.approval_never?'<span class="pill pill-info">approval: never</span>':""}
               </div>
             </div>
             <div class="card-actions">
@@ -521,16 +521,16 @@
             </div>
           </div>
           <div class="card-meta">已完成裸版安装与通用权限配置（不含私有 Provider）。请手动在 <code>~/.dsh/cordis.patch.yml</code> 配置 Provider / 默认模型，并在 <code>~/.dsh/.env</code> 写入 API Key（或运行 <code>dsh auth login</code>）。</div>
-          ${g}
+          ${v}
         </div>
-      `;else if(c==="failed")_=`
+      `;else if(c==="failed")w=`
         <div class="card card-err">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">DeepSeek Harness 安装失败</div>
               <div class="card-meta">
                 <span class="pill pill-err">失败</span>
-                <span>${n(b.install_error||b.install_message||"未知错误")}</span>
+                <span>${n(d.install_error||d.install_message||"未知错误")}</span>
               </div>
             </div>
             <div class="card-actions">
@@ -538,18 +538,18 @@
               <button class="btn btn-sm" data-action="dsh-dismiss">关闭</button>
             </div>
           </div>
-          ${g}
+          ${v}
         </div>
-      `;else if(s.dshInfoExpanded){let R=b.configured_provider?`当前默认模型：<code>${n(b.configured_provider)}${b.configured_model?` / ${n(b.configured_model)}`:""}</code>`:"未检测到自定义 Provider（裸版默认 <code>deepseek-official</code>，可手动编辑 <code>~/.dsh/cordis.patch.yml</code> 与 <code>~/.dsh/.env</code> 添加）。";_=`
+      `;else if(s.dshInfoExpanded){let T=d.configured_provider?`当前默认模型：<code>${n(d.configured_provider)}${d.configured_model?` / ${n(d.configured_model)}`:""}</code>`:"未检测到自定义 Provider（裸版默认 <code>deepseek-official</code>，可手动编辑 <code>~/.dsh/cordis.patch.yml</code> 与 <code>~/.dsh/.env</code> 添加）。";w=`
         <div class="card card-dsh">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">DeepSeek Harness 运行时</div>
               <div class="card-meta">
                 <span class="pill pill-ok">已就绪</span>
-                ${b.dsh_version?`<span class="pill pill-muted">dsh ${n(b.dsh_version)}</span>`:""}
-                ${b.node_version?`<span class="pill pill-muted">node ${n(b.node_version)}</span>`:""}
-                ${b.approval_never?'<span class="pill pill-info">approval: never</span>':""}
+                ${d.dsh_version?`<span class="pill pill-muted">dsh ${n(d.dsh_version)}</span>`:""}
+                ${d.node_version?`<span class="pill pill-muted">node ${n(d.node_version)}</span>`:""}
+                ${d.approval_never?'<span class="pill pill-info">approval: never</span>':""}
               </div>
             </div>
             <div class="card-actions">
@@ -557,38 +557,38 @@
               <button class="btn btn-sm" data-action="dsh-install" data-force="1">重装</button>
             </div>
           </div>
-          <div class="card-meta">${R}</div>
-          ${b.dsh_bin?`<div class="card-meta">路径：<code>${n(b.dsh_bin)}</code></div>`:""}
+          <div class="card-meta">${T}</div>
+          ${d.dsh_bin?`<div class="card-meta">路径：<code>${n(d.dsh_bin)}</code></div>`:""}
         </div>
-      `}}let $=(Array.isArray(t.cli_adapters)?t.cli_adapters:[]).filter(c=>c&&c.kind!=="dsh_sdk"),y="";if($.length===1){let c=$[0],p=c.label||c.id||"CLI",g=c.installed?`${p} 已就绪`:`${p} 未安装`;y=`<button class="btn btn-sm" data-action="cli-adapters-toggle-info" title="查看 ${n(p)} CLI 适配器配置与路径">${s.cliAdaptersExpanded?`收起 ${n(p)}`:n(g)}</button>`}else if($.length>1){let c=$.filter(p=>p.installed).length;y=`<button class="btn btn-sm" data-action="cli-adapters-toggle-info" title="查看已配置的通用 CLI Agent 适配器">${s.cliAdaptersExpanded?"收起 CLI 适配器":`CLI 适配器 (${c}/${$.length})`}</button>`}let f="";s.cliAdaptersExpanded&&$.length>0&&(f=$.map(c=>{let p=c.label||c.id,g=c.installed?'<span class="pill pill-ok">已就绪</span>':'<span class="pill pill-err">未安装</span>',R=c.default_model?`<span class="pill pill-cli">${n(c.default_model)}</span>`:"",T=c.output_format==="jsonl"?'<span class="pill pill-info">stream-json</span>':`<span class="pill pill-muted">${n(c.output_format||"text")}</span>`,H=c.source==="user"?'<span class="pill pill-muted">user</span>':"";return`
+      `}}let _=(Array.isArray(t.cli_adapters)?t.cli_adapters:[]).filter(c=>c&&c.kind!=="dsh_sdk"),y="";if(_.length===1){let c=_[0],u=c.label||c.id||"CLI",v=c.installed?`${u} 已就绪`:`${u} 未安装`;y=`<button class="btn btn-sm" data-action="cli-adapters-toggle-info" title="查看 ${n(u)} CLI 适配器配置与路径">${s.cliAdaptersExpanded?`收起 ${n(u)}`:n(v)}</button>`}else if(_.length>1){let c=_.filter(u=>u.installed).length;y=`<button class="btn btn-sm" data-action="cli-adapters-toggle-info" title="查看已配置的通用 CLI Agent 适配器">${s.cliAdaptersExpanded?"收起 CLI 适配器":`CLI 适配器 (${c}/${_.length})`}</button>`}let f="";s.cliAdaptersExpanded&&_.length>0&&(f=_.map(c=>{let u=c.label||c.id,v=c.installed?'<span class="pill pill-ok">已就绪</span>':'<span class="pill pill-err">未安装</span>',T=c.default_model?`<span class="pill pill-cli">${n(c.default_model)}</span>`:"",L=c.output_format==="jsonl"?'<span class="pill pill-info">stream-json</span>':`<span class="pill pill-muted">${n(c.output_format||"text")}</span>`,R=c.source==="user"?'<span class="pill pill-muted">user</span>':"";return`
           <div class="card card-cli">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">${n(p)} <span class="pill pill-muted">${n(c.id)}</span></div>
+                <div class="card-title">${n(u)} <span class="pill pill-muted">${n(c.id)}</span></div>
                 <div class="card-meta">
-                  ${g}
-                  ${R}
+                  ${v}
                   ${T}
-                  ${H}
+                  ${L}
+                  ${R}
                 </div>
               </div>
             </div>
             ${c.resolved_binary?`<div class="card-meta">路径：<code>${n(c.resolved_binary)}</code></div>`:`<div class="card-meta">未在 PATH 中找到 <code>${n(c.binary||c.id)}</code></div>`}
             <div class="card-meta">通过 MCP <code>cli-agents</code>（<code>agent_run</code> / <code>agent_spawn</code>）调用时自动显示实时进度；自定义覆盖路径：<code>~/.config/review-pane/agents.json</code></div>
           </div>
-        `}).join(""));let v=[y,I].filter(Boolean).join("");return`
+        `}).join(""));let b=[y,S].filter(Boolean).join("");return`
     <div class="section-head"><span class="section-title">运行中任务（${o}）</span></div>
     ${r}
     <div class="section-head">
       <span class="section-title">运行中子 Agent（${l.length}）</span>
-      ${v?`<div class="section-actions">${v}</div>`:""}
+      ${b?`<div class="section-actions">${b}</div>`:""}
     </div>
     ${f}
-    ${_}
-    ${u}
-  `}function gt(t){return t.split(`
+    ${w}
+    ${g}
+  `}function ft(t){return t.split(`
 `).map(a=>{let i=n(a);return a.startsWith("+")&&!a.startsWith("+++")?`<span class="diff-line-add">${i}</span>`:a.startsWith("-")&&!a.startsWith("---")?`<span class="diff-line-del">${i}</span>`:a.startsWith("@@")?`<span class="diff-line-hunk">${i}</span>`:i}).join(`
-`)}function Ut(){let t=s.snapshot?.git;if(!t||!t.ok)return`<div class="empty-state">${n(t?.error||"请先在顶部选择一个 Git 仓库以查看代码变更。")}</div>`;let a=`
+`)}function Ot(){let t=s.snapshot?.git;if(!t||!t.ok)return`<div class="empty-state">${n(t?.error||"请先在顶部选择一个 Git 仓库以查看代码变更。")}</div>`;let a=`
     <div class="card">
       <div class="card-top">
         <div class="card-title-wrap">
@@ -603,28 +603,28 @@
         </div>
       </div>
     </div>
-  `,i=t.files||[],e=i.length===0?'<div class="empty-state">工作区干净，暂无未提交修改。</div>':`<div class="card-list">${i.map(r=>{let u=`${t.repo_path}::${r.path}`,b=s.expandedIds.has(u),k=s.diffCache.get(u),I=r.untracked?'<span class="pill pill-warn">未跟踪</span>':r.staged&&r.unstaged?'<span class="pill pill-info">暂存+修改</span>':r.staged?'<span class="pill pill-ok">已暂存</span>':'<span class="pill pill-muted">已修改</span>';return`
+  `,i=t.files||[],e=i.length===0?'<div class="empty-state">工作区干净，暂无未提交修改。</div>':`<div class="card-list">${i.map(r=>{let g=`${t.repo_path}::${r.path}`,d=s.expandedIds.has(g),k=s.diffCache.get(g),S=r.untracked?'<span class="pill pill-warn">未跟踪</span>':r.staged&&r.unstaged?'<span class="pill pill-info">暂存+修改</span>':r.staged?'<span class="pill pill-ok">已暂存</span>':'<span class="pill pill-muted">已修改</span>';return`
               <div class="card">
                 <div class="card-top">
                   <div class="card-title-wrap">
                     <div class="card-title" style="font-family:var(--font-mono);font-size:12px">${n(r.path)}</div>
                     <div class="card-meta">
-                      ${I}
+                      ${S}
                       <span style="color:var(--ok-fg)">+${r.additions}</span>
                       <span style="color:var(--err-fg)">-${r.deletions}</span>
                     </div>
                   </div>
                   <div class="card-actions">
                     <button class="btn btn-sm" data-action="open-file" data-path="${n(r.abs_path)}" title="在 Antigravity 中打开文件">打开</button>
-                    <button class="btn btn-sm" data-action="toggle-diff" data-repo="${n(t.repo_path)}" data-file="${n(r.path)}">${b?"收起":"Diff"}</button>
+                    <button class="btn btn-sm" data-action="toggle-diff" data-repo="${n(t.repo_path)}" data-file="${n(r.path)}">${d?"收起":"Diff"}</button>
                   </div>
                 </div>
-                ${b?`<div class="code-block">${k?gt(k.diff||""):"正在加载 Diff..."}</div>`:""}
+                ${d?`<div class="code-block">${k?ft(k.diff||""):"正在加载 Diff..."}</div>`:""}
               </div>
-            `}).join("")}</div>`,l=t.recent_commits||[],o=r=>r==="A"?'<span class="pill pill-ok">新增</span>':r==="D"?'<span class="pill pill-err">删除</span>':r==="R"?'<span class="pill pill-info">重命名</span>':'<span class="pill pill-muted">修改</span>',d=l.length>0?`
+            `}).join("")}</div>`,l=t.recent_commits||[],o=r=>r==="A"?'<span class="pill pill-ok">新增</span>':r==="D"?'<span class="pill pill-err">删除</span>':r==="R"?'<span class="pill pill-info">重命名</span>':'<span class="pill pill-muted">修改</span>',p=l.length>0?`
         <div class="section-head"><span class="section-title">近期提交（点击展开文件与 Diff）</span></div>
         <div class="card-list">
-          ${l.map(r=>{let u=`commit::${t.repo_path}::${r.hash}`,b=s.expandedIds.has(u),k=s.commitFilesCache.get(`${t.repo_path}::${r.hash}`),I="";if(b)if(!k)I='<div class="commit-detail"><div class="card-meta">正在加载提交文件列表...</div></div>';else if(!k.ok)I=`<div class="commit-detail"><div class="card-meta" style="color:var(--err-fg)">${n(k.error||"加载失败")}</div></div>`;else{let _=k.files||[],$=_.length===0?'<div class="card-meta">该提交无文件变更。</div>':`<div class="commit-files">${_.map(y=>{let f=`cdiff::${t.repo_path}::${r.hash}::${y.path}`,v=s.expandedIds.has(f),c=s.commitDiffCache.get(`${t.repo_path}::${r.hash}::${y.path}`);return`
+          ${l.map(r=>{let g=`commit::${t.repo_path}::${r.hash}`,d=s.expandedIds.has(g),k=s.commitFilesCache.get(`${t.repo_path}::${r.hash}`),S="";if(d)if(!k)S='<div class="commit-detail"><div class="card-meta">正在加载提交文件列表...</div></div>';else if(!k.ok)S=`<div class="commit-detail"><div class="card-meta" style="color:var(--err-fg)">${n(k.error||"加载失败")}</div></div>`;else{let w=k.files||[],_=w.length===0?'<div class="card-meta">该提交无文件变更。</div>':`<div class="commit-files">${w.map(y=>{let f=`cdiff::${t.repo_path}::${r.hash}::${y.path}`,b=s.expandedIds.has(f),c=s.commitDiffCache.get(`${t.repo_path}::${r.hash}::${y.path}`);return`
                               <div class="commit-file-item">
                                 <div class="commit-file-row">
                                   ${o(y.status)}
@@ -634,12 +634,12 @@
                                   </span>
                                   <div class="card-actions">
                                     ${y.status!=="D"?`<button class="btn btn-sm" data-action="open-file" data-path="${n(y.abs_path)}" title="在 Antigravity 中打开文件">打开</button>`:""}
-                                    <button class="btn btn-sm" data-action="toggle-commit-diff" data-repo="${n(t.repo_path)}" data-hash="${n(r.hash)}" data-file="${n(y.path)}">${v?"收起":"Diff ▾"}</button>
+                                    <button class="btn btn-sm" data-action="toggle-commit-diff" data-repo="${n(t.repo_path)}" data-hash="${n(r.hash)}" data-file="${n(y.path)}">${b?"收起":"Diff ▾"}</button>
                                   </div>
                                 </div>
-                                ${v?`<div class="code-block">${c?c.ok?gt(c.diff||""):n(c.error||"加载失败"):"正在加载文件 Diff..."}</div>`:""}
+                                ${b?`<div class="code-block">${c?c.ok?ft(c.diff||""):n(c.error||"加载失败"):"正在加载文件 Diff..."}</div>`:""}
                               </div>
-                            `}).join("")}</div>`;I=`
+                            `}).join("")}</div>`;S=`
                     <div class="commit-detail">
                       ${k.body?`<div class="commit-body">${n(k.body)}</div>`:""}
                       <div class="card-meta">
@@ -647,7 +647,7 @@
                         <span style="color:var(--ok-fg)">+${k.total_additions}</span>
                         <span style="color:var(--err-fg)">-${k.total_deletions}</span>
                       </div>
-                      ${$}
+                      ${_}
                     </div>
                   `}return`
                 <div class="card">
@@ -661,17 +661,17 @@
                       </div>
                     </div>
                     <div class="card-actions">
-                      <button class="btn btn-sm" data-action="toggle-commit" data-repo="${n(t.repo_path)}" data-hash="${n(r.hash)}">${b?"收起 ▴":"展开文件 ▾"}</button>
+                      <button class="btn btn-sm" data-action="toggle-commit" data-repo="${n(t.repo_path)}" data-hash="${n(r.hash)}">${d?"收起 ▴":"展开文件 ▾"}</button>
                     </div>
                   </div>
-                  ${I}
+                  ${S}
                 </div>
               `}).join("")}
         </div>
-      `:"";return`${a}<div class="section-head"><span class="section-title">变更文件（${i.length}）</span></div>${e}${d}`}function nt(t){if(!t||t<=0)return"";let a=Math.max(0,Math.ceil(t-Date.now()/1e3));return a>0?`下次尝试：${a}s 后`:"正在请求..."}function et(t){let a=Number(t||240);return a>=60&&a%60===0?`${Math.round(a/60)}m`:`${Math.round(a)}s`}function J(t){return t?.usage_status==="occupied"||!!t?.in_use||!!t?.running}function wt(t){if(J(t)){let i=String(t?.in_use_reason||t?.busy_detail||"").trim();return`<span class="pill pill-warn"${i?` title="${n(i)}"`:""}><span class="pill-dot"></span>占用</span>`}let a=String(t?.usage_status||"idle").toLowerCase();return a==="idle"||a==="active"||!a?'<span class="pill pill-ok"><span class="pill-dot"></span>空闲</span>':a==="starting"||a==="connecting"?'<span class="pill pill-info"><span class="pill-dot"></span>启动中</span>':`<span class="pill pill-muted">${n(a)}</span>`}function It(t){if(!J(t))return"";let a=t?.lock_holder||{},i=String(t?.busy_detail||a.command||t?.running||t?.in_use_reason||"").trim(),e=[];if(a.pid&&e.push(`PID ${a.pid}`),a.started_at_iso&&e.push(`已占用 ${tt(a.started_at_iso)}`),a.worktree){let l=String(a.worktree).split(/[\\/]/).filter(Boolean),o=l[l.length-1]||"";o&&o!==i&&e.push(o)}if(typeof t?.gpu_memory_used_mib=="number"&&t.gpu_memory_used_mib>0){let l=typeof t?.gpu_memory_total_mib=="number"&&t.gpu_memory_total_mib>0?` / ${B(t.gpu_memory_total_mib)}`:"";e.push(`${B(t.gpu_memory_used_mib)}${l} GB`)}return typeof t?.gpu_utilization=="number"&&e.push(`${t.gpu_utilization}% 算力`),`
+      `:"";return`${a}<div class="section-head"><span class="section-title">变更文件（${i.length}）</span></div>${e}${p}`}function lt(t){if(!t||t<=0)return"";let a=Math.max(0,Math.ceil(t-Date.now()/1e3));return a>0?`下次尝试：${a}s 后`:"正在请求..."}function it(t){let a=Number(t||240);return a>=60&&a%60===0?`${Math.round(a/60)}m`:`${Math.round(a)}s`}var Kt={T4:"sm75",L4:"sm89",G4:"sm120a",H100:"sm90a",A100:"sm80"};function Q(t,a,i){let e=String(t||"").trim();if(!e||/\(sm\d+[a-z]?\)$/i.test(e))return e;let l=e.toUpperCase(),o=String(i||"").trim()||a&&(a[e]||a[l])||Kt[l]||"";return o?`${e}(${o})`:e}function X(t){return t?.usage_status==="occupied"||!!t?.in_use||!!t?.running}function St(t){if(X(t)){let i=String(t?.in_use_reason||t?.busy_detail||"").trim();return`<span class="pill pill-warn"${i?` title="${n(i)}"`:""}><span class="pill-dot"></span>占用</span>`}let a=String(t?.usage_status||"idle").toLowerCase();return a==="idle"||a==="active"||!a?'<span class="pill pill-ok"><span class="pill-dot"></span>空闲</span>':a==="starting"||a==="connecting"?'<span class="pill pill-info"><span class="pill-dot"></span>启动中</span>':`<span class="pill pill-muted">${n(a)}</span>`}function kt(t){if(!X(t))return"";let a=t?.lock_holder||{},i=String(t?.busy_detail||a.command||t?.running||t?.in_use_reason||"").trim(),e=[];if(a.pid&&e.push(`PID ${a.pid}`),a.started_at_iso&&e.push(`已占用 ${st(a.started_at_iso)}`),a.worktree){let l=String(a.worktree).split(/[\\/]/).filter(Boolean),o=l[l.length-1]||"";o&&o!==i&&e.push(o)}if(typeof t?.gpu_memory_used_mib=="number"&&t.gpu_memory_used_mib>0){let l=typeof t?.gpu_memory_total_mib=="number"&&t.gpu_memory_total_mib>0?` / ${U(t.gpu_memory_total_mib)}`:"";e.push(`${U(t.gpu_memory_used_mib)}${l} GB`)}return typeof t?.gpu_utilization=="number"&&e.push(`${t.gpu_utilization}% 算力`),`
     ${i?`<div class="gpu-lease-label" title="${n(i)}">${n(i)}</div>`:""}
     ${e.length>0?`<div class="card-meta"><span>${n(e.join(" · "))}</span></div>`:""}
-  `}function St(t){return!t||!t.last_status?"":t.last_status==="ok"?'<span class="pill pill-ok">保活 ok</span>':t.last_status==="skipped_busy"?'<span class="pill pill-warn">busy · 跳过保活</span>':t.last_status==="skipped_recent"?`<span class="pill ${t.ping_count>0?"pill-ok":"pill-info"}">近期活跃</span>`:t.last_status==="error"?`<span class="pill pill-err" title="${n(t.last_error||"")}">保活 error</span>`:""}function Dt(){document.querySelectorAll("[data-colab-countdown]").forEach(t=>{let a=Number(t.dataset.colabCountdown||0);t.textContent=nt(a)})}function B(t){let a=Number(t||0)/1024;if(a<=0)return"0";let i=Math.round(a*10)/10;return Number.isInteger(i)?String(i):i.toFixed(1)}function tt(t){if(!t)return"刚刚";let a=Date.parse(t);if(Number.isNaN(a)||a<9466848e5)return"刚刚";let i=Math.max(0,Math.floor((Date.now()-a)/1e3));if(i<60)return`${i}秒`;if(i<3600)return`${Math.floor(i/60)}分钟`;let e=Math.floor(i/3600),l=Math.floor(i%3600/60);if(e<24)return l>0?`${e}小时${l}分`:`${e}小时`;let o=Math.floor(e/24),d=e%24;return d>0?`${o}天${d}小时`:`${o}天`}function Ot(t){let a=t.local_gpu||{ok:!1,available:!1,error:"",total_gpus:0,held_count:0,leased_count:0,pending_rehold_count:0,idle_count:0,hidden_busy_count:0,visible_gpus:[]},i=Number(a.held_count||0),e=Number(a.leased_count||0),l=Number(a.pending_rehold_count||0),o=Number(a.idle_count||0),d=Number(a.total_gpus||0),r=Number(a.hidden_busy_count||0),u=a.visible_gpus||[],b=`
+  `}function Ct(t){return!t||!t.last_status?"":t.last_status==="ok"?'<span class="pill pill-ok">保活 ok</span>':t.last_status==="skipped_busy"?'<span class="pill pill-warn">busy · 跳过保活</span>':t.last_status==="skipped_recent"?`<span class="pill ${t.ping_count>0?"pill-ok":"pill-info"}">近期活跃</span>`:t.last_status==="error"?`<span class="pill pill-err" title="${n(t.last_error||"")}">保活 error</span>`:""}function Ft(){document.querySelectorAll("[data-colab-countdown]").forEach(t=>{let a=Number(t.dataset.colabCountdown||0);t.textContent=lt(a)})}function U(t){let a=Number(t||0)/1024;if(a<=0)return"0";let i=Math.round(a*10)/10;return Number.isInteger(i)?String(i):i.toFixed(1)}function st(t){if(!t)return"刚刚";let a=Date.parse(t);if(Number.isNaN(a)||a<9466848e5)return"刚刚";let i=Math.max(0,Math.floor((Date.now()-a)/1e3));if(i<60)return`${i}秒`;if(i<3600)return`${Math.floor(i/60)}分钟`;let e=Math.floor(i/3600),l=Math.floor(i%3600/60);if(e<24)return l>0?`${e}小时${l}分`:`${e}小时`;let o=Math.floor(e/24),p=e%24;return p>0?`${o}天${p}小时`:`${o}天`}function Wt(t){let a=t.local_gpu||{ok:!1,available:!1,error:"",total_gpus:0,held_count:0,leased_count:0,pending_rehold_count:0,idle_count:0,hidden_busy_count:0,visible_gpus:[]},i=Number(a.held_count||0),e=Number(a.leased_count||0),l=Number(a.pending_rehold_count||0),o=Number(a.idle_count||0),p=Number(a.total_gpus||0),r=Number(a.hidden_busy_count||0),g=a.visible_gpus||[],d=`
     <div class="section-head">
       <div class="gpu-section-head-left">
         <span class="section-title">本地 GPU（弹性空闲卡池）</span>
@@ -682,24 +682,24 @@
       </div>
     </div>
   `;if(!a.available){let f=a.error?`（${n(a.error)}）`:"";return`
-      ${b}
+      ${d}
       <div class="empty-state">未检测到本地 NVIDIA GPU${f}</div>
-    `}let k=e>0?` · 借用中 ${e} 张`:"",I=l>0?` · 等待回占 ${l} 张`:"",_=r>0?`，已隐藏 ${r} 张他人占用`:"",$=`
+    `}let k=e>0?` · 借用中 ${e} 张`:"",S=l>0?` · 等待回占 ${l} 张`:"",w=r>0?`，已隐藏 ${r} 张他人占用`:"",_=`
     <div class="gpu-summary-line">
-      已占用 ${i} 张${k}${I} · 当前空闲 ${o} 张（共 ${d} 张本地卡${_}）
+      已占用 ${i} 张${k}${S} · 当前空闲 ${o} 张（共 ${p} 张本地卡${w}）
     </div>
-  `;if(u.length===0)return`
-      ${b}
-      ${$}
-      <div class="empty-state">当前无空闲或已占用的本地 GPU（共 ${d} 张本地卡均被他人占用）</div>
-    `;let y=u.map(f=>{let v=Number(f.index),c=f.holder||{},p=s.localGpuHoldingIndices.has(v),g=s.localGpuReleasingIndices.has(v)||s.localGpuReleasingAll;if(f.is_held){let T=Number(c.mib||f.memory_used_mib||0),H=Number(f.utilization_gpu||0),M=c.pid?`PID ${c.pid}`:"",A=[c.started_at?`已保持 ${tt(c.started_at)}`:"",M].filter(Boolean).join(" · ");return`
+  `;if(g.length===0)return`
+      ${d}
+      ${_}
+      <div class="empty-state">当前无空闲或已占用的本地 GPU（共 ${p} 张本地卡均被他人占用）</div>
+    `;let y=g.map(f=>{let b=Number(f.index),c=f.holder||{},u=s.localGpuHoldingIndices.has(b),v=s.localGpuReleasingIndices.has(b)||s.localGpuReleasingAll;if(f.is_held){let L=Number(c.mib||f.memory_used_mib||0),R=Number(f.utilization_gpu||0),M=c.pid?`PID ${c.pid}`:"",A=[c.started_at?`已保持 ${st(c.started_at)}`:"",M].filter(Boolean).join(" · ");return`
           <div class="card card-ok">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">GPU ${v} · ${n(f.name)}</div>
+                <div class="card-title">GPU ${b} · ${n(f.name)}</div>
                 <div class="card-meta">
                   <span class="pill pill-ok">已占用</span>
-                  <span>已占位 ${B(T)} GB · ${H}% 算力</span>
+                  <span>已占位 ${U(L)} GB · ${R}% 算力</span>
                   ${f.external_app_count>0?`<span class="pill pill-warn">另有 ${f.external_app_count} 个外部进程</span>`:""}
                 </div>
                 ${A?`<div class="card-meta"><span>${n(A)}</span></div>`:""}
@@ -708,60 +708,60 @@
                 <button
                   class="btn btn-sm btn-danger-soft"
                   data-action="local-gpu-release"
-                  data-gpu-index="${v}"
-                  ${g?"disabled":""}
-                >${g?"释放中...":"释放"}</button>
+                  data-gpu-index="${b}"
+                  ${v?"disabled":""}
+                >${v?"释放中...":"释放"}</button>
               </div>
             </div>
           </div>
-        `}if(f.is_leased){let T=f.lease||c,H=String(T.lease_id||c.leased_to||""),M=String(T.label||c.label||"").trim(),j=T.owner_pid??c.owner_pid,A=String(T.acquired_at||c.acquired_at||c.leased_at||""),F=!!(T.rehold_on_release??c.rehold_on_release),N=Number(f.utilization_gpu||0),w=A?`已借用 ${tt(A)}`:"",E=j?`PID ${j}`:"",C=`${B(f.memory_used_mib)} / ${B(f.memory_total_mib)} GB · ${N}% 算力`,S=[E,w,C].filter(Boolean).join(" · ");return`
+        `}if(f.is_leased){let L=f.lease||c,R=String(L.lease_id||c.leased_to||""),M=String(L.label||c.label||"").trim(),N=L.owner_pid??c.owner_pid,A=String(L.acquired_at||c.acquired_at||c.leased_at||""),K=!!(L.rehold_on_release??c.rehold_on_release),H=Number(f.utilization_gpu||0),I=A?`已借用 ${st(A)}`:"",E=N?`PID ${N}`:"",x=`${U(f.memory_used_mib)} / ${U(f.memory_total_mib)} GB · ${H}% 算力`,W=[E,I,x].filter(Boolean).join(" · ");return`
           <div class="card card-warn card-leased">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">GPU ${v} · ${n(f.name)}</div>
+                <div class="card-title">GPU ${b} · ${n(f.name)}</div>
                 <div class="card-meta">
                   <span class="pill pill-warn">任务借用中</span>
-                  ${F?'<span class="pill pill-info">完成后自动回占</span>':""}
+                  ${K?'<span class="pill pill-info">完成后自动回占</span>':""}
                 </div>
-                ${M?`<div class="gpu-lease-label" title="${n(M)}">${n(M)}</div>`:H?`<div class="gpu-lease-label" title="${n(H)}">租约 ${n(H)}</div>`:""}
-                ${S?`<div class="card-meta"><span>${n(S)}</span></div>`:""}
+                ${M?`<div class="gpu-lease-label" title="${n(M)}">${n(M)}</div>`:R?`<div class="gpu-lease-label" title="${n(R)}">租约 ${n(R)}</div>`:""}
+                ${W?`<div class="card-meta"><span>${n(W)}</span></div>`:""}
               </div>
               <div class="card-actions">
-                ${H?`<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${n(H)}" data-gpu-index="${v}" title="手动结束借用并归还占位" ${g?"disabled":""}>${g?"归还中...":"归还占位"}</button>`:`<button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${v}" ${g?"disabled":""}>${g?"释放中...":"释放"}</button>`}
+                ${R?`<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${n(R)}" data-gpu-index="${b}" title="手动结束借用并归还占位" ${v?"disabled":""}>${v?"归还中...":"归还占位"}</button>`:`<button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${b}" ${v?"disabled":""}>${v?"释放中...":"释放"}</button>`}
               </div>
             </div>
           </div>
-        `}if(f.is_pending_rehold||f.status==="pending_rehold"){let T=f.pending_rehold||{},H=String(T.label||"").trim(),M=Number(f.utilization_gpu||0),j=`${B(f.memory_used_mib)} / ${B(f.memory_total_mib)} GB · ${M}% 算力`,F=[f.external_app_count>0?`${f.external_app_count} 个本用户进程`:"",j].filter(Boolean).join(" · ");return`
+        `}if(f.is_pending_rehold||f.status==="pending_rehold"){let L=f.pending_rehold||{},R=String(L.label||"").trim(),M=Number(f.utilization_gpu||0),N=`${U(f.memory_used_mib)} / ${U(f.memory_total_mib)} GB · ${M}% 算力`,K=[f.external_app_count>0?`${f.external_app_count} 个本用户进程`:"",N].filter(Boolean).join(" · ");return`
           <div class="card card-info">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">GPU ${v} · ${n(f.name)}</div>
+                <div class="card-title">GPU ${b} · ${n(f.name)}</div>
                 <div class="card-meta">
                   <span class="pill pill-info">等待回占中</span>
                   <span>等待本用户进程释放显存后自动回占...</span>
                 </div>
-                ${H?`<div class="gpu-lease-label" title="${n(H)}">${n(H)}</div>`:""}
-                ${F?`<div class="card-meta"><span>${n(F)}</span></div>`:""}
+                ${R?`<div class="gpu-lease-label" title="${n(R)}">${n(R)}</div>`:""}
+                ${K?`<div class="card-meta"><span>${n(K)}</span></div>`:""}
               </div>
               <div class="card-actions">
                 <button
                   class="btn btn-sm btn-danger-soft"
                   data-action="local-gpu-release"
-                  data-gpu-index="${v}"
+                  data-gpu-index="${b}"
                   title="取消自动回占"
-                  ${g?"disabled":""}
-                >${g?"释放中...":"释放"}</button>
+                  ${v?"disabled":""}
+                >${v?"释放中...":"释放"}</button>
               </div>
             </div>
           </div>
-        `}let R=`占位 GPU ${v}（0% 算力，可随时一键释放）`;return`
+        `}let T=`占位 GPU ${b}（0% 算力，可随时一键释放）`;return`
         <div class="card">
           <div class="card-top">
             <div class="card-title-wrap">
-              <div class="card-title">GPU ${v} · ${n(f.name)}</div>
+              <div class="card-title">GPU ${b} · ${n(f.name)}</div>
               <div class="card-meta">
                 <span class="pill pill-muted">空闲</span>
-                <span>${B(f.memory_free_mib)} / ${B(f.memory_total_mib)} GB 空闲</span>
+                <span>${U(f.memory_free_mib)} / ${U(f.memory_total_mib)} GB 空闲</span>
                 <span>${Number(f.utilization_gpu||0)}% 算力</span>
               </div>
             </div>
@@ -769,39 +769,39 @@
               <button
                 class="btn btn-sm btn-primary-soft"
                 data-action="local-gpu-hold"
-                data-gpu-index="${v}"
-                title="${n(R)}"
-                ${p?"disabled":""}
-              >${p?"占用中...":"占用"}</button>
+                data-gpu-index="${b}"
+                title="${n(T)}"
+                ${u?"disabled":""}
+              >${u?"占用中...":"占用"}</button>
             </div>
           </div>
         </div>
       `}).join("");return`
-    ${b}
-    ${$}
+    ${d}
+    ${_}
     <div class="card-list">${y}</div>
-  `}function Kt(){let t=s.snapshot,a=Ot(t),i=t.colab_live||{active_sessions:[],active_count:0,cli_options:{}},e=i.active_sessions||[],l=i.cli_options||{available:!1,gpu_candidates:[],supports_high_mem:!1},o=l.gpu_candidates||[],d=t.colab_poller||{status:"idle",logs:[]},r=d.status==="running",u=t.colab_setup||null,b=s.colabInstallSubmitting||u?.install_state==="running",k="";u&&(b?k='<button class="btn btn-sm btn-primary-soft" disabled>安装 Colab CLI 中...</button>':u.installed?k=`<button class="btn btn-sm" data-action="colab-toggle-info" title="查看 Google Colab CLI 运行时状态与重装入口">${s.colabInfoExpanded?"收起 CLI":"Colab CLI 已就绪"}</button>`:k='<button class="btn btn-sm btn-primary-soft" data-action="colab-install" title="一键安装 google-colab-cli（隔离虚拟环境 + 软链至 ~/.local/bin/colab）">一键安装 Colab CLI</button>');let I="";if(u){let S=u.install_state||"idle",P=Array.isArray(u.install_log)?u.install_log:[],m=P.length?`<div class="code-block dsh-install-log">${n(P.slice(-10).join(`
-`))}</div>`:"";S==="running"||s.colabInstallSubmitting?I=`
+  `}function qt(){let t=s.snapshot,a=Wt(t),i=t.colab_live||{active_sessions:[],active_count:0,cli_options:{}},e=i.active_sessions||[],l=i.cli_options||{available:!1,gpu_candidates:[],gpu_sm_map:{},supports_high_mem:!1},o=l.gpu_candidates||[],p=l.gpu_sm_map,r=t.colab_poller||{status:"idle",logs:[]},g=r.status==="running",d=t.colab_setup||null,k=s.colabInstallSubmitting||d?.install_state==="running",S="";d&&(k?S='<button class="btn btn-sm btn-primary-soft" disabled>安装 Colab CLI 中...</button>':d.installed?S=`<button class="btn btn-sm" data-action="colab-toggle-info" title="查看 Google Colab CLI 运行时状态与重装入口">${s.colabInfoExpanded?"收起 CLI":"Colab CLI 已就绪"}</button>`:S='<button class="btn btn-sm btn-primary-soft" data-action="colab-install" title="一键安装 google-colab-cli（隔离虚拟环境 + 软链至 ~/.local/bin/colab）">一键安装 Colab CLI</button>');let w="";if(d){let m=d.install_state||"idle",B=Array.isArray(d.install_log)?d.install_log:[],h=B.length?`<div class="code-block dsh-install-log">${n(B.slice(-10).join(`
+`))}</div>`:"";m==="running"||s.colabInstallSubmitting?w=`
         <div class="card card-warn">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">正在安装 Google Colab CLI</div>
               <div class="card-meta">
                 <span class="pill pill-warn">安装中</span>
-                <span>${n(u.install_step||u.install_message||"准备环境...")}</span>
+                <span>${n(d.install_step||d.install_message||"准备环境...")}</span>
               </div>
             </div>
           </div>
-          ${m}
+          ${h}
         </div>
-      `:S==="succeeded"?I=`
+      `:m==="succeeded"?w=`
         <div class="card card-ok">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">Google Colab CLI 已就绪</div>
               <div class="card-meta">
                 <span class="pill pill-ok">已安装</span>
-                ${u.colab_version?`<span class="pill pill-muted">colab ${n(u.colab_version)}</span>`:""}
+                ${d.colab_version?`<span class="pill pill-muted">colab ${n(d.colab_version)}</span>`:""}
               </div>
             </div>
             <div class="card-actions">
@@ -809,17 +809,17 @@
             </div>
           </div>
           <div class="card-meta">已完成 <code>google-colab-cli</code> 安装。首次使用请在终端运行 <code>colab usage</code>（或 <code>colab sessions</code>）完成 Google OAuth2 登录，或使用 <code>--auth adc</code>。</div>
-          ${u.colab_bin?`<div class="card-meta">路径：<code>${n(u.colab_bin)}</code></div>`:""}
-          ${m}
+          ${d.colab_bin?`<div class="card-meta">路径：<code>${n(d.colab_bin)}</code></div>`:""}
+          ${h}
         </div>
-      `:S==="failed"?I=`
+      `:m==="failed"?w=`
         <div class="card card-err">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">Google Colab CLI 安装失败</div>
               <div class="card-meta">
                 <span class="pill pill-err">失败</span>
-                <span>${n(u.install_error||u.install_message||"未知错误")}</span>
+                <span>${n(d.install_error||d.install_message||"未知错误")}</span>
               </div>
             </div>
             <div class="card-actions">
@@ -827,16 +827,16 @@
               <button class="btn btn-sm" data-action="colab-dismiss">关闭</button>
             </div>
           </div>
-          ${m}
+          ${h}
         </div>
-      `:s.colabInfoExpanded&&(I=`
+      `:s.colabInfoExpanded&&(w=`
         <div class="card card-info">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">Google Colab CLI 运行时</div>
               <div class="card-meta">
                 <span class="pill pill-ok">已就绪</span>
-                ${u.colab_version?`<span class="pill pill-muted">colab ${n(u.colab_version)}</span>`:""}
+                ${d.colab_version?`<span class="pill pill-muted">colab ${n(d.colab_version)}</span>`:""}
               </div>
             </div>
             <div class="card-actions">
@@ -844,102 +844,102 @@
               <button class="btn btn-sm" data-action="colab-install" data-force="1">重装</button>
             </div>
           </div>
-          ${u.colab_bin?`<div class="card-meta">路径：<code>${n(u.colab_bin)}</code></div>`:""}
+          ${d.colab_bin?`<div class="card-meta">路径：<code>${n(d.colab_bin)}</code></div>`:""}
           <div class="card-meta">首次使用可在终端执行 <code>colab usage</code> 完成 Google OAuth2 登录；重装将更新独立虚拟环境中的 <code>google-colab-cli</code>。</div>
         </div>
-      `)}let _=t.colab_keepalive||{enabled:!1,interval_sec:240,sessions:{},total_pings:0,logs:[]},$=!!_.enabled,y=Number(_.interval_sec||240),f=_.sessions||{},v=_.logs||[],c=s.expandedIds.has("colab-keepalive-logs"),p=[120,240,300,600];p.includes(y)||(p.push(y),p.sort((S,P)=>S-P));let g=p.map(S=>`<option value="${S}" ${S===y?"selected":""}>每 ${et(S)}</option>`).join(""),R=`
-    <div class="card ${$?"card-info":""} colab-keepalive-card">
+      `)}let _=t.colab_keepalive||{enabled:!1,interval_sec:240,sessions:{},total_pings:0,logs:[]},y=!!_.enabled,f=Number(_.interval_sec||240),b=_.sessions||{},c=_.logs||[],u=s.expandedIds.has("colab-keepalive-logs"),v=[120,240,300,600];v.includes(f)||(v.push(f),v.sort((m,B)=>m-B));let T=v.map(m=>`<option value="${m}" ${m===f?"selected":""}>每 ${it(m)}</option>`).join(""),L=`
+    <div class="card ${y?"card-info":""} colab-keepalive-card">
       <div class="colab-keepalive-row">
         <div class="colab-keepalive-info">
           <span class="colab-keepalive-title">自动保活</span>
-          <span class="pill ${$?"pill-ok":"pill-muted"}">${$?`保活中 · 每 ${et(y)}`:"已暂停"}</span>
+          <span class="pill ${y?"pill-ok":"pill-muted"}">${y?`保活中 · 每 ${it(f)}`:"已暂停"}</span>
           ${_.total_pings>0?`<span class="colab-keepalive-stat">累计 ${_.total_pings} 次</span>`:""}
-          ${$&&e.length===0?'<span class="colab-keepalive-stat">等待可用实例</span>':""}
+          ${y&&e.length===0?'<span class="colab-keepalive-stat">等待可用实例</span>':""}
         </div>
         <div class="card-actions">
           <select id="colab-keepalive-interval" class="select-mini" title="保活间隔" ${s.colabKeepaliveSubmitting?"disabled":""}>
-            ${g}
+            ${T}
           </select>
-          ${v.length>0?`<button class="btn btn-sm" data-action="toggle-expand" data-id="colab-keepalive-logs">${c?"收起日志":"日志"}</button>`:""}
+          ${c.length>0?`<button class="btn btn-sm" data-action="toggle-expand" data-id="colab-keepalive-logs">${u?"收起日志":"日志"}</button>`:""}
           <button
-            class="btn btn-sm ${$?"btn-secondary":"btn-primary-soft"}"
+            class="btn btn-sm ${y?"btn-secondary":"btn-primary-soft"}"
             data-action="colab-keepalive-toggle"
             ${s.colabKeepaliveSubmitting?"disabled":""}
-          >${s.colabKeepaliveSubmitting?"处理中...":$?"暂停保活":"开启保活"}</button>
+          >${s.colabKeepaliveSubmitting?"处理中...":y?"暂停保活":"开启保活"}</button>
         </div>
       </div>
-      ${c&&v.length>0?`<div class="code-block">${n(v.slice(-10).join(`
+      ${u&&c.length>0?`<div class="code-block">${n(c.slice(-10).join(`
 `))}</div>`:""}
     </div>
-  `,T=s.colabGpu&&o.includes(s.colabGpu)?s.colabGpu:o.includes("A100")?"A100":o[0]||"",H=s.colabSessionName||(T?`colab-${T.toLowerCase()}`:"colab-gpu"),M=typeof i.occupied_count=="number"?i.occupied_count:e.filter(S=>J(S)).length,j=typeof i.idle_count=="number"?i.idle_count:Math.max(0,e.length-M),A=e.length>0?`<div class="gpu-summary-line">占用 ${M} 个 · 空闲 ${j} 个（共 ${e.length} 个实例）</div>`:"",F=e.length===0?`<div class="empty-state">
+  `,R=s.colabGpu&&o.includes(s.colabGpu)?s.colabGpu:o.includes("A100")?"A100":o[0]||"",M=s.colabSessionName||(R?`colab-${R.toLowerCase()}`:"colab-gpu"),N=typeof i.occupied_count=="number"?i.occupied_count:e.filter(m=>X(m)).length,A=typeof i.idle_count=="number"?i.idle_count:Math.max(0,e.length-N),K=e.length>0?`<div class="gpu-summary-line">占用 ${N} 个 · 空闲 ${A} 个（共 ${e.length} 个实例）</div>`:"",H=e.length===0?`<div class="empty-state">
           <div>当前无已连接 Colab 实例（0 个有效会话）</div>
           <div style="margin-top:4px;font-size:11px;color:var(--fg-3)">实时状态来源：<code>~/.config/colab-cli/sessions.json</code></div>
-        </div>`:`<div class="card-list">${e.map(S=>{let P=s.colabStoppingSessions.has(S.name),m=f[S.name],O=St(m),W=J(S)?"card-warn card-leased":m?.last_status==="error"?"card-err":"card-ok",K=[];return m?.last_ping_iso&&K.push(`上次保活 ${D(m.last_ping_iso)}`),m?.ping_count>0&&K.push(`已保活 ${m.ping_count} 次`),`
-              <div class="card ${W}">
+        </div>`:`<div class="card-list">${e.map(m=>{let B=s.colabStoppingSessions.has(m.name),h=b[m.name],F=Ct(h),q=X(m)?"card-warn card-leased":h?.last_status==="error"?"card-err":"card-ok",O=[];return h?.last_ping_iso&&O.push(`上次保活 ${D(h.last_ping_iso)}`),h?.ping_count>0&&O.push(`已保活 ${h.ping_count} 次`),`
+              <div class="card ${q}">
                 <div class="card-top">
                   <div class="card-title-wrap">
-                    <div class="card-title">${n(S.name)}</div>
+                    <div class="card-title">${n(m.name)}</div>
                     <div class="card-meta">
-                      ${wt(S)}
-                      ${S.accelerator?`<span class="pill pill-info">${n(S.accelerator)}</span>`:""}
-                      ${S.machine_shape==="HIGH_MEM"?'<span class="pill pill-muted">大内存</span>':""}
-                      ${O}
-                      ${S.created_at?`<span>${D(S.created_at)}</span>`:""}
+                      ${St(m)}
+                      ${m.accelerator?`<span class="pill pill-info">${n(Q(m.accelerator,p,m.accelerator_sm))}</span>`:""}
+                      ${m.machine_shape==="HIGH_MEM"?'<span class="pill pill-muted">大内存</span>':""}
+                      ${F}
+                      ${m.created_at?`<span>${D(m.created_at)}</span>`:""}
                     </div>
-                    ${It(S)}
-                    ${K.length>0?`<div class="card-meta"><span>${n(K.join(" · "))}</span></div>`:""}
-                    ${m?.last_status==="error"&&m?.last_error?`<div class="card-meta" style="color:var(--err-fg)">保活错误：${n(m.last_error)}</div>`:""}
-                    ${S.endpoint?`<div class="card-meta"><code>${n(S.endpoint)}</code></div>`:""}
+                    ${kt(m)}
+                    ${O.length>0?`<div class="card-meta"><span>${n(O.join(" · "))}</span></div>`:""}
+                    ${h?.last_status==="error"&&h?.last_error?`<div class="card-meta" style="color:var(--err-fg)">保活错误：${n(h.last_error)}</div>`:""}
+                    ${m.endpoint?`<div class="card-meta"><code>${n(m.endpoint)}</code></div>`:""}
                   </div>
                   <div class="card-actions">
-                    <button class="btn btn-sm btn-danger-soft" data-action="colab-stop" data-session="${n(S.name)}" ${P?"disabled":""}>${P?"停止中...":"停止实例"}</button>
+                    <button class="btn btn-sm btn-danger-soft" data-action="colab-stop" data-session="${n(m.name)}" ${B?"disabled":""}>${B?"停止中...":"停止实例"}</button>
                   </div>
                 </div>
               </div>
-            `}).join("")}</div>`,N=d.status==="running"?`<span class="pill pill-warn">轮询中 · 第 ${d.attempt||0} 次</span>`:d.status==="acquired"?'<span class="pill pill-ok">已申请成功</span>':d.status==="cancelled"?'<span class="pill pill-muted">已停止</span>':d.status==="error"?'<span class="pill pill-err">异常</span>':'<span class="pill pill-muted">空闲</span>',w=o.length>0?o.map(S=>`<option value="${n(S)}" ${S===T?"selected":""}>${n(S)}</option>`).join(""):l.loading?'<option value="">正在读取 colab CLI 型号...</option>':'<option value="">未检测到可用型号</option>',E=d.logs||[],C=`
-    <div class="card ${r?"card-warn":d.status==="acquired"?"card-ok":""}">
+            `}).join("")}</div>`,I=r.status==="running"?`<span class="pill pill-warn">轮询中 · 第 ${r.attempt||0} 次</span>`:r.status==="acquired"?'<span class="pill pill-ok">已申请成功</span>':r.status==="cancelled"?'<span class="pill pill-muted">已停止</span>':r.status==="error"?'<span class="pill pill-err">异常</span>':'<span class="pill pill-muted">空闲</span>',E=o.length>0?o.map(m=>`<option value="${n(m)}" ${m===R?"selected":""}>${n(Q(m,p))}</option>`).join(""):l.loading?'<option value="">正在读取 colab CLI 型号...</option>':'<option value="">未检测到可用型号</option>',x=r.logs||[],W=`
+    <div class="card ${g?"card-warn":r.status==="acquired"?"card-ok":""}">
       <div class="card-top">
         <div class="card-title-wrap">
           <div class="card-title">自动轮询申请 Colab GPU</div>
           <div class="card-meta">
-            ${N}
+            ${I}
             <span>间隔 1 分钟 · 单次请求防限流</span>
-            ${r&&d.next_attempt_at?`<span data-colab-countdown="${d.next_attempt_at}">${nt(d.next_attempt_at)}</span>`:""}
+            ${g&&r.next_attempt_at?`<span data-colab-countdown="${r.next_attempt_at}">${lt(r.next_attempt_at)}</span>`:""}
           </div>
         </div>
       </div>
 
       ${!l.available&&l.error?`<div class="banner-warn banner-warn-row">
               <span>${n(l.error)}</span>
-              ${u&&!u.installed&&!b?'<button class="btn btn-sm btn-primary-soft" data-action="colab-install">一键安装 Colab CLI</button>':""}
+              ${d&&!d.installed&&!k?'<button class="btn btn-sm btn-primary-soft" data-action="colab-install">一键安装 Colab CLI</button>':""}
             </div>`:""}
 
       <div class="colab-form-grid">
         <label class="input-wrap" title="候选型号透传自 colab new --help">
           <span class="select-label">GPU 型号</span>
-          <select id="colab-gpu-select" ${r||o.length===0?"disabled":""}>
-            ${w}
+          <select id="colab-gpu-select" ${g||o.length===0?"disabled":""}>
+            ${E}
           </select>
         </label>
         <label class="input-wrap grow" title="分配到的 Colab 会话名称（colab new -s）">
           <span class="select-label">会话名</span>
-          <input id="colab-session-input" class="input-text" type="text" value="${n(H)}" placeholder="colab-a100" ${r?"disabled":""} />
+          <input id="colab-session-input" class="input-text" type="text" value="${n(M)}" placeholder="colab-a100" ${g?"disabled":""} />
         </label>
         ${l.supports_high_mem?`<label class="checkbox-label" title="透传 --high-mem 参数">
-                <input id="colab-high-mem" type="checkbox" ${s.colabHighMem?"checked":""} ${r?"disabled":""} />
+                <input id="colab-high-mem" type="checkbox" ${s.colabHighMem?"checked":""} ${g?"disabled":""} />
                 <span>高内存 (--high-mem)</span>
               </label>`:""}
       </div>
 
       <div class="colab-action-row">
         <div class="card-actions">
-          ${r?`<button class="btn btn-sm btn-danger-soft" data-action="colab-poll-stop" ${s.colabPollSubmitting?"disabled":""}>停止轮询任务</button>`:`<button class="btn btn-sm btn-primary-soft" data-action="colab-poll-start" ${s.colabPollSubmitting||!l.available||o.length===0?"disabled":""}>启动 1 分钟轮询申请</button>`}
+          ${g?`<button class="btn btn-sm btn-danger-soft" data-action="colab-poll-stop" ${s.colabPollSubmitting?"disabled":""}>停止轮询任务</button>`:`<button class="btn btn-sm btn-primary-soft" data-action="colab-poll-start" ${s.colabPollSubmitting||!l.available||o.length===0?"disabled":""}>启动 1 分钟轮询申请</button>`}
         </div>
         <span style="font-size:11px;color:var(--fg-3)">可选型号透传自 <code>colab new --help</code></span>
       </div>
 
-      ${d.probe_output?`<div class="code-block">${n(d.probe_output)}</div>`:""}
-      ${E.length>0?`<div class="code-block">${n(E.slice(-10).join(`
+      ${r.probe_output?`<div class="code-block">${n(r.probe_output)}</div>`:""}
+      ${x.length>0?`<div class="code-block">${n(x.slice(-10).join(`
 `))}</div>`:""}
     </div>
   `;return`
@@ -947,16 +947,16 @@
     <hr class="gpu-section-divider" />
     <div class="section-head">
       <span class="section-title">Colab</span>
-      ${k?`<div class="section-actions">${k}</div>`:""}
+      ${S?`<div class="section-actions">${S}</div>`:""}
     </div>
-    ${I}
-    ${R}
+    ${w}
+    ${L}
     <div class="section-head"><span class="section-title">Colab 实例（${e.length}）</span></div>
-    ${A}
-    ${F}
+    ${K}
+    ${H}
     <div class="section-head"><span class="section-title">GPU 轮询申请任务</span></div>
-    ${C}
-  `}function Ft(){document.getElementById("tab-bar")?.addEventListener("click",t=>{let a=t.target.closest(".tab");!a||!a.dataset.tab||(s.activeTab=a.dataset.tab,Z(),x(),s.activeTab==="github"&&!s.github&&Y(!1))}),document.getElementById("sel-session")?.addEventListener("change",async t=>{let a=t.target.value;s.selectedSessionId=a,s.manualSessionPinned=!!(s.hostSessionId&&a!==s.hostSessionId),s.selectedRepoPath="",s.lastRevision=null,s.github=null,s.githubRepoLoaded="",s.hostSessionId||L("save_preferences",{session_id:a,persist_global_session:!0}),await G(!1)}),document.getElementById("sel-repo")?.addEventListener("change",async t=>{let a=t.target.value;s.selectedRepoPath=a,s.lastRevision=null,s.github=null,s.githubRepoLoaded="";let i=s.selectedSessionId||s.snapshot?.active_session_id||"";L("save_preferences",{session_id:i,repo_path:a}),await G(!1),await Y(!1)}),document.getElementById("sel-tail")?.addEventListener("change",async t=>{s.tailMb=Number(t.target.value)||6,s.lastRevision=null,await G(!0)}),document.getElementById("btn-unread")?.addEventListener("click",()=>{s.unreadOnly=!s.unreadOnly,st(),Z(),x()}),document.getElementById("btn-mark-reviewed")?.addEventListener("click",async()=>{let t=s.snapshot;if(!t?.active_session_id)return;let a=t.transcript?.latest_step??0,i=t.transcript?.latest_timestamp||void 0;await L("mark_reviewed",{session_id:t.active_session_id,step_index:a,timestamp:i}),h(`已标记审阅至步骤 #${a}`),await G(!0)}),document.getElementById("btn-clear-watermark")?.addEventListener("click",async()=>{let t=s.snapshot?.active_session_id;t&&(await L("clear_watermark",{session_id:t}),s.unreadOnly=!1,h("已重置审阅水位线"),await G(!0))}),document.getElementById("btn-pause")?.addEventListener("click",()=>{s.paused=!s.paused,st()}),document.getElementById("btn-refresh")?.addEventListener("click",()=>{G(!0),Y(!0),h("正在刷新本地与 GitHub 数据...")}),document.getElementById("btn-toggle-steps")?.addEventListener("click",()=>{s.stepsExpanded=!s.stepsExpanded,st()}),document.getElementById("content")?.addEventListener("change",async t=>{let a=t.target;if(a.id==="colab-gpu-select"){let i=a.value;if(s.colabGpu=i,!s.colabSessionDirty&&i){s.colabSessionName=`colab-${i.toLowerCase()}`;let e=document.getElementById("colab-session-input");e&&(e.value=s.colabSessionName)}}else if(a.id==="colab-high-mem")s.colabHighMem=a.checked;else if(a.id==="colab-keepalive-interval"){let i=Number(a.value)||240;if(!!!s.snapshot?.colab_keepalive?.enabled||s.colabKeepaliveSubmitting)return;s.colabKeepaliveSubmitting=!0,x();try{let l=await at("/api/colab/keepalive/start",{interval_sec:i});l?.ok?h(`已更新自动保活间隔为每 ${et(i)}`):h(`更新保活间隔失败：${l?.error||"未知错误"}`,!0)}catch(l){h(`更新保活间隔失败：${l?.message||l}`,!0)}finally{s.colabKeepaliveSubmitting=!1,await G(!0)}}}),document.getElementById("content")?.addEventListener("input",t=>{let a=t.target;a.id==="colab-session-input"&&(s.colabSessionName=a.value,s.colabSessionDirty=!0)}),document.getElementById("content")?.addEventListener("click",async t=>{let a=t.target.closest("[data-action]");if(!a)return;let i=a.dataset.action;if(i==="goto-tab"&&a.dataset.tab){if(s.activeTab=a.dataset.tab,a.dataset.ghSection&&(s.ghSection=a.dataset.ghSection),a.dataset.inspectSubagent){let l=a.dataset.inspectSubagent;s.expandedIds.add(`sub-${l}`),L("get_subagent_detail",{subagent_id:l}).then(o=>{o&&(s.subagentDetailCache.set(l,o),x())})}Z(),x();let e=document.getElementById("content");e&&(e.scrollTop=0),s.activeTab==="github"&&!s.github&&Y(!1)}else if(i==="toggle-expand"&&a.dataset.id)s.expandedIds.has(a.dataset.id)?s.expandedIds.delete(a.dataset.id):s.expandedIds.add(a.dataset.id),x();else if(i==="gh-section"&&a.dataset.section)s.ghSection=a.dataset.section,x();else if(i==="gh-toggle-all")s.ghShowAll=!s.ghShowAll,x();else if(i==="refresh-gh")await Y(!0);else if(i==="open-url"&&a.dataset.url)await Rt(a.dataset.url);else if(i==="open-file"&&a.dataset.path)await Tt(a.dataset.path);else if(i==="toggle-diff"&&a.dataset.repo&&a.dataset.file){let e=`${a.dataset.repo}::${a.dataset.file}`;if(s.expandedIds.has(e))s.expandedIds.delete(e),x();else{s.expandedIds.add(e),x();let l=await L("get_file_diff",{repo_path:a.dataset.repo,file_path:a.dataset.file});l&&(s.diffCache.set(e,l),x())}}else if(i==="toggle-commit"&&a.dataset.repo&&a.dataset.hash){let e=a.dataset.repo,l=a.dataset.hash,o=`commit::${e}::${l}`,d=`${e}::${l}`;if(s.expandedIds.has(o))s.expandedIds.delete(o),x();else if(s.expandedIds.add(o),x(),!s.commitFilesCache.has(d)){let r=await L("get_commit_files",{repo_path:e,commit_hash:l});r&&(s.commitFilesCache.set(d,r),x())}}else if(i==="toggle-commit-diff"&&a.dataset.repo&&a.dataset.hash&&a.dataset.file){let e=a.dataset.repo,l=a.dataset.hash,o=a.dataset.file,d=`cdiff::${e}::${l}::${o}`,r=`${e}::${l}::${o}`;if(s.expandedIds.has(d))s.expandedIds.delete(d),x();else if(s.expandedIds.add(d),x(),!s.commitDiffCache.has(r)){let u=await L("get_commit_file_diff",{repo_path:e,commit_hash:l,file_path:o});u&&(s.commitDiffCache.set(r,u),x())}}else if(i==="local-gpu-hold"&&a.dataset.gpuIndex!==void 0){let e=Number(a.dataset.gpuIndex);if(Number.isNaN(e)||s.localGpuHoldingIndices.has(e))return;s.localGpuHoldingIndices.add(e),x(),h(`正在占用本地 GPU ${e}...`);try{let l=await L("local_gpu_hold",{gpu_index:e});l?.ok?h(`已占用本地 GPU ${e}（${B(l.mib)} GB）`):h(`占用 GPU ${e} 失败：${l?.error||"未知错误"}`,!0)}catch(l){h(`占用 GPU ${e} 失败：${l?.message||l}`,!0)}finally{s.localGpuHoldingIndices.delete(e),await G(!0)}}else if(i==="local-gpu-release"&&a.dataset.gpuIndex!==void 0){let e=Number(a.dataset.gpuIndex);if(Number.isNaN(e)||s.localGpuReleasingIndices.has(e))return;s.localGpuReleasingIndices.add(e),x(),h(`正在释放本地 GPU ${e}...`);try{let l=await L("local_gpu_release",{gpu_index:e});l?.ok?h(l.cancelled_pending_rehold?`已取消本地 GPU ${e} 自动回占`:`已释放本地 GPU ${e}`):h(`释放 GPU ${e} 失败：${l?.error||"未知错误"}`,!0)}catch(l){h(`释放 GPU ${e} 失败：${l?.message||l}`,!0)}finally{s.localGpuReleasingIndices.delete(e),await G(!0)}}else if(i==="local-gpu-release-all"){if(s.localGpuReleasingAll)return;s.localGpuReleasingAll=!0,x(),h("正在释放全部已占用本地 GPU...");try{let e=await L("local_gpu_release_all",{});if(!e?.ok)h(`释放全部失败：${e?.error||"未知错误"}`,!0);else{let l=Array.isArray(e.released)?e.released.length:0;h(`已释放 ${l} 张本地 GPU`)}}catch(e){h(`释放全部失败：${e?.message||e}`,!0)}finally{s.localGpuReleasingAll=!1,await G(!0)}}else if(i==="local-gpu-release-lease"&&a.dataset.leaseId){let e=a.dataset.leaseId,l=Number(a.dataset.gpuIndex);Number.isNaN(l)||s.localGpuReleasingIndices.add(l),x();try{let o=await L("local_gpu_release_lease",{lease_id:e});o?.ok?h(o.reheld?`已归还租约并恢复占位 GPU ${o.gpu_index}`:o.pending_rehold?`已归还租约，等待显存释放后自动回占 GPU ${o.gpu_index}`:`已归还租约（GPU ${o.gpu_index}）`):h(`归还租约失败：${o?.error||"未知错误"}`,!0)}catch(o){h(`归还租约失败：${o?.message||o}`,!0)}finally{Number.isNaN(l)||s.localGpuReleasingIndices.delete(l),await G(!0)}}else if(i==="local-gpu-refresh"){if(s.localGpuRefreshing)return;s.localGpuRefreshing=!0,x();try{await L("local_gpu_refresh",{})}catch(e){h(`刷新本地 GPU 失败：${e?.message||e}`,!0)}finally{s.localGpuRefreshing=!1,await G(!0)}}else if(i==="colab-keepalive-toggle"){if(s.colabKeepaliveSubmitting)return;let e=!!s.snapshot?.colab_keepalive?.enabled,l=document.getElementById("colab-keepalive-interval"),o=Number(l?.value||s.snapshot?.colab_keepalive?.interval_sec||240);s.colabKeepaliveSubmitting=!0,x();try{if(e){let d=await at("/api/colab/keepalive/stop",{});d?.ok?h("已暂停 Colab 自动保活"):h(`暂停保活失败：${d?.error||"未知错误"}`,!0)}else{let d=await at("/api/colab/keepalive/start",{interval_sec:o});d?.ok?h(`已开启 Colab 自动保活（每 ${et(o)}）`):h(`开启保活失败：${d?.error||"未知错误"}`,!0)}}catch(d){h(`切换自动保活失败：${d?.message||d}`,!0)}finally{s.colabKeepaliveSubmitting=!1,await G(!0)}}else if(i==="colab-poll-start"){if(s.colabPollSubmitting)return;let e=document.getElementById("colab-gpu-select"),l=document.getElementById("colab-session-input"),o=document.getElementById("colab-high-mem"),d=e?.value||s.colabGpu,r=(l?.value||s.colabSessionName||"").trim(),u=o?o.checked:s.colabHighMem;if(!d){h("请先选择要申请的 GPU 型号",!0);return}s.colabGpu=d,s.colabSessionName=r||`colab-${d.toLowerCase()}`,s.colabHighMem=u,s.colabPollSubmitting=!0,x();try{let b=await L("colab_poll_start",{gpu:d,session_name:s.colabSessionName,high_mem:u,interval_sec:60});b?.ok?h(`已启动 ${d} 轮询申请（每 1 分钟）`):h(`启动轮询失败：${b?.error||"未知错误"}`,!0)}catch(b){h(`启动轮询失败：${b?.message||b}`,!0)}finally{s.colabPollSubmitting=!1,await G(!0)}}else if(i==="colab-poll-stop"){if(s.colabPollSubmitting)return;s.colabPollSubmitting=!0,x();try{await L("colab_poll_stop",{}),h("已停止 Colab GPU 轮询任务")}catch(e){h(`停止轮询失败：${e?.message||e}`,!0)}finally{s.colabPollSubmitting=!1,await G(!0)}}else if(i==="colab-stop"&&a.dataset.session){let e=a.dataset.session;if(s.colabStoppingSessions.has(e))return;s.colabStoppingSessions.add(e),x(),h(`正在停止 Colab 实例 ${e}...`);try{let l=await L("colab_stop",{session_name:e});l?.ok?h(`已停止 Colab 实例 ${e}`):h(`停止失败：${l?.error||"未知错误"}`,!0)}catch(l){h(`停止失败：${l?.message||l}`,!0)}finally{s.colabStoppingSessions.delete(e),await G(!0)}}else if(i==="dsh-install"){if(s.dshInstallSubmitting)return;let e=a.dataset.force==="1",l=a.dataset.configOnly==="1";s.dshInstallSubmitting=!0,x(),h(l?"正在应用 DeepSeek Harness 通用配置...":"已开始后台安装裸版 DeepSeek Harness...");try{let o=await L("dsh_setup_install",{force:e,config_only:l});o?.ok||h(`启动安装失败：${o?.error||"未知错误"}`,!0)}catch(o){h(`启动安装失败：${o?.message||o}`,!0)}finally{s.dshInstallSubmitting=!1,await G(!0)}}else if(i==="dsh-dismiss")try{await L("dsh_setup_dismiss",{})}finally{await G(!0)}else if(i==="dsh-toggle-info")s.dshInfoExpanded=!s.dshInfoExpanded,x();else if(i==="cli-adapters-toggle-info")s.cliAdaptersExpanded=!s.cliAdaptersExpanded,x();else if(i==="dsh-refresh")try{await L("dsh_setup_status",{force:!0}),h("已重新检测 DeepSeek Harness 状态")}finally{await G(!0)}else if(i==="colab-install"){if(s.colabInstallSubmitting)return;let e=a.dataset.force==="1";s.colabInstallSubmitting=!0,x(),h(e?"已开始后台重装 Google Colab CLI...":"已开始后台安装 Google Colab CLI...");try{let l=await L("colab_setup_install",{force:e});l?.ok||h(`启动安装失败：${l?.error||"未知错误"}`,!0)}catch(l){h(`启动安装失败：${l?.message||l}`,!0)}finally{s.colabInstallSubmitting=!1,await G(!0)}}else if(i==="colab-dismiss")try{await L("colab_setup_dismiss",{})}finally{await G(!0)}else if(i==="colab-toggle-info")s.colabInfoExpanded=!s.colabInfoExpanded,x();else if(i==="colab-refresh")try{await L("colab_setup_status",{force:!0}),h("已重新检测 Google Colab CLI 状态")}finally{await G(!0)}else if(i==="inspect-subagent"&&a.dataset.id){let e=a.dataset.id,l=`sub-${e}`;if(s.expandedIds.has(l))s.expandedIds.delete(l),x();else{s.expandedIds.add(l);let o=await L("get_subagent_detail",{subagent_id:e});o&&s.subagentDetailCache.set(e,o),x()}}})}function ct(){it!==null&&window.clearTimeout(it);let t=document.hidden?6e3:1e3;it=window.setTimeout(async()=>{s.paused||await G(!1),ct()},t)}async function Wt(){Ft(),X(!0),Q=performance.now(),window.addEventListener("message",t=>{let a=t.data?.payload?.conversationId||t.data?.conversationId;typeof a=="string"&&a.trim()&&(window.sidecar&&(window.sidecar.conversationId=a.trim()),X(!1)&&G(!1))}),await G(!1),ct(),document.addEventListener("visibilitychange",()=>{!document.hidden&&!s.paused&&(X(!1),G(!1)),ct()}),window.addEventListener("focus",()=>{!s.paused&&X(!1)&&G(!1)}),window.setInterval(()=>{document.hidden||Dt()},1e3)}Wt().catch(t=>{console.error("Review Pane boot error:",t);let a=document.getElementById("content");a&&(a.innerHTML=`<div class="empty-state">初始化失败：${n(t?.message||t)}</div>`)});})();
+    ${W}
+  `}function zt(){document.getElementById("tab-bar")?.addEventListener("click",t=>{let a=t.target.closest(".tab");!a||!a.dataset.tab||(s.activeTab=a.dataset.tab,at(),C(),s.activeTab==="github"&&!s.github&&J(!1))}),document.getElementById("sel-session")?.addEventListener("change",async t=>{let a=t.target.value;s.selectedSessionId=a,s.manualSessionPinned=!!(s.hostSessionId&&a!==s.hostSessionId),s.selectedRepoPath="",s.lastRevision=null,s.github=null,s.githubRepoLoaded="",s.hostSessionId||G("save_preferences",{session_id:a,persist_global_session:!0}),await P(!1)}),document.getElementById("sel-repo")?.addEventListener("change",async t=>{let a=t.target.value;s.selectedRepoPath=a,s.lastRevision=null,s.github=null,s.githubRepoLoaded="";let i=s.selectedSessionId||s.snapshot?.active_session_id||"";G("save_preferences",{session_id:i,repo_path:a}),await P(!1),await J(!1)}),document.getElementById("sel-tail")?.addEventListener("change",async t=>{s.tailMb=Number(t.target.value)||6,s.lastRevision=null,await P(!0)}),document.getElementById("btn-unread")?.addEventListener("click",()=>{s.unreadOnly=!s.unreadOnly,nt(),at(),C()}),document.getElementById("btn-mark-reviewed")?.addEventListener("click",async()=>{let t=s.snapshot;if(!t?.active_session_id)return;let a=t.transcript?.latest_step??0,i=t.transcript?.latest_timestamp||void 0;await G("mark_reviewed",{session_id:t.active_session_id,step_index:a,timestamp:i}),$(`已标记审阅至步骤 #${a}`),await P(!0)}),document.getElementById("btn-clear-watermark")?.addEventListener("click",async()=>{let t=s.snapshot?.active_session_id;t&&(await G("clear_watermark",{session_id:t}),s.unreadOnly=!1,$("已重置审阅水位线"),await P(!0))}),document.getElementById("btn-pause")?.addEventListener("click",()=>{s.paused=!s.paused,nt()}),document.getElementById("btn-refresh")?.addEventListener("click",()=>{P(!0),J(!0),$("正在刷新本地与 GitHub 数据...")}),document.getElementById("btn-toggle-steps")?.addEventListener("click",()=>{s.stepsExpanded=!s.stepsExpanded,nt()}),document.getElementById("content")?.addEventListener("change",async t=>{let a=t.target;if(a.id==="colab-gpu-select"){let i=a.value;if(s.colabGpu=i,!s.colabSessionDirty&&i){s.colabSessionName=`colab-${i.toLowerCase()}`;let e=document.getElementById("colab-session-input");e&&(e.value=s.colabSessionName)}}else if(a.id==="colab-high-mem")s.colabHighMem=a.checked;else if(a.id==="colab-keepalive-interval"){let i=Number(a.value)||240;if(!!!s.snapshot?.colab_keepalive?.enabled||s.colabKeepaliveSubmitting)return;s.colabKeepaliveSubmitting=!0,C();try{let l=await et("/api/colab/keepalive/start",{interval_sec:i});l?.ok?$(`已更新自动保活间隔为每 ${it(i)}`):$(`更新保活间隔失败：${l?.error||"未知错误"}`,!0)}catch(l){$(`更新保活间隔失败：${l?.message||l}`,!0)}finally{s.colabKeepaliveSubmitting=!1,await P(!0)}}}),document.getElementById("content")?.addEventListener("input",t=>{let a=t.target;a.id==="colab-session-input"&&(s.colabSessionName=a.value,s.colabSessionDirty=!0)}),document.getElementById("content")?.addEventListener("click",async t=>{let a=t.target.closest("[data-action]");if(!a)return;let i=a.dataset.action;if(i==="goto-tab"&&a.dataset.tab){if(s.activeTab=a.dataset.tab,a.dataset.ghSection&&(s.ghSection=a.dataset.ghSection),a.dataset.inspectSubagent){let l=a.dataset.inspectSubagent;s.expandedIds.add(`sub-${l}`),G("get_subagent_detail",{subagent_id:l}).then(o=>{o&&(s.subagentDetailCache.set(l,o),C())})}at(),C();let e=document.getElementById("content");e&&(e.scrollTop=0),s.activeTab==="github"&&!s.github&&J(!1)}else if(i==="toggle-expand"&&a.dataset.id)s.expandedIds.has(a.dataset.id)?s.expandedIds.delete(a.dataset.id):s.expandedIds.add(a.dataset.id),C();else if(i==="gh-section"&&a.dataset.section)s.ghSection=a.dataset.section,C();else if(i==="gh-toggle-all")s.ghShowAll=!s.ghShowAll,C();else if(i==="refresh-gh")await J(!0);else if(i==="open-url"&&a.dataset.url)await Mt(a.dataset.url);else if(i==="open-file"&&a.dataset.path)await Ht(a.dataset.path);else if(i==="toggle-diff"&&a.dataset.repo&&a.dataset.file){let e=`${a.dataset.repo}::${a.dataset.file}`;if(s.expandedIds.has(e))s.expandedIds.delete(e),C();else{s.expandedIds.add(e),C();let l=await G("get_file_diff",{repo_path:a.dataset.repo,file_path:a.dataset.file});l&&(s.diffCache.set(e,l),C())}}else if(i==="toggle-commit"&&a.dataset.repo&&a.dataset.hash){let e=a.dataset.repo,l=a.dataset.hash,o=`commit::${e}::${l}`,p=`${e}::${l}`;if(s.expandedIds.has(o))s.expandedIds.delete(o),C();else if(s.expandedIds.add(o),C(),!s.commitFilesCache.has(p)){let r=await G("get_commit_files",{repo_path:e,commit_hash:l});r&&(s.commitFilesCache.set(p,r),C())}}else if(i==="toggle-commit-diff"&&a.dataset.repo&&a.dataset.hash&&a.dataset.file){let e=a.dataset.repo,l=a.dataset.hash,o=a.dataset.file,p=`cdiff::${e}::${l}::${o}`,r=`${e}::${l}::${o}`;if(s.expandedIds.has(p))s.expandedIds.delete(p),C();else if(s.expandedIds.add(p),C(),!s.commitDiffCache.has(r)){let g=await G("get_commit_file_diff",{repo_path:e,commit_hash:l,file_path:o});g&&(s.commitDiffCache.set(r,g),C())}}else if(i==="local-gpu-hold"&&a.dataset.gpuIndex!==void 0){let e=Number(a.dataset.gpuIndex);if(Number.isNaN(e)||s.localGpuHoldingIndices.has(e))return;s.localGpuHoldingIndices.add(e),C(),$(`正在占用本地 GPU ${e}...`);try{let l=await G("local_gpu_hold",{gpu_index:e});l?.ok?$(`已占用本地 GPU ${e}（${U(l.mib)} GB）`):$(`占用 GPU ${e} 失败：${l?.error||"未知错误"}`,!0)}catch(l){$(`占用 GPU ${e} 失败：${l?.message||l}`,!0)}finally{s.localGpuHoldingIndices.delete(e),await P(!0)}}else if(i==="local-gpu-release"&&a.dataset.gpuIndex!==void 0){let e=Number(a.dataset.gpuIndex);if(Number.isNaN(e)||s.localGpuReleasingIndices.has(e))return;s.localGpuReleasingIndices.add(e),C(),$(`正在释放本地 GPU ${e}...`);try{let l=await G("local_gpu_release",{gpu_index:e});l?.ok?$(l.cancelled_pending_rehold?`已取消本地 GPU ${e} 自动回占`:`已释放本地 GPU ${e}`):$(`释放 GPU ${e} 失败：${l?.error||"未知错误"}`,!0)}catch(l){$(`释放 GPU ${e} 失败：${l?.message||l}`,!0)}finally{s.localGpuReleasingIndices.delete(e),await P(!0)}}else if(i==="local-gpu-release-all"){if(s.localGpuReleasingAll)return;s.localGpuReleasingAll=!0,C(),$("正在释放全部已占用本地 GPU...");try{let e=await G("local_gpu_release_all",{});if(!e?.ok)$(`释放全部失败：${e?.error||"未知错误"}`,!0);else{let l=Array.isArray(e.released)?e.released.length:0;$(`已释放 ${l} 张本地 GPU`)}}catch(e){$(`释放全部失败：${e?.message||e}`,!0)}finally{s.localGpuReleasingAll=!1,await P(!0)}}else if(i==="local-gpu-release-lease"&&a.dataset.leaseId){let e=a.dataset.leaseId,l=Number(a.dataset.gpuIndex);Number.isNaN(l)||s.localGpuReleasingIndices.add(l),C();try{let o=await G("local_gpu_release_lease",{lease_id:e});o?.ok?$(o.reheld?`已归还租约并恢复占位 GPU ${o.gpu_index}`:o.pending_rehold?`已归还租约，等待显存释放后自动回占 GPU ${o.gpu_index}`:`已归还租约（GPU ${o.gpu_index}）`):$(`归还租约失败：${o?.error||"未知错误"}`,!0)}catch(o){$(`归还租约失败：${o?.message||o}`,!0)}finally{Number.isNaN(l)||s.localGpuReleasingIndices.delete(l),await P(!0)}}else if(i==="local-gpu-refresh"){if(s.localGpuRefreshing)return;s.localGpuRefreshing=!0,C();try{await G("local_gpu_refresh",{})}catch(e){$(`刷新本地 GPU 失败：${e?.message||e}`,!0)}finally{s.localGpuRefreshing=!1,await P(!0)}}else if(i==="colab-keepalive-toggle"){if(s.colabKeepaliveSubmitting)return;let e=!!s.snapshot?.colab_keepalive?.enabled,l=document.getElementById("colab-keepalive-interval"),o=Number(l?.value||s.snapshot?.colab_keepalive?.interval_sec||240);s.colabKeepaliveSubmitting=!0,C();try{if(e){let p=await et("/api/colab/keepalive/stop",{});p?.ok?$("已暂停 Colab 自动保活"):$(`暂停保活失败：${p?.error||"未知错误"}`,!0)}else{let p=await et("/api/colab/keepalive/start",{interval_sec:o});p?.ok?$(`已开启 Colab 自动保活（每 ${it(o)}）`):$(`开启保活失败：${p?.error||"未知错误"}`,!0)}}catch(p){$(`切换自动保活失败：${p?.message||p}`,!0)}finally{s.colabKeepaliveSubmitting=!1,await P(!0)}}else if(i==="colab-poll-start"){if(s.colabPollSubmitting)return;let e=document.getElementById("colab-gpu-select"),l=document.getElementById("colab-session-input"),o=document.getElementById("colab-high-mem"),p=e?.value||s.colabGpu,r=(l?.value||s.colabSessionName||"").trim(),g=o?o.checked:s.colabHighMem;if(!p){$("请先选择要申请的 GPU 型号",!0);return}s.colabGpu=p,s.colabSessionName=r||`colab-${p.toLowerCase()}`,s.colabHighMem=g,s.colabPollSubmitting=!0,C();try{let d=await G("colab_poll_start",{gpu:p,session_name:s.colabSessionName,high_mem:g,interval_sec:60});d?.ok?$(`已启动 ${Q(p,s.snapshot?.colab_live?.cli_options?.gpu_sm_map)} 轮询申请（每 1 分钟）`):$(`启动轮询失败：${d?.error||"未知错误"}`,!0)}catch(d){$(`启动轮询失败：${d?.message||d}`,!0)}finally{s.colabPollSubmitting=!1,await P(!0)}}else if(i==="colab-poll-stop"){if(s.colabPollSubmitting)return;s.colabPollSubmitting=!0,C();try{await G("colab_poll_stop",{}),$("已停止 Colab GPU 轮询任务")}catch(e){$(`停止轮询失败：${e?.message||e}`,!0)}finally{s.colabPollSubmitting=!1,await P(!0)}}else if(i==="colab-stop"&&a.dataset.session){let e=a.dataset.session;if(s.colabStoppingSessions.has(e))return;s.colabStoppingSessions.add(e),C(),$(`正在停止 Colab 实例 ${e}...`);try{let l=await G("colab_stop",{session_name:e});l?.ok?$(`已停止 Colab 实例 ${e}`):$(`停止失败：${l?.error||"未知错误"}`,!0)}catch(l){$(`停止失败：${l?.message||l}`,!0)}finally{s.colabStoppingSessions.delete(e),await P(!0)}}else if(i==="dsh-install"){if(s.dshInstallSubmitting)return;let e=a.dataset.force==="1",l=a.dataset.configOnly==="1";s.dshInstallSubmitting=!0,C(),$(l?"正在应用 DeepSeek Harness 通用配置...":"已开始后台安装裸版 DeepSeek Harness...");try{let o=await G("dsh_setup_install",{force:e,config_only:l});o?.ok||$(`启动安装失败：${o?.error||"未知错误"}`,!0)}catch(o){$(`启动安装失败：${o?.message||o}`,!0)}finally{s.dshInstallSubmitting=!1,await P(!0)}}else if(i==="dsh-dismiss")try{await G("dsh_setup_dismiss",{})}finally{await P(!0)}else if(i==="dsh-toggle-info")s.dshInfoExpanded=!s.dshInfoExpanded,C();else if(i==="cli-adapters-toggle-info")s.cliAdaptersExpanded=!s.cliAdaptersExpanded,C();else if(i==="dsh-refresh")try{await G("dsh_setup_status",{force:!0}),$("已重新检测 DeepSeek Harness 状态")}finally{await P(!0)}else if(i==="colab-install"){if(s.colabInstallSubmitting)return;let e=a.dataset.force==="1";s.colabInstallSubmitting=!0,C(),$(e?"已开始后台重装 Google Colab CLI...":"已开始后台安装 Google Colab CLI...");try{let l=await G("colab_setup_install",{force:e});l?.ok||$(`启动安装失败：${l?.error||"未知错误"}`,!0)}catch(l){$(`启动安装失败：${l?.message||l}`,!0)}finally{s.colabInstallSubmitting=!1,await P(!0)}}else if(i==="colab-dismiss")try{await G("colab_setup_dismiss",{})}finally{await P(!0)}else if(i==="colab-toggle-info")s.colabInfoExpanded=!s.colabInfoExpanded,C();else if(i==="colab-refresh")try{await G("colab_setup_status",{force:!0}),$("已重新检测 Google Colab CLI 状态")}finally{await P(!0)}else if(i==="inspect-subagent"&&a.dataset.id){let e=a.dataset.id,l=`sub-${e}`;if(s.expandedIds.has(l))s.expandedIds.delete(l),C();else{s.expandedIds.add(l);let o=await G("get_subagent_detail",{subagent_id:e});o&&s.subagentDetailCache.set(e,o),C()}}})}function rt(){ot!==null&&window.clearTimeout(ot);let t=document.hidden?6e3:1e3;ot=window.setTimeout(async()=>{s.paused||await P(!1),rt()},t)}async function Vt(){zt(),tt(!0),Z=performance.now(),window.addEventListener("message",t=>{let a=t.data?.payload?.conversationId||t.data?.conversationId;typeof a=="string"&&a.trim()&&(window.sidecar&&(window.sidecar.conversationId=a.trim()),tt(!1)&&P(!1))}),await P(!1),rt(),document.addEventListener("visibilitychange",()=>{!document.hidden&&!s.paused&&(tt(!1),P(!1)),rt()}),window.addEventListener("focus",()=>{!s.paused&&tt(!1)&&P(!1)}),window.setInterval(()=>{document.hidden||Ft()},1e3)}Vt().catch(t=>{console.error("Review Pane boot error:",t);let a=document.getElementById("content");a&&(a.innerHTML=`<div class="empty-state">初始化失败：${n(t?.message||t)}</div>`)});})();
 </script>
 </body>
 </html>
