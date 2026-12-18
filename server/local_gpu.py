@@ -6,6 +6,7 @@ import ctypes
 import io
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -28,12 +29,15 @@ DEFAULT_MAX_HOLD_CARDS: int | None = None
 DEFAULT_CACHE_TTL_SEC = 3.0
 DEFAULT_SPAWN_TIMEOUT_SEC = 8.0
 DEFAULT_TERMINATE_TIMEOUT_SEC = 3.0
-DEFAULT_WATCHDOG_INTERVAL_SEC = 2.0
+DEFAULT_WATCHDOG_INTERVAL_SEC = 0.5
 DEFAULT_DRAIN_TIMEOUT_SEC = 3.0
-DEFAULT_DRAIN_POLL_SEC = 0.25
+DEFAULT_DRAIN_POLL_SEC = 0.1
 DEFAULT_INLINE_REHOLD_WAIT_SEC = 2.0
 DEFAULT_REHOLD_WAIT_TIMEOUT_SEC = 120.0
-DEFAULT_PENDING_REHOLD_POLL_SEC = 0.5
+DEFAULT_PENDING_REHOLD_POLL_SEC = 0.15
+DEFAULT_HANDOFF_SENTINEL_MIB = 1024
+DEFAULT_HANDOFF_POLL_SEC = 0.05
+DEFAULT_HOLDER_CMD_TIMEOUT_SEC = 5.0
 PR_SET_PDEATHSIG = 1
 
 DEFAULT_REGISTRY_PATH = (
@@ -54,6 +58,216 @@ CUDART_CANDIDATES: tuple[str, ...] = (
     "/usr/local/cuda/lib64/libcudart.so.12",
     "libcudart.so",
 )
+
+NVML_CANDIDATES: tuple[str, ...] = (
+    "libnvidia-ml.so.1",
+    "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+    "/usr/local/nvidia/lib64/libnvidia-ml.so.1",
+)
+
+_NVML_ERROR_INSUFFICIENT_SIZE = 7
+_NVML_VALUE_NOT_AVAILABLE = 1 << 63
+
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [
+        ("total", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    ]
+
+
+class _NvmlUtilization(ctypes.Structure):
+    _fields_ = [
+        ("gpu", ctypes.c_uint),
+        ("memory", ctypes.c_uint),
+    ]
+
+
+class _NvmlProcessInfo(ctypes.Structure):
+    _fields_ = [
+        ("pid", ctypes.c_uint),
+        ("usedGpuMemory", ctypes.c_ulonglong),
+        ("gpuInstanceId", ctypes.c_uint),
+        ("computeInstanceId", ctypes.c_uint),
+    ]
+
+
+def _pid_process_name(pid: int) -> str:
+    if not isinstance(pid, int) or pid <= 0:
+        return ""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        tokens = [tok.decode("utf-8", errors="replace") for tok in raw.split(b"\x00") if tok]
+        if tokens:
+            return tokens[0]
+    except OSError:
+        pass
+    try:
+        return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+class _NVMLQueryClient:
+    """Pure-stdlib ctypes NVML reader avoiding nvidia-smi subprocess forks and timeouts."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._lib: ctypes.CDLL | None = None
+        self._initialized = False
+        self._disabled = False
+        self._get_procs_fn: Any = None
+
+    def _ensure_init_locked(self) -> bool:
+        if self._initialized and self._lib is not None:
+            return True
+        if self._disabled:
+            return False
+        lib: ctypes.CDLL | None = None
+        for candidate in NVML_CANDIDATES:
+            try:
+                lib = ctypes.CDLL(candidate)
+                break
+            except OSError:
+                continue
+        if lib is None:
+            self._disabled = True
+            return False
+        try:
+            init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit")
+            init_fn.restype = ctypes.c_int
+            if init_fn() != 0:
+                return False
+
+            lib.nvmlDeviceGetCount_v2.argtypes = [ctypes.POINTER(ctypes.c_uint)]
+            lib.nvmlDeviceGetCount_v2.restype = ctypes.c_int
+            lib.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            lib.nvmlDeviceGetHandleByIndex_v2.restype = ctypes.c_int
+            lib.nvmlDeviceGetUUID.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]
+            lib.nvmlDeviceGetUUID.restype = ctypes.c_int
+            lib.nvmlDeviceGetName.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]
+            lib.nvmlDeviceGetName.restype = ctypes.c_int
+            lib.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
+            lib.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
+            lib.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlUtilization)]
+            lib.nvmlDeviceGetUtilizationRates.restype = ctypes.c_int
+
+            get_procs = getattr(lib, "nvmlDeviceGetComputeRunningProcesses_v3", None) or getattr(
+                lib, "nvmlDeviceGetComputeRunningProcesses_v2", None
+            )
+            if get_procs is None:
+                self._disabled = True
+                return False
+            get_procs.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint),
+                ctypes.POINTER(_NvmlProcessInfo),
+            ]
+            get_procs.restype = ctypes.c_int
+            self._get_procs_fn = get_procs
+            self._lib = lib
+            self._initialized = True
+            return True
+        except Exception:
+            self._disabled = True
+            return False
+
+    def query(self) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], str]:
+        with self._lock:
+            if not self._ensure_init_locked() or self._lib is None:
+                return False, [], [], "NVML unavailable"
+            lib = self._lib
+            try:
+                count = ctypes.c_uint(0)
+                rc = lib.nvmlDeviceGetCount_v2(ctypes.byref(count))
+                if rc != 0:
+                    return False, [], [], f"nvmlDeviceGetCount_v2 failed ({rc})"
+                gpus: list[dict[str, Any]] = []
+                apps: list[dict[str, Any]] = []
+                uuid_buf = ctypes.create_string_buffer(96)
+                name_buf = ctypes.create_string_buffer(96)
+                for idx in range(int(count.value)):
+                    handle = ctypes.c_void_p()
+                    if lib.nvmlDeviceGetHandleByIndex_v2(idx, ctypes.byref(handle)) != 0:
+                        continue
+                    gpu_uuid = ""
+                    if lib.nvmlDeviceGetUUID(handle, uuid_buf, 96) == 0:
+                        gpu_uuid = uuid_buf.value.decode("utf-8", errors="replace").strip()
+                    gpu_name = ""
+                    if lib.nvmlDeviceGetName(handle, name_buf, 96) == 0:
+                        gpu_name = name_buf.value.decode("utf-8", errors="replace").strip()
+                    mem = _NvmlMemory()
+                    mem_total = mem_used = mem_free = 0
+                    if lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) == 0:
+                        mem_total = max(0, int(mem.total // (1024 * 1024)))
+                        mem_used = max(0, int(mem.used // (1024 * 1024)))
+                        mem_free = max(0, int(mem.free // (1024 * 1024)))
+                    util = _NvmlUtilization()
+                    util_gpu = 0
+                    if lib.nvmlDeviceGetUtilizationRates(handle, ctypes.byref(util)) == 0:
+                        util_gpu = max(0, min(100, int(util.gpu)))
+                    gpus.append(
+                        {
+                            "index": idx,
+                            "uuid": gpu_uuid,
+                            "name": gpu_name,
+                            "memory_used_mib": mem_used,
+                            "memory_free_mib": mem_free,
+                            "memory_total_mib": mem_total,
+                            "utilization_gpu": util_gpu,
+                        }
+                    )
+                    if self._get_procs_fn is None:
+                        return False, [], [], "NVML compute process API unavailable"
+                    if gpu_uuid:
+                        cap = 32
+                        procs_ok = False
+                        last_prc = -1
+                        for _ in range(3):
+                            p_cnt = ctypes.c_uint(cap)
+                            procs = (_NvmlProcessInfo * cap)()
+                            prc = self._get_procs_fn(handle, ctypes.byref(p_cnt), procs)
+                            last_prc = int(prc)
+                            if prc == 0:
+                                for j in range(int(p_cnt.value)):
+                                    pid = int(procs[j].pid)
+                                    if pid <= 0:
+                                        continue
+                                    raw_mem = int(procs[j].usedGpuMemory)
+                                    used_mib = (
+                                        0
+                                        if raw_mem >= _NVML_VALUE_NOT_AVAILABLE
+                                        else max(0, raw_mem // (1024 * 1024))
+                                    )
+                                    apps.append(
+                                        {
+                                            "gpu_uuid": gpu_uuid,
+                                            "pid": pid,
+                                            "process_name": _pid_process_name(pid),
+                                            "used_memory_mib": used_mib,
+                                        }
+                                    )
+                                procs_ok = True
+                                break
+                            if prc == _NVML_ERROR_INSUFFICIENT_SIZE and int(p_cnt.value) > cap:
+                                cap = int(p_cnt.value) + 8
+                                continue
+                            break
+                        if not procs_ok:
+                            return False, [], [], f"NVML compute process query failed on GPU {idx} (rc={last_prc})"
+                gpus.sort(key=lambda g: g["index"])
+                return True, gpus, apps, ""
+            except Exception as exc:
+                return False, [], [], f"NVML query error: {exc}"
+
+
+_NVML_CLIENT = _NVMLQueryClient()
+
+
+def query_nvml_raw() -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Query GPU memory, utilization, and compute apps directly via libnvidia-ml."""
+    return _NVML_CLIENT.query()
 
 
 def _utc_now_iso() -> str:
@@ -340,6 +554,9 @@ class LocalGPUManager:
         inline_rehold_wait_sec: float = DEFAULT_INLINE_REHOLD_WAIT_SEC,
         rehold_wait_timeout_sec: float = DEFAULT_REHOLD_WAIT_TIMEOUT_SEC,
         pending_rehold_poll_sec: float = DEFAULT_PENDING_REHOLD_POLL_SEC,
+        handoff_sentinel_mib: int = DEFAULT_HANDOFF_SENTINEL_MIB,
+        handoff_poll_sec: float = DEFAULT_HANDOFF_POLL_SEC,
+        enable_warm_standby: bool | None = None,
         enable_watchdog: bool = True,
         on_state_change: Callable[[], None] | None = None,
     ) -> None:
@@ -357,6 +574,13 @@ class LocalGPUManager:
         self.inline_rehold_wait_sec = max(0.0, float(inline_rehold_wait_sec))
         self.rehold_wait_timeout_sec = max(0.0, float(rehold_wait_timeout_sec))
         self.pending_rehold_poll_sec = max(0.01, float(pending_rehold_poll_sec))
+        self.handoff_sentinel_mib = max(0, int(handoff_sentinel_mib))
+        self.handoff_poll_sec = max(0.01, float(handoff_poll_sec))
+        self._enable_warm_standby = (
+            (type(self)._spawn_holder is LocalGPUManager._spawn_holder)
+            if enable_warm_standby is None
+            else bool(enable_warm_standby)
+        )
         self._enable_watchdog = bool(enable_watchdog)
         self._on_state_change = on_state_change
 
@@ -367,6 +591,7 @@ class LocalGPUManager:
         self._leases: dict[str, dict[str, Any]] = {}
         self._pending_reholds: dict[str, dict[str, Any]] = {}
         self._procs: dict[int, subprocess.Popen[Any]] = {}
+        self._standby_procs: dict[int, subprocess.Popen[Any]] = {}
         self._cached_raw: tuple[float, bool, list[dict[str, Any]], list[dict[str, Any]], str] | None = None
 
         self._watchdog_wake = threading.Event()
@@ -389,21 +614,32 @@ class LocalGPUManager:
         if idx < 0:
             return None
         was_held = bool(raw_entry.get("was_held", True))
+        claim_idle = bool(raw_entry.get("claim_idle", False))
+        can_rehold = was_held or claim_idle
         raw_rehold = raw_entry.get("rehold_on_release")
-        rehold_on_release = bool(was_held) if raw_rehold is None else (bool(raw_rehold) and was_held)
+        rehold_on_release = bool(can_rehold) if raw_rehold is None else (bool(raw_rehold) and can_rehold)
         raw_owner_pid = raw_entry.get("owner_pid")
         owner_pid = int(raw_owner_pid) if isinstance(raw_owner_pid, int) and raw_owner_pid > 1 else None
+        raw_sentinel_pid = raw_entry.get("handoff_sentinel_pid")
+        sentinel_pid = (
+            int(raw_sentinel_pid)
+            if isinstance(raw_sentinel_pid, int) and raw_sentinel_pid > 1
+            else None
+        )
         raw_mib = raw_entry.get("hold_mib", raw_entry.get("mib"))
-        hold_mib = max(64, _safe_int(raw_mib, self.default_hold_mib)) if was_held else 0
+        hold_mib = max(64, _safe_int(raw_mib, self.default_hold_mib)) if can_rehold else 0
         acquired_at = str(raw_entry.get("acquired_at") or raw_entry.get("leased_at") or _utc_now_iso())
         return {
             "lease_id": lid,
             "gpu_index": idx,
             "uuid": str(raw_entry.get("uuid") or ""),
             "was_held": was_held,
+            "claim_idle": claim_idle,
             "hold_mib": hold_mib,
             "rehold_on_release": rehold_on_release,
             "owner_pid": owner_pid,
+            "handoff_sentinel_pid": sentinel_pid,
+            "handoff_sentinel_mib": max(0, _safe_int(raw_entry.get("handoff_sentinel_mib"), 0)),
             "label": str(raw_entry.get("label") or "").strip(),
             "worktree": str(raw_entry.get("worktree") or "").strip(),
             "acquired_at": acquired_at,
@@ -476,6 +712,11 @@ class LocalGPUManager:
                     if norm is None:
                         changed = True
                         continue
+                    spid = norm.get("handoff_sentinel_pid")
+                    if isinstance(spid, int) and not self._is_holder_alive(spid):
+                        norm["handoff_sentinel_pid"] = None
+                        norm["handoff_sentinel_mib"] = 0
+                        changed = True
                     loaded_leases[lid] = norm
                     leased_indices.add(int(norm["gpu_index"]))
 
@@ -527,6 +768,10 @@ class LocalGPUManager:
                     if leased_to:
                         norm = self._normalize_lease_record(leased_to, v, default_idx=idx)
                         if norm is not None:
+                            spid = norm.get("handoff_sentinel_pid")
+                            if isinstance(spid, int) and not self._is_holder_alive(spid):
+                                norm["handoff_sentinel_pid"] = None
+                                norm["handoff_sentinel_mib"] = 0
                             loaded_leases[leased_to] = norm
                     elif pid_int is not None and self._is_holder_alive(pid_int):
                         loaded_holders[str(idx)] = {
@@ -588,6 +833,7 @@ class LocalGPUManager:
         if proc is not None:
             if proc.poll() is not None:
                 self._procs.pop(pid, None)
+                self._close_proc_pipes(proc)
                 return False
         return is_holder_pid_alive(pid)
 
@@ -634,8 +880,15 @@ class LocalGPUManager:
         with self._lock:
             if self._watchdog_thread is t:
                 self._watchdog_thread = None
+            self._terminate_all_standby_holders_locked()
 
-    def _wait_for_gpu_drain(self, gpu_index: int, gpu_uuid: str) -> None:
+    def _wait_for_gpu_drain(
+        self,
+        gpu_index: int,
+        gpu_uuid: str,
+        *,
+        ignore_pid: int | None = None,
+    ) -> None:
         deadline = time.monotonic() + self.drain_timeout_sec
         our_uid = self._get_our_uid()
         while not self._watchdog_stop.is_set():
@@ -646,8 +899,19 @@ class LocalGPUManager:
             if target is None:
                 return
             uuid_key = target.get("uuid") or gpu_uuid
-            gpu_apps = [a for a in raw_apps if a["gpu_uuid"] == uuid_key]
-            if len(gpu_apps) == 0 and target["memory_used_mib"] <= self.idle_mem_threshold_mib:
+            all_apps = [a for a in raw_apps if a["gpu_uuid"] == uuid_key]
+            ignored_mib = 0
+            if isinstance(ignore_pid, int) and ignore_pid > 0:
+                gpu_apps = []
+                for a in all_apps:
+                    if int(a.get("pid", 0)) == ignore_pid:
+                        ignored_mib += int(a.get("used_memory_mib", 0))
+                    else:
+                        gpu_apps.append(a)
+            else:
+                gpu_apps = all_apps
+            non_sentinel_mib = max(0, int(target["memory_used_mib"]) - ignored_mib)
+            if len(gpu_apps) == 0 and non_sentinel_mib <= self.idle_mem_threshold_mib:
                 return
             if _gpu_has_other_user_apps(gpu_apps, our_uid, pid_uid_fn=self._get_pid_uid):
                 return
@@ -683,6 +947,7 @@ class LocalGPUManager:
         if not ok:
             if now_mono >= deadline_mono:
                 self._pending_reholds.pop(gpu_key, None)
+                self._terminate_standby_holder_locked(idx)
                 self._save_registry()
                 sys.stderr.write(
                     f"[local-gpu] pending_rehold timed out for GPU {idx} (nvidia-smi unavailable: {err}); giving up\n"
@@ -693,6 +958,7 @@ class LocalGPUManager:
         target_gpu = next((g for g in raw_gpus if g["index"] == idx), None)
         if target_gpu is None:
             self._pending_reholds.pop(gpu_key, None)
+            self._terminate_standby_holder_locked(idx)
             self._save_registry()
             sys.stderr.write(
                 f"[local-gpu] pending_rehold aborted for GPU {idx}: GPU not found\n"
@@ -710,6 +976,7 @@ class LocalGPUManager:
                 self.max_hold_cards is not None
                 and self._active_managed_count_locked() >= self.max_hold_cards
             ):
+                self._terminate_standby_holder_locked(idx)
                 self._save_registry()
                 sys.stderr.write(
                     f"[local-gpu] pending_rehold skipped for GPU {idx}: at max hold limit ({self.max_hold_cards})\n"
@@ -722,6 +989,7 @@ class LocalGPUManager:
                     f"(pid={hold_res.get('pid')}, mib={hold_res.get('mib')})\n"
                 )
             else:
+                self._terminate_standby_holder_locked(idx)
                 self._save_registry()
                 sys.stderr.write(
                     f"[local-gpu] pending_rehold failed to hold GPU {idx}: {hold_res.get('error')}\n"
@@ -731,6 +999,7 @@ class LocalGPUManager:
         # 2. Another user's process appeared -> fail closed immediately (never fight another tenant!)
         if _gpu_has_other_user_apps(gpu_apps, our_uid, pid_uid_fn=self._get_pid_uid):
             self._pending_reholds.pop(gpu_key, None)
+            self._terminate_standby_holder_locked(idx)
             self._save_registry()
             self.invalidate_cache()
             sys.stderr.write(
@@ -742,6 +1011,7 @@ class LocalGPUManager:
         # 3. Deadline exceeded -> abandon cleanly
         if now_mono >= deadline_mono:
             self._pending_reholds.pop(gpu_key, None)
+            self._terminate_standby_holder_locked(idx)
             self._save_registry()
             self.invalidate_cache()
             sys.stderr.write(
@@ -760,6 +1030,18 @@ class LocalGPUManager:
                     if self._watchdog_thread is threading.current_thread():
                         self._watchdog_thread = None
                     return
+                sentinel_leases = [
+                    (
+                        lid,
+                        int(lease["gpu_index"]),
+                        str(lease.get("uuid") or ""),
+                        int(lease["handoff_sentinel_pid"]),
+                        bool(lease.get("rehold_on_release", False)),
+                    )
+                    for lid, lease in self._leases.items()
+                    if isinstance(lease.get("handoff_sentinel_pid"), int)
+                    and lease["handoff_sentinel_pid"] > 1
+                ]
                 leases_to_check = [
                     (
                         lid,
@@ -771,11 +1053,60 @@ class LocalGPUManager:
                     if isinstance(lease.get("owner_pid"), int) and lease["owner_pid"] > 1
                 ]
 
+            if sentinel_leases and not self._watchdog_stop.is_set():
+                ok_s, raw_gpus_s, raw_apps_s, _err_s = self._get_raw_smi(force=True)
+                our_uid = self._get_our_uid()
+                for lid, gpu_idx, gpu_uuid, sentinel_pid, want_rehold in sentinel_leases:
+                    if self._watchdog_stop.is_set():
+                        return
+                    if not self._is_holder_alive(sentinel_pid):
+                        with self._lock:
+                            lease_ref = self._leases.get(lid)
+                            if lease_ref and lease_ref.get("handoff_sentinel_pid") == sentinel_pid:
+                                lease_ref["handoff_sentinel_pid"] = None
+                                lease_ref["handoff_sentinel_mib"] = 0
+                                self._save_registry()
+                        continue
+                    if not ok_s:
+                        continue
+                    target_gpu = next((g for g in raw_gpus_s if g["index"] == gpu_idx), None)
+                    uuid_key = (target_gpu.get("uuid") if target_gpu else "") or gpu_uuid
+                    other_apps = [
+                        a
+                        for a in raw_apps_s
+                        if a["gpu_uuid"] == uuid_key and int(a.get("pid", 0)) != sentinel_pid
+                    ]
+                    if other_apps:
+                        has_other_user = _gpu_has_other_user_apps(
+                            other_apps, our_uid, pid_uid_fn=self._get_pid_uid
+                        )
+                        with self._lock:
+                            lease_ref = self._leases.get(lid)
+                            if lease_ref and lease_ref.get("handoff_sentinel_pid") == sentinel_pid:
+                                self._terminate_holder(sentinel_pid)
+                                lease_ref["handoff_sentinel_pid"] = None
+                                lease_ref["handoff_sentinel_mib"] = 0
+                                self._save_registry()
+                                self.invalidate_cache()
+                                if want_rehold and not has_other_user:
+                                    self._ensure_standby_holder_locked(gpu_idx)
+                                sys.stderr.write(
+                                    f"[local-gpu] handoff sentinel PID {sentinel_pid} yielded GPU {gpu_idx} "
+                                    f"to active process(es) {[a['pid'] for a in other_apps]}\n"
+                                )
+
             for lid, gpu_idx, gpu_uuid, owner_pid in leases_to_check:
                 if self._watchdog_stop.is_set():
                     return
                 if not self._is_owner_pid_alive(owner_pid):
-                    self._wait_for_gpu_drain(gpu_idx, gpu_uuid)
+                    with self._lock:
+                        lease_snap = self._leases.get(lid)
+                        ignore_spid = (
+                            lease_snap.get("handoff_sentinel_pid")
+                            if isinstance(lease_snap, dict)
+                            else None
+                        )
+                    self._wait_for_gpu_drain(gpu_idx, gpu_uuid, ignore_pid=ignore_spid)
                     with self._lock:
                         still_present = lid in self._leases
                     if still_present:
@@ -824,24 +1155,33 @@ class LocalGPUManager:
                         self._watchdog_thread = None
                     return
                 has_pending = bool(self._pending_reholds)
+                has_sentinel = any(
+                    isinstance(lease.get("handoff_sentinel_pid"), int)
+                    and lease["handoff_sentinel_pid"] > 1
+                    for lease in self._leases.values()
+                )
                 has_watched_pid = any(
                     isinstance(lease.get("owner_pid"), int) and lease["owner_pid"] > 1
                     for lease in self._leases.values()
                 )
                 self._watchdog_wake.clear()
 
-            if has_pending and has_watched_pid:
-                self._watchdog_wake.wait(
-                    timeout=min(self.pending_rehold_poll_sec, self.watchdog_interval_sec)
-                )
-            elif has_pending:
-                self._watchdog_wake.wait(timeout=self.pending_rehold_poll_sec)
-            elif has_watched_pid:
-                self._watchdog_wake.wait(timeout=self.watchdog_interval_sec)
+            waits: list[float] = []
+            if has_sentinel:
+                waits.append(self.handoff_poll_sec)
+            if has_pending:
+                waits.append(self.pending_rehold_poll_sec)
+            if has_watched_pid:
+                waits.append(self.watchdog_interval_sec)
+            if waits:
+                self._watchdog_wake.wait(timeout=min(waits))
             else:
                 self._watchdog_wake.wait()
 
     def _query_nvidia_smi(self) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], str]:
+        ok, gpus, apps, err = query_nvml_raw()
+        if ok:
+            return ok, gpus, apps, err
         return query_nvidia_smi_raw()
 
     def _get_raw_smi(self, force: bool = False) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], str]:
@@ -856,7 +1196,14 @@ class LocalGPUManager:
     def invalidate_cache(self) -> None:
         self._cached_raw = None
 
-    def _spawn_holder(self, gpu_index: int, hold_mib: int) -> tuple[int, int]:
+    def _spawn_holder_process(
+        self,
+        gpu_index: int,
+        hold_mib: int,
+        *,
+        control_stdin: bool = True,
+        standby: bool = False,
+    ) -> tuple[int, int, subprocess.Popen[Any]]:
         self._registry_path.parent.mkdir(parents=True, exist_ok=True)
         ready_fd, ready_path_str = tempfile.mkstemp(
             prefix=f"gpu_hold_{gpu_index}_",
@@ -891,12 +1238,16 @@ class LocalGPUManager:
             "--ready-file",
             str(ready_path),
         ]
+        if control_stdin:
+            cmd.append("--control-stdin")
+        if standby:
+            cmd.append("--standby")
 
         proc = subprocess.Popen(
             cmd,
             env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if control_stdin else subprocess.DEVNULL,
+            stdout=subprocess.PIPE if control_stdin else subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
@@ -912,9 +1263,8 @@ class LocalGPUManager:
                     if content.startswith("READY "):
                         parts = content.split()
                         pid = _safe_int(parts[1], proc.pid) if len(parts) >= 2 else proc.pid
-                        actual_mib = _safe_int(parts[2], hold_mib) if len(parts) >= 3 else hold_mib
-                        self._procs[pid] = proc
-                        return pid, actual_mib
+                        actual_mib = _safe_int(parts[2], 0 if standby else hold_mib) if len(parts) >= 3 else (0 if standby else hold_mib)
+                        return pid, actual_mib, proc
                     if content.startswith("ERROR "):
                         err_msg = content[6:].strip() or "GPU holder failed"
                         self._terminate_proc(proc)
@@ -922,6 +1272,7 @@ class LocalGPUManager:
 
                 rc = proc.poll()
                 if rc is not None:
+                    self._close_proc_pipes(proc)
                     err_msg = ""
                     if ready_path.exists():
                         try:
@@ -932,7 +1283,7 @@ class LocalGPUManager:
                         err_msg = err_msg[6:].strip()
                     raise RuntimeError(err_msg or f"GPU holder exited with code {rc}")
 
-                time.sleep(0.05)
+                time.sleep(0.02)
 
             self._terminate_proc(proc)
             raise RuntimeError(f"Timed out waiting for GPU {gpu_index} holder to initialize CUDA")
@@ -942,25 +1293,151 @@ class LocalGPUManager:
             except OSError:
                 pass
 
+    def _spawn_holder(self, gpu_index: int, hold_mib: int) -> tuple[int, int]:
+        pid, actual_mib, proc = self._spawn_holder_process(
+            gpu_index, hold_mib, control_stdin=True, standby=False
+        )
+        self._procs[pid] = proc
+        return pid, actual_mib
+
+    def _is_holder_controllable(self, pid: int) -> bool:
+        proc = self._procs.get(pid)
+        return (
+            proc is not None
+            and proc.poll() is None
+            and proc.stdin is not None
+            and proc.stdout is not None
+        )
+
+    def _send_proc_command(
+        self,
+        proc: subprocess.Popen[Any],
+        command: str,
+        *,
+        timeout_sec: float = DEFAULT_HOLDER_CMD_TIMEOUT_SEC,
+    ) -> tuple[bool, int, str]:
+        if proc.poll() is not None or proc.stdin is None or proc.stdout is None:
+            return False, 0, "holder control pipe unavailable"
+        try:
+            proc.stdin.write((command.strip() + "\n").encode("utf-8"))
+            proc.stdin.flush()
+        except OSError as exc:
+            return False, 0, f"holder stdin write failed: {exc}"
+        deadline = time.monotonic() + max(0.2, float(timeout_sec))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False, 0, f"timed out waiting for holder reply to {command!r}"
+            try:
+                readable, _, _ = select.select([proc.stdout], [], [], min(0.1, remaining))
+            except (OSError, ValueError) as exc:
+                return False, 0, f"holder stdout select failed: {exc}"
+            if readable:
+                raw_line = proc.stdout.readline()
+                if not raw_line:
+                    return False, 0, "holder closed stdout unexpectedly"
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line.startswith("OK"):
+                    parts = line.split()
+                    mib = _safe_int(parts[1], 0) if len(parts) >= 2 else 0
+                    return True, mib, ""
+                if line.startswith("ERR"):
+                    return False, 0, line[3:].strip() or "holder command error"
+                return False, 0, f"unexpected holder reply: {line!r}"
+            if proc.poll() is not None:
+                return False, 0, f"holder exited ({proc.returncode}) during {command!r}"
+
+    def _send_holder_command(
+        self,
+        pid: int,
+        command: str,
+        *,
+        timeout_sec: float = DEFAULT_HOLDER_CMD_TIMEOUT_SEC,
+    ) -> tuple[bool, int, str]:
+        proc = self._procs.get(pid)
+        if proc is None:
+            return False, 0, f"holder PID {pid} is not controllable"
+        return self._send_proc_command(proc, command, timeout_sec=timeout_sec)
+
+    def _ensure_standby_holder_locked(self, gpu_index: int) -> None:
+        if not self._enable_warm_standby or self._watchdog_stop.is_set():
+            return
+        existing = self._standby_procs.get(gpu_index)
+        if existing is not None and existing.poll() is None:
+            return
+        self._standby_procs.pop(gpu_index, None)
+        try:
+            _pid, _mib, proc = self._spawn_holder_process(
+                gpu_index, 0, control_stdin=True, standby=True
+            )
+            self._standby_procs[gpu_index] = proc
+        except Exception:
+            pass
+
+    def _terminate_standby_holder_locked(self, gpu_index: int) -> None:
+        proc = self._standby_procs.pop(gpu_index, None)
+        if proc is not None:
+            self._terminate_proc(proc)
+
+    def _terminate_all_standby_holders_locked(self) -> None:
+        keys = list(self._standby_procs.keys())
+        for idx in keys:
+            self._terminate_standby_holder_locked(idx)
+
+    def _spawn_or_promote_holder(self, gpu_index: int, hold_mib: int) -> tuple[int, int]:
+        proc = self._standby_procs.pop(gpu_index, None)
+        if proc is not None:
+            if proc.poll() is None:
+                ok, actual_mib, _err = self._send_proc_command(
+                    proc, f"HOLD {int(hold_mib)}", timeout_sec=self.spawn_timeout_sec
+                )
+                if ok and actual_mib > 0 and proc.poll() is None:
+                    self._procs[proc.pid] = proc
+                    return proc.pid, actual_mib
+            self._terminate_proc(proc)
+        return self._spawn_holder(gpu_index, hold_mib)
+
+    @staticmethod
+    def _close_proc_pipes(proc: subprocess.Popen[Any]) -> None:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
     def _terminate_proc(self, proc: subprocess.Popen[Any]) -> None:
         try:
             if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=self.terminate_timeout_sec)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                if proc.stdin is not None:
                     try:
-                        proc.wait(timeout=1.0)
-                    except subprocess.TimeoutExpired:
+                        proc.stdin.write(b"QUIT\n")
+                        proc.stdin.flush()
+                        proc.wait(timeout=min(0.6, self.terminate_timeout_sec))
+                    except (OSError, subprocess.TimeoutExpired):
                         pass
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=self.terminate_timeout_sec)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=1.0)
+                        except subprocess.TimeoutExpired:
+                            pass
         except OSError:
             pass
+        finally:
+            self._close_proc_pipes(proc)
 
     def _terminate_holder(self, pid: int) -> None:
         proc = self._procs.pop(pid, None)
         if proc is not None:
             self._terminate_proc(proc)
+            return
+        # Never signal an arbitrary/reused PID after restart unless verified as our hold-worker.
+        if not self._is_holder_alive(pid):
             return
         try:
             os.kill(pid, signal.SIGTERM)
@@ -975,6 +1452,8 @@ class LocalGPUManager:
                 return
             time.sleep(0.05)
 
+        if not self._is_holder_alive(pid):
+            return
         try:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -1093,7 +1572,13 @@ class LocalGPUManager:
 
             gpu_apps = apps_by_uuid.get(gpu["uuid"], [])
             holder_pid = holder_entry.get("pid") if (holder_entry and lease_entry is None) else None
-            external_apps = [a for a in gpu_apps if holder_pid is None or a["pid"] != holder_pid]
+            sentinel_pid = (
+                lease_entry.get("handoff_sentinel_pid")
+                if (lease_entry is not None and isinstance(lease_entry.get("handoff_sentinel_pid"), int))
+                else None
+            )
+            ignored_pids = {p for p in (holder_pid, sentinel_pid) if isinstance(p, int) and p > 0}
+            external_apps = [a for a in gpu_apps if a["pid"] not in ignored_pids]
 
             is_leased = lease_entry is not None
             is_held = bool(holder_entry and not is_leased and holder_pid is not None)
@@ -1269,7 +1754,7 @@ class LocalGPUManager:
             alloc_mib = max(64, min(requested, max_safe))
 
             try:
-                pid, actual_mib = self._spawn_holder(idx, alloc_mib)
+                pid, actual_mib = self._spawn_or_promote_holder(idx, alloc_mib)
             except Exception as exc:
                 return {
                     "ok": False,
@@ -1325,12 +1810,17 @@ class LocalGPUManager:
                             "state": self.get_state(force=True),
                         }
                     self._leases.pop(lid, None)
+                    sentinel_pid = lease.get("handoff_sentinel_pid")
+                    if isinstance(sentinel_pid, int) and sentinel_pid > 0:
+                        self._terminate_holder(sentinel_pid)
+                    self._terminate_standby_holder_locked(idx)
                     if not self._leases and not self._pending_reholds:
                         self._watchdog_wake.set()
             else:
                 pid = entry.get("pid")
                 if isinstance(pid, int) and pid > 0:
                     self._terminate_holder(pid)
+            self._terminate_standby_holder_locked(idx)
             self._save_registry()
             self.invalidate_cache()
             state = self.get_state(force=True)
@@ -1375,10 +1865,14 @@ class LocalGPUManager:
             if include_leases and self._leases:
                 for lease in self._leases.values():
                     released.append(int(lease["gpu_index"]))
+                    sentinel_pid = lease.get("handoff_sentinel_pid")
+                    if isinstance(sentinel_pid, int) and sentinel_pid > 0:
+                        pids.append(sentinel_pid)
                 self._leases.clear()
                 self._watchdog_wake.set()
+            self._terminate_all_standby_holders_locked()
 
-            # Signal all holders first, then reap/wait
+            # Signal verified holders first, then reap/wait via guarded _terminate_holder
             for pid in pids:
                 proc = self._procs.get(pid)
                 if proc is not None and proc.poll() is None:
@@ -1386,7 +1880,7 @@ class LocalGPUManager:
                         proc.terminate()
                     except OSError:
                         pass
-                else:
+                elif self._is_holder_alive(pid):
                     try:
                         os.kill(pid, signal.SIGTERM)
                     except OSError:
@@ -1415,6 +1909,7 @@ class LocalGPUManager:
         label: str = "",
         worktree: str = "",
         held_only: bool = True,
+        claim_idle: bool = False,
         rehold_on_release: bool | None = None,
         on_change: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
@@ -1524,30 +2019,65 @@ class LocalGPUManager:
                         "state": state_before,
                     }
 
-            # Invariant: never re-hold a GPU that was not previously self-held
+            # Invariant: only re-hold GPUs that were previously self-held, unless
+            # the caller explicitly opts into claiming an idle GPU via claim_idle=True.
+            can_rehold = bool(was_held) or (bool(claim_idle) and not bool(held_only))
             effective_rehold = (
-                bool(was_held)
+                can_rehold
                 if rehold_on_release is None
-                else (bool(rehold_on_release) and bool(was_held))
+                else (bool(rehold_on_release) and can_rehold)
             )
+            if (
+                not was_held
+                and effective_rehold
+                and self.max_hold_cards is not None
+                and self._active_managed_count_locked() >= self.max_hold_cards
+            ):
+                return {
+                    "ok": False,
+                    "reason": "max_hold_cards",
+                    "error": f"At max hold limit ({self.max_hold_cards}); cannot claim idle GPU {chosen_idx}",
+                    "state": state_before,
+                }
 
             chosen_gpu = gpus_by_idx[chosen_idx]
             prev_entry = self._holders.get(str(chosen_idx))
-            hold_mib = 0
+            hold_mib = self.default_hold_mib if (not was_held and effective_rehold) else 0
             started_at = _utc_now_iso()
+            handoff_sentinel_pid: int | None = None
+            handoff_sentinel_mib = 0
             if was_held and prev_entry is not None:
                 hold_mib = max(64, _safe_int(prev_entry.get("mib"), self.default_hold_mib))
                 started_at = str(prev_entry.get("started_at") or started_at)
                 prev_pid = prev_entry.get("pid")
                 if isinstance(prev_pid, int) and prev_pid > 0:
-                    self._terminate_holder(prev_pid)
-                    if self._is_holder_alive(prev_pid):
-                        return {
-                            "ok": False,
-                            "reason": "busy",
-                            "error": f"Failed to terminate holder PID {prev_pid} on GPU {chosen_idx}",
-                            "state": self.get_state(force=True),
-                        }
+                    shrunk = False
+                    if (
+                        self.handoff_sentinel_mib > 0
+                        and self._is_holder_controllable(prev_pid)
+                    ):
+                        sentinel_target = max(64, min(self.handoff_sentinel_mib, hold_mib))
+                        ok_sh, actual_sh, sh_err = self._send_holder_command(
+                            prev_pid, f"SHRINK {sentinel_target}"
+                        )
+                        if ok_sh and actual_sh > 0 and self._is_holder_alive(prev_pid):
+                            handoff_sentinel_pid = prev_pid
+                            handoff_sentinel_mib = actual_sh
+                            shrunk = True
+                        else:
+                            sys.stderr.write(
+                                f"[local-gpu] acquire_lease({lid}): sentinel SHRINK failed for GPU {chosen_idx} "
+                                f"({sh_err}); falling back to holder terminate\n"
+                            )
+                    if not shrunk:
+                        self._terminate_holder(prev_pid)
+                        if self._is_holder_alive(prev_pid):
+                            return {
+                                "ok": False,
+                                "reason": "busy",
+                                "error": f"Failed to terminate holder PID {prev_pid} on GPU {chosen_idx}",
+                                "state": self.get_state(force=True),
+                            }
                 self._holders.pop(str(chosen_idx), None)
 
             acquired_at = _utc_now_iso()
@@ -1556,14 +2086,19 @@ class LocalGPUManager:
                 "gpu_index": chosen_idx,
                 "uuid": chosen_gpu["uuid"],
                 "was_held": was_held,
+                "claim_idle": bool(claim_idle and not was_held and effective_rehold),
                 "hold_mib": hold_mib,
                 "rehold_on_release": effective_rehold,
                 "owner_pid": owner_pid_int,
+                "handoff_sentinel_pid": handoff_sentinel_pid,
+                "handoff_sentinel_mib": handoff_sentinel_mib,
                 "label": clean_label,
                 "worktree": clean_worktree,
                 "acquired_at": acquired_at,
                 "started_at": started_at,
             }
+            if effective_rehold and handoff_sentinel_pid is None:
+                self._ensure_standby_holder_locked(chosen_idx)
             self._save_registry()
             self.invalidate_cache()
             self._ensure_watchdog_locked()
@@ -1576,7 +2111,10 @@ class LocalGPUManager:
             "gpu_index": chosen_idx,
             "lease_id": lid,
             "was_held": was_held,
+            "claim_idle": bool(claim_idle and not was_held and effective_rehold),
             "yielded_holder": was_held,
+            "handoff_sentinel_pid": handoff_sentinel_pid,
+            "handoff_sentinel_mib": handoff_sentinel_mib,
             "hold_mib": hold_mib,
             "rehold_on_release": effective_rehold,
             "owner_pid": owner_pid_int,
@@ -1610,9 +2148,16 @@ class LocalGPUManager:
             idx = int(entry["gpu_index"])
             gpu_uuid = str(entry.get("uuid") or "")
             was_held = bool(entry.get("was_held", False))
-            rehold = bool(entry.get("rehold_on_release", False)) and was_held
+            claim_idle = bool(entry.get("claim_idle", False))
+            rehold = bool(entry.get("rehold_on_release", False)) and (was_held or claim_idle)
             hold_mib = max(64, _safe_int(entry.get("hold_mib"), self.default_hold_mib))
             label = str(entry.get("label") or "")
+            sentinel_pid_raw = entry.get("handoff_sentinel_pid")
+            sentinel_pid = (
+                int(sentinel_pid_raw)
+                if isinstance(sentinel_pid_raw, int) and sentinel_pid_raw > 1
+                else None
+            )
             self._leases.pop(lid, None)
             self._save_registry()
             self.invalidate_cache()
@@ -1623,7 +2168,107 @@ class LocalGPUManager:
         pending_rehold = False
         rehold_error = ""
 
-        if rehold:
+        # Zero-gap fast path: if the leased job finished while our handoff sentinel is still
+        # alive, either expand it right back to hold_mib (<5ms, 0 MiB gap) or terminate it cleanly.
+        if sentinel_pid is not None:
+            with self._lock:
+                if (
+                    rehold
+                    and self._is_holder_alive(sentinel_pid)
+                    and self._is_holder_controllable(sentinel_pid)
+                    and str(idx) not in self._holders
+                    and self._find_lease_by_gpu_locked(idx)[0] is None
+                ):
+                    ok_q, raw_gpus_q, raw_apps_q, _err_q = self._get_raw_smi(force=True)
+                    target_q = next((g for g in raw_gpus_q if g["index"] == idx), None) if ok_q else None
+                    uuid_q = (target_q.get("uuid") if target_q else "") or gpu_uuid
+                    other_apps_q = (
+                        [a for a in raw_apps_q if a["gpu_uuid"] == uuid_q and int(a.get("pid", 0)) != sentinel_pid]
+                        if ok_q
+                        else []
+                    )
+                    sentinel_used_mib = (
+                        sum(
+                            int(a.get("used_memory_mib", 0))
+                            for a in raw_apps_q
+                            if a["gpu_uuid"] == uuid_q and int(a.get("pid", 0)) == sentinel_pid
+                        )
+                        if ok_q
+                        else 0
+                    )
+                    if sentinel_used_mib <= 0:
+                        sentinel_used_mib = max(0, _safe_int(entry.get("handoff_sentinel_mib"), 0))
+                    non_sentinel_used_mib = (
+                        max(0, int(target_q["memory_used_mib"]) - sentinel_used_mib)
+                        if target_q is not None
+                        else (self.idle_mem_threshold_mib + 1)
+                    )
+                    if (
+                        ok_q
+                        and target_q is not None
+                        and len(other_apps_q) == 0
+                        and non_sentinel_used_mib <= self.idle_mem_threshold_mib
+                    ):
+                        ok_exp, actual_exp, exp_err = self._send_holder_command(
+                            sentinel_pid, f"EXPAND {hold_mib}"
+                        )
+                        if ok_exp and actual_exp > 0 and self._is_holder_alive(sentinel_pid):
+                            self._pending_reholds.pop(str(idx), None)
+                            self._holders[str(idx)] = {
+                                "gpu_index": idx,
+                                "pid": sentinel_pid,
+                                "uuid": uuid_q,
+                                "mib": actual_exp,
+                                "started_at": _utc_now_iso(),
+                            }
+                            self._terminate_standby_holder_locked(idx)
+                            self._save_registry()
+                            self.invalidate_cache()
+                            reheld = True
+                        else:
+                            sys.stderr.write(
+                                f"[local-gpu] release_lease({lid}): sentinel EXPAND failed for GPU {idx} "
+                                f"({exp_err}); terminating sentinel for standard re-hold\n"
+                            )
+                            self._terminate_holder(sentinel_pid)
+                    else:
+                        self._terminate_holder(sentinel_pid)
+                else:
+                    self._terminate_holder(sentinel_pid)
+
+        if not rehold:
+            with self._lock:
+                self._terminate_standby_holder_locked(idx)
+
+        def _queue_pending_rehold_locked(uuid_val: str, reason_val: str, detail_msg: str) -> None:
+            nonlocal pending_rehold
+            now_epoch = time.time()
+            now_mono = time.monotonic()
+            deadline_epoch = now_epoch + self.rehold_wait_timeout_sec
+            self._pending_reholds[str(idx)] = {
+                "gpu_index": idx,
+                "uuid": uuid_val,
+                "hold_mib": hold_mib,
+                "lease_id": lid,
+                "label": label,
+                "created_at": _utc_now_iso(),
+                "deadline_at": datetime.fromtimestamp(
+                    deadline_epoch, tz=timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "deadline_epoch": deadline_epoch,
+                "deadline_monotonic": now_mono + self.rehold_wait_timeout_sec,
+                "reason": reason_val,
+            }
+            self._save_registry()
+            self.invalidate_cache()
+            self._ensure_watchdog_locked()
+            pending_rehold = True
+            sys.stderr.write(
+                f"[local-gpu] release_lease({lid}): GPU {idx} {detail_msg}; "
+                f"queued pending_rehold (reason={reason_val}, timeout={self.rehold_wait_timeout_sec:.0f}s)\n"
+            )
+
+        if rehold and not reheld:
             our_uid = self._get_our_uid()
             # When watchdog auto-reaps, _wait_for_gpu_drain has already waited; do at most one
             # quick retry for unknown-UID transient exits, and hand off same-UID drains immediately.
@@ -1643,19 +2288,32 @@ class LocalGPUManager:
                         and self._active_managed_count_locked() >= self.max_hold_cards
                     ):
                         rehold_error = f"At max hold limit ({self.max_hold_cards})"
+                        self._terminate_standby_holder_locked(idx)
                         break
 
                     ok, raw_gpus, raw_apps, err = self._get_raw_smi(force=True)
                     if not ok:
                         rehold_error = err or "nvidia-smi unavailable"
-                        sys.stderr.write(
-                            f"[local-gpu] release_lease({lid}): cannot verify GPU {idx} ({rehold_error}); skipping re-hold\n"
-                        )
+                        if (
+                            self._enable_watchdog
+                            and not self._watchdog_stop.is_set()
+                            and self.rehold_wait_timeout_sec > 0
+                        ):
+                            _queue_pending_rehold_locked(
+                                gpu_uuid,
+                                "smi_unavailable",
+                                f"transient GPU query failure ({rehold_error})",
+                            )
+                        else:
+                            sys.stderr.write(
+                                f"[local-gpu] release_lease({lid}): cannot verify GPU {idx} ({rehold_error}); skipping re-hold\n"
+                            )
                         break
 
                     target_gpu = next((g for g in raw_gpus if g["index"] == idx), None)
                     if target_gpu is None:
                         rehold_error = f"GPU {idx} not found"
+                        self._terminate_standby_holder_locked(idx)
                         sys.stderr.write(
                             f"[local-gpu] release_lease({lid}): GPU {idx} missing; skipping re-hold\n"
                         )
@@ -1664,12 +2322,26 @@ class LocalGPUManager:
                     uuid_key = target_gpu.get("uuid") or gpu_uuid
                     gpu_apps = [a for a in raw_apps if a["gpu_uuid"] == uuid_key]
 
-                    # Clean -> immediately re-hold!
+                    # Clean -> immediately re-hold directly without redundant nvidia-smi round-trip!
                     if len(gpu_apps) == 0 and target_gpu["memory_used_mib"] <= self.idle_mem_threshold_mib:
-                        hold_res = self.hold_gpu(idx, hold_mib=hold_mib)
-                        reheld = bool(hold_res.get("ok"))
-                        if not reheld:
-                            rehold_error = str(hold_res.get("error") or "")
+                        free_mib = target_gpu["memory_free_mib"]
+                        max_safe = int(free_mib * 0.85) if free_mib > 0 else hold_mib
+                        alloc_mib = max(64, min(hold_mib, max_safe))
+                        try:
+                            pid, actual_mib = self._spawn_or_promote_holder(idx, alloc_mib)
+                            self._pending_reholds.pop(str(idx), None)
+                            self._holders[str(idx)] = {
+                                "gpu_index": idx,
+                                "pid": pid,
+                                "uuid": uuid_key,
+                                "mib": actual_mib,
+                                "started_at": _utc_now_iso(),
+                            }
+                            self._save_registry()
+                            self.invalidate_cache()
+                            reheld = True
+                        except Exception as exc:
+                            rehold_error = str(exc)
                             sys.stderr.write(
                                 f"[local-gpu] release_lease({lid}): re-hold GPU {idx} failed: {rehold_error}\n"
                             )
@@ -1677,6 +2349,7 @@ class LocalGPUManager:
 
                     # Another user on GPU -> fail closed immediately (never fight another tenant!)
                     if _gpu_has_other_user_apps(gpu_apps, our_uid, pid_uid_fn=self._get_pid_uid):
+                        self._terminate_standby_holder_locked(idx)
                         rehold_error = (
                             f"GPU {idx} is not idle "
                             f"(occupied by another user: used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
@@ -1704,34 +2377,14 @@ class LocalGPUManager:
                             and not self._watchdog_stop.is_set()
                             and self.rehold_wait_timeout_sec > 0
                         ):
-                            now_epoch = time.time()
-                            now_mono = time.monotonic()
-                            deadline_epoch = now_epoch + self.rehold_wait_timeout_sec
                             reason = "draining_same_uid" if len(gpu_apps) > 0 else "draining_memory"
-                            self._pending_reholds[str(idx)] = {
-                                "gpu_index": idx,
-                                "uuid": uuid_key,
-                                "hold_mib": hold_mib,
-                                "lease_id": lid,
-                                "label": label,
-                                "created_at": _utc_now_iso(),
-                                "deadline_at": datetime.fromtimestamp(
-                                    deadline_epoch, tz=timezone.utc
-                                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                "deadline_epoch": deadline_epoch,
-                                "deadline_monotonic": now_mono + self.rehold_wait_timeout_sec,
-                                "reason": reason,
-                            }
-                            self._save_registry()
-                            self.invalidate_cache()
-                            self._ensure_watchdog_locked()
-                            pending_rehold = True
-                            sys.stderr.write(
-                                f"[local-gpu] release_lease({lid}): GPU {idx} still draining "
-                                f"({reason}, used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} app(s)); "
-                                f"queued pending_rehold (timeout={self.rehold_wait_timeout_sec:.0f}s)\n"
+                            _queue_pending_rehold_locked(
+                                uuid_key,
+                                reason,
+                                f"still draining (used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} app(s))",
                             )
                         else:
+                            self._terminate_standby_holder_locked(idx)
                             rehold_error = (
                                 f"GPU {idx} is not idle "
                                 f"(used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
@@ -1790,7 +2443,14 @@ def _write_ready_file(ready_file: str | None, line: str) -> None:
     os.replace(str(tmp), str(p))
 
 
-def _run_hold_worker(gpu_index: int, hold_mib: int, ready_file: str | None) -> int:
+def _run_hold_worker(
+    gpu_index: int,
+    hold_mib: int,
+    ready_file: str | None,
+    *,
+    control_stdin: bool = False,
+    standby: bool = False,
+) -> int:
     stopping = False
 
     def _on_signal(_signum: int, _frame: Any) -> None:
@@ -1811,44 +2471,183 @@ def _run_hold_worker(gpu_index: int, hold_mib: int, ready_file: str | None) -> i
         cudart.cudaMemGetInfo.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
         cudart.cudaMemGetInfo.restype = ctypes.c_int
 
-        rc = cudart.cudaSetDevice(0)
-        if rc != 0:
-            raise RuntimeError(f"cudaSetDevice(0) failed with error code {rc} (gpu={gpu_index})")
+        device_initialized = False
+        # Track active device allocations as [(ptr, size_bytes), ...] so both SHRINK and
+        # EXPAND preserve VRAM monotonically without ever dropping to 0 MiB.
+        allocs: list[tuple[ctypes.c_void_p, int]] = []
 
-        requested_bytes = max(64, int(hold_mib)) * 1024 * 1024
-        free_bytes = ctypes.c_size_t(0)
-        total_bytes = ctypes.c_size_t(0)
-        if cudart.cudaMemGetInfo(ctypes.byref(free_bytes), ctypes.byref(total_bytes)) == 0 and free_bytes.value > 0:
-            max_safe = int(free_bytes.value * 0.85)
-            alloc_bytes = min(requested_bytes, max_safe)
-            alloc_bytes = max(64 * 1024 * 1024, (alloc_bytes // (1024 * 1024)) * (1024 * 1024))
-        else:
-            alloc_bytes = requested_bytes
+        def _total_held_bytes() -> int:
+            return sum(sz for _, sz in allocs)
 
-        ptr = ctypes.c_void_p(0)
-        rc = cudart.cudaMalloc(ctypes.byref(ptr), ctypes.c_size_t(alloc_bytes))
-        if rc != 0 or not ptr.value:
-            raise RuntimeError(
-                f"cudaMalloc({alloc_bytes // (1024 * 1024)} MiB) failed with error code {rc} (gpu={gpu_index})"
-            )
+        def _ensure_device() -> None:
+            nonlocal device_initialized
+            if device_initialized:
+                return
+            rc = cudart.cudaSetDevice(0)
+            if rc != 0:
+                raise RuntimeError(f"cudaSetDevice(0) failed with error code {rc} (gpu={gpu_index})")
+            device_initialized = True
 
-        actual_mib = alloc_bytes // (1024 * 1024)
+        def _free_all() -> None:
+            while allocs:
+                p, _sz = allocs.pop()
+                if p.value:
+                    cudart.cudaFree(p)
+
+        def _safe_target_bytes(target_mib: int) -> int:
+            requested_bytes = max(64, int(target_mib)) * 1024 * 1024
+            free_bytes = ctypes.c_size_t(0)
+            total_bytes = ctypes.c_size_t(0)
+            held = _total_held_bytes()
+            if cudart.cudaMemGetInfo(ctypes.byref(free_bytes), ctypes.byref(total_bytes)) == 0:
+                avail = free_bytes.value + held
+                if avail > 0:
+                    max_safe = int(avail * 0.85)
+                    alloc_b = min(requested_bytes, max_safe)
+                    return max(64 * 1024 * 1024, (alloc_b // (1024 * 1024)) * (1024 * 1024))
+            return requested_bytes
+
+        def _resize_vram(target_mib: int, *, mode: str = "hold") -> int:
+            _ensure_device()
+            held = _total_held_bytes()
+            target_bytes = _safe_target_bytes(target_mib)
+
+            if mode == "shrink" and allocs:
+                # Keep an existing chunk if its size already matches target_bytes, or allocate
+                # the new smaller sentinel BEFORE freeing old chunks so VRAM never drops to 0.
+                # If allocation fails, preserve existing hold intact and report ERR.
+                if len(allocs) > 1 and allocs[0][1] <= target_bytes and allocs[0][1] >= 64 * 1024 * 1024:
+                    keep = allocs[0]
+                    surplus = allocs[1:]
+                    allocs[:] = [keep]
+                    for p, _sz in surplus:
+                        if p.value:
+                            cudart.cudaFree(p)
+                    return _total_held_bytes() // (1024 * 1024)
+                new_ptr = ctypes.c_void_p(0)
+                rc_new = cudart.cudaMalloc(ctypes.byref(new_ptr), ctypes.c_size_t(target_bytes))
+                if rc_new != 0 or not new_ptr.value:
+                    raise RuntimeError(
+                        f"overlap shrink cudaMalloc({target_bytes // (1024 * 1024)} MiB) failed with code {rc_new} (gpu={gpu_index})"
+                    )
+                old_allocs = list(allocs)
+                allocs[:] = [(new_ptr, target_bytes)]
+                for p, _sz in old_allocs:
+                    if p.value:
+                        cudart.cudaFree(p)
+                return _total_held_bytes() // (1024 * 1024)
+
+            if mode == "expand" and allocs:
+                if target_bytes <= held:
+                    return held // (1024 * 1024)
+                # Monotonic zero-gap EXPAND: allocate only the delta while keeping the sentinel alive!
+                delta_bytes = ((target_bytes - held) // (1024 * 1024)) * (1024 * 1024)
+                if delta_bytes < 64 * 1024 * 1024:
+                    return held // (1024 * 1024)
+                delta_ptr = ctypes.c_void_p(0)
+                rc_delta = cudart.cudaMalloc(ctypes.byref(delta_ptr), ctypes.c_size_t(delta_bytes))
+                if rc_delta != 0 or not delta_ptr.value:
+                    raise RuntimeError(
+                        f"overlap expand cudaMalloc({delta_bytes // (1024 * 1024)} MiB) failed with code {rc_delta} (gpu={gpu_index})"
+                    )
+                allocs.append((delta_ptr, delta_bytes))
+                return _total_held_bytes() // (1024 * 1024)
+
+            # Fresh HOLD from 0 VRAM (or full realloc when no prior allocation exists)
+            new_ptr = ctypes.c_void_p(0)
+            rc_alloc = cudart.cudaMalloc(ctypes.byref(new_ptr), ctypes.c_size_t(target_bytes))
+            if rc_alloc != 0 or not new_ptr.value:
+                raise RuntimeError(
+                    f"cudaMalloc({target_bytes // (1024 * 1024)} MiB) failed with error code {rc_alloc} (gpu={gpu_index})"
+                )
+            old_allocs = list(allocs)
+            allocs[:] = [(new_ptr, target_bytes)]
+            for p, _sz in old_allocs:
+                if p.value:
+                    cudart.cudaFree(p)
+            return _total_held_bytes() // (1024 * 1024)
+
+        actual_mib = 0
+        if not standby:
+            actual_mib = _resize_vram(hold_mib, mode="hold")
+
         ready_line = f"READY {os.getpid()} {actual_mib}"
         _write_ready_file(ready_file, ready_line)
-        try:
-            print(ready_line, flush=True)
-        except OSError:
-            pass
+        if not control_stdin:
+            try:
+                print(ready_line, flush=True)
+            except OSError:
+                pass
 
         try:
-            while not stopping:
-                try:
-                    signal.pause()
-                except Exception:
-                    time.sleep(0.5)
+            if control_stdin:
+                stdin_open = True
+                while not stopping:
+                    if stdin_open:
+                        try:
+                            readable, _, _ = select.select([sys.stdin], [], [], 0.5)
+                        except (OSError, ValueError):
+                            stdin_open = False
+                            readable = []
+                        if not readable:
+                            continue
+                        line = sys.stdin.readline()
+                        if not line:
+                            stdin_open = False
+                            # Standby workers have no VRAM hold -> exit cleanly if sidecar closed stdin.
+                            # Active holders keep holding VRAM across sidecar restarts!
+                            if not allocs:
+                                break
+                            continue
+                        parts = line.strip().split()
+                        if not parts:
+                            continue
+                        verb = parts[0].upper()
+                        try:
+                            if verb == "QUIT":
+                                try:
+                                    sys.stdout.write("OK 0\n")
+                                    sys.stdout.flush()
+                                except OSError:
+                                    pass
+                                break
+                            if verb == "SHRINK":
+                                target = _safe_int(parts[1], DEFAULT_HANDOFF_SENTINEL_MIB) if len(parts) >= 2 else DEFAULT_HANDOFF_SENTINEL_MIB
+                                new_mib = _resize_vram(target, mode="shrink")
+                                sys.stdout.write(f"OK {new_mib}\n")
+                                sys.stdout.flush()
+                            elif verb == "EXPAND":
+                                target = _safe_int(parts[1], hold_mib or DEFAULT_HOLD_MIB) if len(parts) >= 2 else (hold_mib or DEFAULT_HOLD_MIB)
+                                new_mib = _resize_vram(target, mode="expand")
+                                sys.stdout.write(f"OK {new_mib}\n")
+                                sys.stdout.flush()
+                            elif verb == "HOLD":
+                                target = _safe_int(parts[1], hold_mib or DEFAULT_HOLD_MIB) if len(parts) >= 2 else (hold_mib or DEFAULT_HOLD_MIB)
+                                new_mib = _resize_vram(target, mode="hold")
+                                sys.stdout.write(f"OK {new_mib}\n")
+                                sys.stdout.flush()
+                            else:
+                                sys.stdout.write(f"ERR unknown command {verb}\n")
+                                sys.stdout.flush()
+                        except Exception as cmd_exc:
+                            try:
+                                sys.stdout.write(f"ERR {cmd_exc}\n")
+                                sys.stdout.flush()
+                            except OSError:
+                                pass
+                    else:
+                        try:
+                            signal.pause()
+                        except Exception:
+                            time.sleep(0.5)
+            else:
+                while not stopping:
+                    try:
+                        signal.pause()
+                    except Exception:
+                        time.sleep(0.5)
         finally:
-            if ptr.value:
-                cudart.cudaFree(ptr)
+            _free_all()
         return 0
     except Exception as exc:
         err_line = f"ERROR {exc}"
@@ -1995,9 +2794,11 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
     token = _resolve_sidecar_token(args.token)
 
     label = (args.label or "").strip() or " ".join(cmd[:4])
+    claim_idle = bool(getattr(args, "claim_idle", False))
     acquire_payload: dict[str, Any] = {
         "owner_pid": os.getpid(),
-        "held_only": not bool(args.allow_idle),
+        "held_only": not (bool(args.allow_idle) or claim_idle),
+        "claim_idle": claim_idle,
         "label": label,
         "worktree": os.getcwd(),
     }
@@ -2062,7 +2863,7 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
                 exit_code = (128 + received_sig[0]) if rc == 0 else (128 - rc if rc < 0 else rc)
                 break
             try:
-                rc = child.wait(timeout=0.1)
+                rc = child.wait(timeout=0.02)
                 exit_code = (128 - rc) if rc < 0 else int(rc)
                 break
             except subprocess.TimeoutExpired:
@@ -2084,7 +2885,26 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
                 timeout=20.0,
             )
         except Exception as exc:
-            sys.stderr.write(f"[local-gpu] warning: failed to release lease {lease_id}: {exc}\n")
+            # Sidecar may have restarted onto a new ephemeral port during a long job;
+            # re-read sidecar_url.txt / sidecar_token.txt once before giving up.
+            fresh_url = _resolve_sidecar_url(args.url)
+            fresh_token = _resolve_sidecar_token(args.token)
+            if fresh_url and (fresh_url != base_url or fresh_token != token):
+                try:
+                    _sidecar_post_json(
+                        fresh_url,
+                        "/api/gpu/local/release_lease",
+                        {"lease_id": lease_id},
+                        token=fresh_token,
+                        timeout=20.0,
+                    )
+                except Exception as exc2:
+                    sys.stderr.write(
+                        f"[local-gpu] warning: failed to release lease {lease_id} "
+                        f"(old={base_url}: {exc}; fresh={fresh_url}: {exc2})\n"
+                    )
+            else:
+                sys.stderr.write(f"[local-gpu] warning: failed to release lease {lease_id}: {exc}\n")
 
     return exit_code
 
@@ -2101,6 +2921,8 @@ def _main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description="Local GPU elastic placeholder worker and lease runner")
     parser.add_argument("--hold-worker", action="store_true", help="Run as CUDA VRAM placeholder worker")
+    parser.add_argument("--control-stdin", action="store_true", help="Accept SHRINK/EXPAND/HOLD/QUIT commands on stdin (--hold-worker)")
+    parser.add_argument("--standby", action="store_true", help="Start in 0-VRAM pre-warmed standby mode until HOLD (--hold-worker)")
     parser.add_argument("--run", action="store_true", help="Acquire a local GPU lease, run command, then release/re-hold")
     parser.add_argument("--gpu", type=int, default=None, help="Physical GPU index")
     parser.add_argument("--mib", type=int, default=DEFAULT_HOLD_MIB, help="MiB of VRAM to reserve (--hold-worker)")
@@ -2108,6 +2930,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--label", type=str, default="", help="Human-readable label for the lease (--run)")
     parser.add_argument("--lease-id", type=str, default=None, help="Optional explicit lease ID (--run)")
     parser.add_argument("--allow-idle", action="store_true", help="Allow borrowing unheld idle GPU (--run)")
+    parser.add_argument("--claim-idle", action="store_true", help="Allow borrowing unheld idle GPU AND claim/re-hold it on release (--run)")
     parser.add_argument("--no-rehold", action="store_true", help="Do not re-hold GPU on release (--run)")
     parser.add_argument("--url", type=str, default=None, help="Override sidecar URL (--run)")
     parser.add_argument("--token", type=str, default=None, help="Override sidecar auth token (--run)")
@@ -2115,7 +2938,13 @@ def _main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(parse_argv)
 
     if args.hold_worker:
-        return _run_hold_worker(0 if args.gpu is None else args.gpu, args.mib, args.ready_file)
+        return _run_hold_worker(
+            0 if args.gpu is None else args.gpu,
+            args.mib,
+            args.ready_file,
+            control_stdin=bool(args.control_stdin),
+            standby=bool(args.standby),
+        )
     if args.run:
         cmd = cmd_after_sep if cmd_after_sep else list(args.command or [])
         if cmd and cmd[0] == "--":

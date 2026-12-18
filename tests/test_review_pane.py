@@ -2755,6 +2755,7 @@ class _MockLocalGPUManager(LocalGPUManager):
         inline_rehold_wait_sec: float = 0.04,
         rehold_wait_timeout_sec: float = 5.0,
         pending_rehold_poll_sec: float = 0.03,
+        handoff_poll_sec: float = 0.02,
         pid_uids: dict[int, int | None] | None = None,
         on_state_change=None,
     ) -> None:
@@ -2777,6 +2778,7 @@ class _MockLocalGPUManager(LocalGPUManager):
             inline_rehold_wait_sec=inline_rehold_wait_sec,
             rehold_wait_timeout_sec=rehold_wait_timeout_sec,
             pending_rehold_poll_sec=pending_rehold_poll_sec,
+            handoff_poll_sec=handoff_poll_sec,
             on_state_change=on_state_change,
         )
 
@@ -3807,6 +3809,422 @@ class TestLocalGPUManager(unittest.TestCase):
                 mgr.stop_watchdog()
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_zero_gap_sentinel_shrink_expand_and_handoff_to_child_app(self) -> None:
+        class _ControllableMockGPUManager(_MockLocalGPUManager):
+            def __init__(self, **kwargs) -> None:
+                self.holder_commands: list[tuple[int, str]] = []
+                self.holder_mib: dict[int, int] = {}
+                super().__init__(**kwargs)
+
+            def _spawn_holder(self, gpu_index: int, hold_mib: int) -> tuple[int, int]:
+                pid, mib = super()._spawn_holder(gpu_index, hold_mib)
+                self.holder_mib[pid] = mib
+                return pid, mib
+
+            def _is_holder_controllable(self, pid: int) -> bool:
+                return pid in self.alive_pids
+
+            def _send_holder_command(self, pid: int, command: str, *, timeout_sec: float = 5.0):
+                self.holder_commands.append((pid, command))
+                parts = command.strip().split()
+                verb = parts[0].upper()
+                mib = int(parts[1]) if len(parts) > 1 else 0
+                if verb in ("SHRINK", "EXPAND", "HOLD") and pid in self.alive_pids:
+                    self.holder_mib[pid] = mib
+                    return True, mib, ""
+                return False, 0, "dead"
+
+            def _query_nvidia_smi(self):
+                ok, gpus_out, apps_out, err = super()._query_nvidia_smi()
+                if not ok:
+                    return ok, gpus_out, apps_out, err
+                for lease in self._leases.values():
+                    spid = lease.get("handoff_sentinel_pid")
+                    if isinstance(spid, int) and spid in self.alive_pids:
+                        smib = self.holder_mib.get(spid, 1024)
+                        for gd in gpus_out:
+                            if gd["index"] == lease["gpu_index"]:
+                                gd["memory_used_mib"] = max(gd["memory_used_mib"], smib)
+                                apps_out.append(
+                                    {
+                                        "gpu_uuid": gd["uuid"],
+                                        "pid": spid,
+                                        "process_name": "/usr/bin/python3",
+                                        "used_memory_mib": smib,
+                                    }
+                                )
+                return ok, gpus_out, apps_out, err
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _ControllableMockGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+                watchdog_interval_sec=0.05,
+                handoff_poll_sec=0.02,
+            )
+            try:
+                # Case 1: Short job never touches CUDA -> SHRINK on acquire, EXPAND same PID on release (0-MiB gap = 0ms)
+                h = mgr.hold_gpu(3)
+                self.assertTrue(h["ok"])
+                first_pid = h["pid"]
+                first_mib = h["mib"]
+                spawns_after_hold = len(mgr.spawned_calls)
+
+                acq = mgr.acquire_lease(lease_id="short-nocuda", gpu_index=3)
+                self.assertTrue(acq["ok"])
+                self.assertEqual(acq["handoff_sentinel_pid"], first_pid)
+                self.assertEqual(acq["handoff_sentinel_mib"], 1024)
+                self.assertNotIn(first_pid, mgr.terminated_pids)
+                self.assertIn((first_pid, "SHRINK 1024"), mgr.holder_commands)
+
+                rel = mgr.release_lease("short-nocuda")
+                self.assertTrue(rel["ok"])
+                self.assertTrue(rel["reheld"])
+                self.assertEqual(len(mgr.spawned_calls), spawns_after_hold)
+                g3 = next(g for g in rel["state"]["visible_gpus"] if g["index"] == 3)
+                self.assertEqual(g3["holder"]["pid"], first_pid)
+                self.assertEqual(g3["holder"]["mib"], first_mib)
+                self.assertIn((first_pid, f"EXPAND {first_mib}"), mgr.holder_commands)
+
+                # Case 2: Real CUDA job appears on GPU -> watchdog immediately retires sentinel, then release re-holds
+                acq2 = mgr.acquire_lease(lease_id="real-cuda-job", gpu_index=3)
+                self.assertTrue(acq2["ok"])
+                self.assertEqual(acq2["handoff_sentinel_pid"], first_pid)
+
+                job_pid = 710001
+                mgr.pid_uids[job_pid] = os.getuid()
+                mgr.mock_apps.append(
+                    {
+                        "gpu_uuid": "GPU-3333",
+                        "pid": job_pid,
+                        "process_name": "python3",
+                        "used_memory_mib": 12000,
+                    }
+                )
+                g3_mock = next(g for g in mgr.mock_gpus if g["index"] == 3)
+                g3_mock["memory_used_mib"] = 12000
+
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and first_pid in mgr.alive_pids:
+                    time.sleep(0.02)
+                self.assertNotIn(first_pid, mgr.alive_pids, "Watchdog did not retire sentinel after CUDA job started")
+                self.assertIn(first_pid, mgr.terminated_pids)
+
+                # Job finishes -> release_lease re-holds cleanly
+                mgr.mock_apps[:] = [a for a in mgr.mock_apps if a["pid"] != job_pid]
+                g3_mock["memory_used_mib"] = 0
+                rel2 = mgr.release_lease("real-cuda-job")
+                self.assertTrue(rel2["ok"])
+                self.assertTrue(rel2["reheld"])
+                self.assertEqual(rel2["state"]["held_count"], 1)
+            finally:
+                mgr.stop_watchdog()
+
+    def test_release_lease_transient_smi_failure_queues_pending_rehold(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+                watchdog_interval_sec=0.04,
+                pending_rehold_poll_sec=0.02,
+                rehold_wait_timeout_sec=5.0,
+            )
+            try:
+                h = mgr.hold_gpu(3)
+                self.assertTrue(h["ok"])
+                acq = mgr.acquire_lease(lease_id="smi-flake-job", gpu_index=3)
+                self.assertTrue(acq["ok"])
+
+                # Simulate transient nvidia-smi timeout during release_lease
+                mgr.mock_smi_ok = False
+                mgr.mock_smi_err = "nvidia-smi timed out"
+                rel = mgr.release_lease("smi-flake-job")
+                self.assertTrue(rel["ok"])
+                self.assertFalse(rel["reheld"])
+                self.assertTrue(rel["pending_rehold"])
+                self.assertEqual(rel["state"]["pending_rehold_count"], 1)
+                self.assertEqual(rel["state"]["pending_reholds"][0]["reason"], "smi_unavailable")
+
+                # Once query recovers, watchdog MUST automatically re-hold GPU 3!
+                mgr.mock_smi_ok = True
+                mgr.mock_smi_err = ""
+                deadline = time.monotonic() + 2.0
+                reheld = False
+                while time.monotonic() < deadline:
+                    st = mgr.get_state(force=True)
+                    if st["held_count"] == 1 and st["pending_rehold_count"] == 0:
+                        reheld = True
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(reheld, "GPU 3 was not re-held after transient smi outage recovered")
+            finally:
+                mgr.stop_watchdog()
+
+    def test_claim_idle_explicit_opt_in_reholds_unheld_gpu(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                acq = mgr.acquire_lease(
+                    lease_id="claim-idle-job",
+                    gpu_index=3,
+                    held_only=False,
+                    claim_idle=True,
+                )
+                self.assertTrue(acq["ok"])
+                self.assertFalse(acq["was_held"])
+                self.assertTrue(acq["claim_idle"])
+                self.assertTrue(acq["rehold_on_release"])
+
+                rel = mgr.release_lease("claim-idle-job")
+                self.assertTrue(rel["ok"])
+                self.assertTrue(rel["reheld"])
+                self.assertEqual(rel["state"]["held_count"], 1)
+            finally:
+                mgr.stop_watchdog()
+
+    def test_nvml_query_schema_when_available(self) -> None:
+        from server.local_gpu import query_nvml_raw
+
+        ok, gpus, apps, err = query_nvml_raw()
+        if not ok:
+            self.assertIsInstance(err, str)
+            return
+        self.assertGreater(len(gpus), 0)
+        for g in gpus:
+            for k in ("index", "uuid", "name", "memory_used_mib", "memory_free_mib", "memory_total_mib", "utilization_gpu"):
+                self.assertIn(k, g)
+        for a in apps:
+            for k in ("gpu_uuid", "pid", "process_name", "used_memory_mib"):
+                self.assertIn(k, a)
+
+    def test_sentinel_expand_fail_closed_on_non_sentinel_vram_and_stale_pid_kill_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+                inline_rehold_wait_sec=0.04,
+            )
+            try:
+                # 1. _terminate_holder must NEVER signal a live non-holder PID (PID reuse guard)
+                # Use a real sleep subprocess (not a --hold-worker) and verify LocalGPUManager._terminate_holder skips it
+                dummy = subprocess.Popen(["/usr/bin/python3", "-c", "import time; time.sleep(10)"])
+                try:
+                    LocalGPUManager._terminate_holder(mgr, dummy.pid)
+                    time.sleep(0.05)
+                    self.assertIsNone(dummy.poll(), "Stale PID guard failed: non-holder PID was killed!")
+                finally:
+                    dummy.kill()
+                    dummy.wait(timeout=2.0)
+
+                # 2. Non-sentinel VRAM (e.g. graphics memory > idle_mem_threshold_mib) must block EXPAND fast path
+                mgr.hold_gpu(3)
+                g3 = next(g for g in mgr.mock_gpus if g["index"] == 3)
+                g3["memory_used_mib"] = 2500  # 1024 sentinel + 1476 non-sentinel > 500 MiB threshold
+                mgr._leases["non-sentinel-vram"] = {
+                    "lease_id": "non-sentinel-vram",
+                    "gpu_index": 3,
+                    "uuid": "GPU-3333",
+                    "was_held": True,
+                    "claim_idle": False,
+                    "hold_mib": 49152,
+                    "rehold_on_release": True,
+                    "owner_pid": None,
+                    "handoff_sentinel_pid": 800001,
+                    "handoff_sentinel_mib": 1024,
+                    "label": "",
+                    "worktree": "",
+                    "acquired_at": "2026-12-18T00:00:00Z",
+                    "started_at": "2026-12-18T00:00:00Z",
+                }
+                mgr._holders.pop("3", None)
+                rel = mgr.release_lease("non-sentinel-vram")
+                self.assertTrue(rel["ok"])
+                self.assertFalse(rel["reheld"])
+                self.assertIn(800001, mgr.terminated_pids)
+            finally:
+                mgr.stop_watchdog()
+
+    def test_claim_idle_respects_max_hold_cards_and_http_implies_allow_idle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+                max_hold_cards=1,
+            )
+            httpd = create_sidecar_server(port=0, ui_token="claim-tok", gpu_manager=mgr)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            opener = build_opener(ProxyHandler({}))
+            try:
+                # HTTP claim_idle=True alone (without allow_idle) claims idle GPU 2 cleanly under cap=1
+                req1 = Request(
+                    f"http://127.0.0.1:{port}/api/gpu/local/acquire",
+                    data=json.dumps({"lease_id": "claim-1", "gpu_index": 2, "claim_idle": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Sidecar-Token": "claim-tok"},
+                    method="POST",
+                )
+                with opener.open(req1, timeout=5) as resp:
+                    body1 = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body1["ok"])
+                self.assertTrue(body1["claim_idle"])
+                self.assertTrue(body1["rehold_on_release"])
+
+                # 2nd claim_idle must be refused with HTTP 409 + reason="max_hold_cards"
+                req2 = Request(
+                    f"http://127.0.0.1:{port}/api/gpu/local/acquire",
+                    data=json.dumps({"lease_id": "claim-2", "gpu_index": 3, "claim_idle": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Sidecar-Token": "claim-tok"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    opener.open(req2, timeout=5)
+                try:
+                    self.assertEqual(ctx.exception.code, 409)
+                    body2 = json.loads(ctx.exception.read().decode("utf-8"))
+                finally:
+                    ctx.exception.close()
+                self.assertEqual(body2["reason"], "max_hold_cards")
+            finally:
+                mgr.stop_watchdog()
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_real_hold_worker_control_stdin_zero_gap_shrink_expand_and_standby_eof(self) -> None:
+        """Exercise real _run_hold_worker subprocess with fake cudart verifying monotonic zero-gap SHRINK/EXPAND & standby EOF."""
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ready1 = td_path / "r1.ready"
+            trace1 = td_path / "trace1.json"
+            driver_code = """
+import ctypes, json, pathlib, sys
+import server.local_gpu as lg
+
+trace_path = pathlib.Path(sys.argv[1])
+ready_path = sys.argv[2]
+standby = sys.argv[3] == "1"
+total = 24000 * 1024 * 1024
+held = {}
+next_ptr = 1000
+history = []
+
+class FakeFn:
+    def __init__(self, fn):
+        self._fn = fn
+        self.argtypes = None
+        self.restype = None
+    def __call__(self, *a):
+        return self._fn(*a)
+
+class FakeCudart:
+    def __init__(self):
+        self.cudaSetDevice = FakeFn(lambda d: 0)
+        self.cudaMemGetInfo = FakeFn(self._meminfo)
+        self.cudaMalloc = FakeFn(self._malloc)
+        self.cudaFree = FakeFn(self._free)
+    def _meminfo(self, free_p, total_p):
+        used = sum(held.values())
+        free_p._obj.value = max(0, total - used)
+        total_p._obj.value = total
+        return 0
+    def _malloc(self, ptr_p, sz):
+        global next_ptr
+        n = int(sz.value)
+        if sum(held.values()) + n > total:
+            return 2
+        next_ptr += 1
+        held[next_ptr] = n
+        ptr_p._obj.value = next_ptr
+        history.append(("malloc", n // (1024 * 1024), sum(held.values()) // (1024 * 1024)))
+        return 0
+    def _free(self, ptr):
+        p = int(ptr.value or 0)
+        sz = held.pop(p, 0)
+        history.append(("free", sz // (1024 * 1024), sum(held.values()) // (1024 * 1024)))
+        return 0
+
+lg._load_cudart = lambda: FakeCudart()
+rc = lg._run_hold_worker(0, 10000, ready_path, control_stdin=True, standby=standby)
+trace_path.write_text(json.dumps({"rc": rc, "history": history}), encoding="utf-8")
+sys.exit(rc)
+"""
+            env = dict(os.environ)
+            env["PYTHONPATH"] = repo_root
+
+            # 1. Active worker: READY -> SHRINK 1024 -> EXPAND 10000 -> QUIT (VRAM must NEVER drop to 0 until QUIT!)
+            p1 = subprocess.Popen(
+                ["/usr/bin/python3", "-S", "-B", "-c", driver_code, str(trace1), str(ready1), "0"],
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not ready1.exists() and p1.poll() is None:
+                    time.sleep(0.02)
+                if not ready1.exists():
+                    err_txt = p1.stderr.read().decode("utf-8", errors="replace") if p1.stderr else ""
+                    self.fail(f"worker did not write ready file (rc={p1.poll()}): {err_txt}")
+                self.assertTrue(ready1.read_text(encoding="utf-8").startswith("READY "))
+                assert p1.stdin is not None and p1.stdout is not None
+
+                p1.stdin.write(b"SHRINK 1024\n")
+                p1.stdin.flush()
+                self.assertEqual(p1.stdout.readline().decode().strip(), "OK 1024")
+
+                p1.stdin.write(b"EXPAND 10000\n")
+                p1.stdin.flush()
+                self.assertEqual(p1.stdout.readline().decode().strip(), "OK 10000")
+
+                p1.stdin.write(b"QUIT\n")
+                p1.stdin.flush()
+                self.assertEqual(p1.stdout.readline().decode().strip(), "OK 0")
+                self.assertEqual(p1.wait(timeout=5.0), 0)
+            finally:
+                if p1.poll() is None:
+                    p1.kill()
+                    p1.wait(timeout=2.0)
+
+            t1 = json.loads(trace1.read_text(encoding="utf-8"))
+            # Before final QUIT free, active VRAM must NEVER drop below 1024 MiB!
+            active_totals = [row[2] for row in t1["history"][:-2]]
+            self.assertTrue(active_totals and all(tot >= 1024 for tot in active_totals), f"VRAM dropped below sentinel: {t1['history']}")
+
+            # 2. Standby worker: starts at 0 VRAM, exits cleanly on stdin EOF without leaking
+            ready2 = td_path / "r2.ready"
+            trace2 = td_path / "trace2.json"
+            p2 = subprocess.Popen(
+                ["/usr/bin/python3", "-S", "-B", "-c", driver_code, str(trace2), str(ready2), "1"],
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not ready2.exists():
+                    time.sleep(0.02)
+                self.assertTrue(ready2.read_text(encoding="utf-8").strip().endswith(" 0"))
+                assert p2.stdin is not None
+                p2.stdin.close()
+                self.assertEqual(p2.wait(timeout=5.0), 0)
+            finally:
+                if p2.poll() is None:
+                    p2.kill()
+                    p2.wait(timeout=2.0)
+            t2 = json.loads(trace2.read_text(encoding="utf-8"))
+            self.assertEqual(t2["history"], [])
 
 
 class TestDshSetupAndMCP(unittest.TestCase):

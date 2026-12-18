@@ -487,10 +487,13 @@ def create_sidecar_server(
                     lease_id = data.get("lease_id")
                     label = str(data.get("label") or "").strip()
                     worktree = str(data.get("worktree") or "").strip()
+                    claim_idle = bool(data.get("claim_idle", False))
                     if "held_only" in data and data["held_only"] is not None:
                         held_only = bool(data["held_only"])
                     elif "allow_idle" in data and data["allow_idle"] is not None:
                         held_only = not bool(data["allow_idle"])
+                    elif claim_idle:
+                        held_only = False
                     else:
                         held_only = True
                     raw_rehold = data.get("rehold_on_release")
@@ -502,6 +505,7 @@ def create_sidecar_server(
                         label=label,
                         worktree=worktree,
                         held_only=held_only,
+                        claim_idle=claim_idle,
                         rehold_on_release=rehold_opt,
                         on_change=ENGINE.trigger_refresh,
                     )

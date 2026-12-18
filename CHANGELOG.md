@@ -3,6 +3,29 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.10] - 2026-12-18
+
+### New Features
+- **Zero-Gap Local GPU Handoff (`SHRINK`/`EXPAND` + Warm Standby) (`server/local_gpu.py`)**:
+  - Upgraded `--hold-worker` with a `--control-stdin` line protocol (`SHRINK`, `EXPAND`, `HOLD`, `QUIT`) tracking multi-chunk allocations so both `acquire_lease` (`SHRINK` to 1024 MiB sentinel) and `release_lease` (`EXPAND` via monotonic delta `cudaMalloc`) never drop VRAM to 0 MiB during short jobs or Python/CUDA startup, eliminating the 1–8s empty-GPU race window on shared hosts.
+  - Added fast `50 ms` handoff sentinel retirement the moment a leased job creates its CUDA context, paired with pre-warmed 0-VRAM `--standby` holder promotion for sub-150ms re-hold when the job exits.
+  - Added explicit `--claim-idle` / `claim_idle=True` opt-in (respecting `max_hold_cards`) to claim and re-hold an unheld idle GPU on release while preserving `--allow-idle`'s never-rehold invariant.
+
+### Major Infrastructure Changes
+- **Direct Pure-Stdlib NVML Query + Fail-Closed Fallback (`server/local_gpu.py`)**:
+  - Replaced hot-path `nvidia-smi` subprocess forks with pure-stdlib `ctypes` NVML (`libnvidia-ml.so.1`) queries (automatically falling back to `nvidia-smi` if NVML or its process-query API fails), eliminating 2.5s timeout flakes under heavy CPU load.
+- **Hardened Hold Durability Across Transient Errors & Sidecar Restarts (`server/local_gpu.py`, `server/sidecar_http.py`)**:
+  - Queued `pending_rehold` (`reason="smi_unavailable"`) instead of abandoning a hold when a transient GPU query error occurs during `release_lease`.
+  - Re-read `sidecar_url.txt` / `sidecar_token.txt` once in `_run_with_lease`'s `finally` block so long-running jobs still cleanly release their lease if the sidecar restarted onto a new ephemeral port mid-run.
+  - Preserved active VRAM holds across sidecar restarts on `stdin` EOF while auto-exiting 0-VRAM standby workers cleanly.
+  - Hardened `_terminate_holder`, `release_all`, and registry load with `is_holder_pid_alive` cmdline verification to prevent signaling unrelated reused PIDs after restart, and enforced non-sentinel VRAM threshold checks on the sentinel `EXPAND` fast path.
+
+### Verification
+- Verified `python3 -m unittest discover -s tests -v` (71/71 passing, including real subprocess zero-gap `SHRINK`/`EXPAND` + standby EOF, non-sentinel VRAM fail-closed, stale PID guard, transient query retry, `claim_idle` cap, and live NVML schema tests), independent Round 3 DS Review `VERDICT: SIGN-OFF`, and `scripts/create_release.py --tag v0.1.10 --check-versions --render-only`.
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.9] - 2026-12-18
 
 ### New Features
