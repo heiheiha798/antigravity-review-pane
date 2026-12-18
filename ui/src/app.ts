@@ -55,6 +55,7 @@ interface AppState {
   colabInstallSubmitting: boolean;
   colabInfoExpanded: boolean;
   cliAdaptersExpanded: boolean;
+  pluginUpdating: boolean;
   pollInFlight: boolean;
   lastRevision: number | null;
 }
@@ -96,6 +97,7 @@ const state: AppState = {
   colabInstallSubmitting: false,
   colabInfoExpanded: false,
   cliAdaptersExpanded: false,
+  pluginUpdating: false,
   pollInFlight: false,
   lastRevision: null,
 };
@@ -692,6 +694,19 @@ function renderHeaderStatus(): void {
   if (badge) {
     badge.textContent = state.paused ? '已暂停' : isRunning ? '运行中' : '空闲';
     badge.className = `pill ${state.paused ? 'pill-warn' : isRunning ? 'pill-ok' : 'pill-muted'}`;
+  }
+
+  const btnUpdate = document.getElementById('btn-update') as HTMLButtonElement | null;
+  const upd = snap.plugin_update;
+  if (btnUpdate) {
+    const showUpdate = Boolean(upd?.update_available && upd?.latest_tag);
+    btnUpdate.classList.toggle('hidden', !showUpdate);
+    if (showUpdate) {
+      const busy = state.pluginUpdating || Boolean(upd.updating);
+      btnUpdate.disabled = busy;
+      btnUpdate.textContent = busy ? '更新中...' : `↑ ${upd.latest_tag}`;
+      btnUpdate.title = `发现新版本 ${upd.latest_tag}（当前 v${upd.current_version || '?'}），点击一键更新并重启面板`;
+    }
   }
 
   const btnPause = document.getElementById('btn-pause');
@@ -2784,6 +2799,58 @@ function setupListeners(): void {
     state.unreadOnly = false;
     showToast('已重置审阅水位线');
     await pollLocal(true);
+  });
+
+  document.getElementById('btn-update')?.addEventListener('click', async () => {
+    if (state.pluginUpdating) return;
+    const upd = state.snapshot?.plugin_update;
+    const targetTag = upd?.latest_tag || '';
+    state.pluginUpdating = true;
+    renderHeaderStatus();
+    showToast(`正在更新插件至 ${targetTag || '最新版本'}...`);
+    try {
+      const res = await callTool('plugin_apply_update', {});
+      if (!res?.ok) {
+        state.pluginUpdating = false;
+        renderHeaderStatus();
+        showToast(`更新失败：${res?.error || '未知错误'}`, true);
+        return;
+      }
+      if (res.already_latest) {
+        state.pluginUpdating = false;
+        renderHeaderStatus();
+        showToast('当前已是最新 Release 版本');
+        await pollLocal(true);
+        return;
+      }
+      showToast(`已更新至 ${res.updated_to || targetTag}，正在重启面板...`);
+      // Wait for the sidecar to exit and respawn, then reload to the new UI/backend
+      const deadline = Date.now() + 18000;
+      const prevVer = res.previous_version || '';
+      window.setTimeout(async function waitRespawn() {
+        try {
+          const r = await fetch('/healthz', { cache: 'no-store' });
+          if (r.ok) {
+            const h = await r.json().catch(() => null);
+            if (h?.ok && (!prevVer || h.version !== prevVer || Date.now() > deadline - 14000)) {
+              window.location.reload();
+              return;
+            }
+          }
+        } catch {
+          // expected while sidecar is restarting
+        }
+        if (Date.now() < deadline) {
+          window.setTimeout(waitRespawn, 500);
+        } else {
+          window.location.reload();
+        }
+      }, 900);
+    } catch (err: any) {
+      state.pluginUpdating = false;
+      renderHeaderStatus();
+      showToast(`更新失败：${err?.message || err}`, true);
+    }
   });
 
   document.getElementById('btn-pause')?.addEventListener('click', () => {

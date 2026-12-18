@@ -3,6 +3,25 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.9] - 2026-12-18
+
+### New Features
+- **One-Click Plugin Self-Update (Multi-Node Sync)**:
+  - Added a top-bar `↑ vX.Y.Z` update button that appears **only** when a newer remote GitHub Release exists.
+  - Clicking the button safely verifies a clean git working tree, fetches remote tags, fast-forwards to the latest release tag, gracefully restarts the Sidecar process, and automatically reloads the panel into the new version.
+- **Ultra-Low-Overhead Daily Release Check (`latest_release.txt`)**:
+  - Checks the remote GitHub Release at most once per 24 hours (`86400s`), caching `checked_at`, `latest_tag`, and `release_url` in a tiny plain-text file (`<data_dir>/latest_release.txt`) with zero disk/network IO on hot polls.
+
+### Major Infrastructure Changes
+- Added pure-stdlib `server/self_update.py` (`SelfUpdateManager`, SemVer comparator, `urllib` primary + `gh` CLI fallback) wired into `server/engine.py` (`plugin_update` snapshot field & `plugin_apply_update` action) and `ui/src/{template.html,styles.css,app.ts}`.
+- Added unit tests in `tests/test_self_update.py` covering SemVer comparison, 24h `.txt` cache deduplication, dirty-tree protection, and end-to-end git fast-forward updates.
+
+### Verification
+- Verified `python3 -m unittest discover -s tests -v`, clean `npm run build` (`dist/sidecar.html`), live remote release check + `latest_release.txt` cache, `scripts/create_release.py --tag v0.1.9 --check-versions --render-only`, and live Sidecar respawn.
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.8] - 2026-12-18
 
 ### New Features

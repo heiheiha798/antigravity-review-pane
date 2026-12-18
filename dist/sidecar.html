@@ -28,7 +28,7 @@
     })();
   </script>
   <script src="/preload.js"></script>
-  <style>*{box-sizing:border-box}:root{--bg-1: var(--background, var(--color-background-primary, #0f1117));--bg-2: var(--card, var(--color-background-secondary, #161922));--bg-3: var(--secondary, var(--color-background-tertiary, #1f2430));--fg-1: var(--foreground, var(--color-text-primary, #e6eaf2));--fg-2: var(--muted-foreground, var(--color-text-secondary, #9aa4b8));--fg-3: var(--placeholder, var(--color-text-tertiary, #6c768c));--bd-1: var(--border, var(--color-border-primary, #2a3040));--bd-2: var(--card-border, var(--color-border-secondary, #202533));--info-bg: var(--color-background-info, rgba(56, 189, 248, .14));--info-fg: var(--link, var(--color-text-info, #38bdf8));--ok-bg: var(--color-background-success, rgba(34, 197, 94, .14));--ok-fg: var(--success, var(--color-text-success, #22c55e));--warn-bg: var(--color-background-warning, rgba(245, 158, 11, .16));--warn-fg: var(--warning, var(--color-text-warning, #f59e0b));--err-bg: var(--color-background-danger, rgba(239, 68, 68, .15));--err-fg: var(--error, var(--color-text-danger, #ef4444));--font-ui: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);--font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace}@media(prefers-color-scheme:light){:root{--bg-1: var(--background, var(--color-background-primary, #f6f7f9));--bg-2: var(--card, var(--color-background-secondary, #ffffff));--bg-3: var(--secondary, var(--color-background-tertiary, #eef0f4));--fg-1: var(--foreground, var(--color-text-primary, #181c24));--fg-2: var(--muted-foreground, var(--color-text-secondary, #525c70));--fg-3: var(--placeholder, var(--color-text-tertiary, #7a8599));--bd-1: var(--border, var(--color-border-primary, #d8dde6));--bd-2: var(--card-border, var(--color-border-secondary, #e5e8ef))}}html,body{margin:0;padding:0;height:100%;background:var(--bg-1)!important;color:var(--fg-1)!important;font-family:var(--font-ui);font-size:13px;line-height:1.45;-webkit-font-smoothing:antialiased}.hidden{display:none!important}.shell{display:flex;flex-direction:column;height:100vh;min-height:100%;overflow:hidden;background:var(--bg-1);color:var(--fg-1)}.topbar{flex:0 0 auto;background:var(--bg-2);border-bottom:1px solid var(--bd-1);padding:8px 10px 0}.topbar-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}.brand{display:flex;align-items:center;gap:6px;min-width:0}.brand-title{font-weight:600;font-size:13px;white-space:nowrap}.dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto}.dot-running{background:var(--ok-fg);box-shadow:0 0 0 3px var(--ok-bg);animation:pulse 1.6s infinite}.dot-idle{background:var(--fg-3)}.dot-paused{background:var(--warn-fg)}@keyframes pulse{0%,to{opacity:1}50%{opacity:.45}}.topbar-actions{display:flex;align-items:center;gap:4px;flex-shrink:0}.selectors-row{display:flex;align-items:center;gap:6px;margin-bottom:6px}.select-wrap{display:flex;align-items:center;gap:4px;flex:1 1 0;min-width:0;background:var(--bg-1);border:1px solid var(--bd-1);border-radius:6px;padding:2px 6px}.select-label{font-size:11px;color:var(--fg-3);flex:0 0 auto}select{background:transparent;color:var(--fg-1);border:none;outline:none;font-size:12px;font-family:inherit;width:100%;min-width:0;cursor:pointer}select option{background:var(--bg-2);color:var(--fg-1)}.select-mini{flex:0 0 auto;width:auto;background:var(--bg-1);border:1px solid var(--bd-1);border-radius:6px;padding:3px 5px;font-size:11px;color:var(--fg-2)}.focus-strip{background:var(--bg-1);border:1px solid var(--bd-2);border-radius:6px;padding:5px 8px;margin-bottom:6px;font-size:12px}.focus-main{display:flex;align-items:center;gap:6px;min-width:0}.focus-tag{font-size:10px;font-weight:700;letter-spacing:.04em;color:var(--info-fg);background:var(--info-bg);padding:1px 5px;border-radius:4px;flex:0 0 auto}.focus-text{color:var(--fg-1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1 1 auto}.steps-list{margin-top:6px;padding-top:6px;border-top:1px solid var(--bd-2);display:flex;flex-direction:column;gap:3px}.step-row{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--fg-2)}.watermark-bar{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--fg-2);padding:2px 2px 6px}.tabs{display:flex;gap:2px;overflow-x:auto;scrollbar-width:none;margin:0 -2px}.tabs::-webkit-scrollbar{display:none}.tab{background:transparent;border:none;border-bottom:2px solid transparent;color:var(--fg-2);padding:6px 8px;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:5px;font-family:inherit}.tab:hover{color:var(--fg-1)}.tab.active{color:var(--fg-1);border-bottom-color:var(--info-fg);font-weight:600}.tab-badge{font-size:10.5px;padding:0 5px;border-radius:999px;background:var(--bg-3);color:var(--fg-2);min-width:18px;text-align:center}.tab-badge.has-err{background:var(--err-bg);color:var(--err-fg);font-weight:600}.tab-badge.has-warn{background:var(--warn-bg);color:var(--warn-fg)}.tab-badge.has-ok{background:var(--ok-bg);color:var(--ok-fg)}.btn{background:var(--bg-3);color:var(--fg-1);border:1px solid var(--bd-1);border-radius:6px;padding:4px 9px;font-size:12px;font-family:inherit;cursor:pointer;display:inline-flex;align-items:center;gap:4px;white-space:nowrap}.btn:hover{border-color:var(--info-fg)}.btn:disabled{opacity:.45;cursor:not-allowed}.btn-sm{padding:3px 7px;font-size:11.5px}.btn-icon{padding:3px 6px;min-width:26px;justify-content:center}.btn-primary{background:var(--info-fg);color:#0b1220;border-color:transparent;font-weight:600}.btn-primary:hover{filter:brightness(1.08)}.btn-primary-soft{background:var(--info-bg);color:var(--info-fg);border-color:transparent;font-weight:500}.btn-danger-soft{background:var(--err-bg);color:var(--err-fg);border-color:transparent;font-weight:500}.btn-danger-soft:hover{border-color:var(--err-fg)}.btn-secondary{background:var(--bg-3);color:var(--fg-1);border-color:var(--bd-1);font-weight:500}.btn-active{background:var(--info-bg);color:var(--info-fg);border-color:var(--info-fg)}.btn-link{background:none;border:none;color:var(--info-fg);font-size:11.5px;cursor:pointer;padding:0 2px;font-family:inherit}.btn-link:hover{text-decoration:underline}.pill{display:inline-flex;align-items:center;gap:3px;font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:999px;white-space:nowrap}.pill-ok{background:var(--ok-bg);color:var(--ok-fg)}.pill-err{background:var(--err-bg);color:var(--err-fg)}.pill-warn{background:var(--warn-bg);color:var(--warn-fg)}.pill-info{background:var(--info-bg);color:var(--info-fg)}.pill-muted{background:var(--bg-3);color:var(--fg-2)}.pill-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:0 0 auto}.pill-warn .pill-dot{animation:pulse 1.6s infinite}.pill-dsh{background:#a855f729;color:#c084fc}.pill-cli{background:#0ea5e929;color:#38bdf8}.pill-model{background:var(--bg-3);color:var(--fg-2);font-family:var(--font-mono);font-size:10px;font-weight:500}.pill-reasoning{background:var(--warn-bg);color:var(--warn-fg);font-size:9.5px;text-transform:uppercase;letter-spacing:.03em}.count-chip{font-size:10.5px;font-weight:600;padding:0 5px;border-radius:999px;background:var(--bg-1);color:var(--fg-1)}.content{flex:1 1 auto;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:10px;background:var(--bg-1)}.section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:2px}.section-title{font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--fg-2)}.section-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}.dsh-install-log{max-height:150px;overflow-y:auto;font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-all}.filter-bar{display:flex;flex-wrap:wrap;align-items:center;gap:5px}.chip-filter{background:var(--bg-2);color:var(--fg-2);border:1px solid var(--bd-1);border-radius:999px;padding:2px 9px;font-size:11.5px;cursor:pointer;font-family:inherit}.chip-filter.active{background:var(--info-bg);color:var(--info-fg);border-color:var(--info-fg);font-weight:600}.card-list{display:flex;flex-direction:column;gap:7px}.card{background:var(--bg-2);border:1px solid var(--bd-1);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:5px}.card.card-err{border-left:3px solid var(--err-fg)}.card.card-warn{border-left:3px solid var(--warn-fg)}.card.card-ok{border-left:3px solid var(--ok-fg)}.card.card-info{border-left:3px solid var(--info-fg)}.card.card-dsh{border-left:3px solid #a855f7}.card.card-cli{border-left:3px solid #0ea5e9}.subagent-activity{color:var(--fg-1);font-size:11.5px}.subagent-activity code{font-family:var(--font-mono);font-size:11px;background:var(--bg-3);color:var(--info-fg);padding:0 4px;border-radius:4px}.subagent-prompt{color:var(--fg-3);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.card-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.card-title-wrap{min-width:0;flex:1 1 auto}.card-title{font-weight:600;font-size:12.5px;color:var(--fg-1);word-break:break-word}.card-meta{display:flex;flex-wrap:wrap;align-items:center;gap:5px;font-size:11px;color:var(--fg-2);margin-top:2px}.card-actions{display:flex;align-items:center;gap:4px;flex-shrink:0}.code-block{font-family:var(--font-mono);font-size:11.5px;background:var(--bg-1);border:1px solid var(--bd-2);border-radius:6px;padding:6px 8px;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow-y:auto;color:var(--fg-2)}.progress-bar-wrap{display:flex;flex-direction:column;gap:5px;background:var(--bg-1);border:1px solid var(--bd-2);border-radius:6px;padding:6px 8px}.progress-track{height:4px;border-radius:999px;background:var(--bg-3);overflow:hidden}.progress-fill{height:100%;background:var(--info-fg);border-radius:999px;transition:width .25s ease}.progress-steps{display:flex;flex-direction:column;gap:3px}.progress-step{display:flex;align-items:baseline;gap:6px;font-size:12px;color:var(--fg-2);line-height:1.4}.progress-step.step-done{color:var(--fg-3)}.progress-step.step-active{color:var(--fg-1);font-weight:600}.progress-step.step-failed{color:var(--err-fg)}.progress-step-icon{flex:0 0 13px;text-align:center;font-size:11px}.progress-step.step-done .progress-step-icon{color:var(--ok-fg)}.progress-step.step-active .progress-step-icon{color:var(--info-fg)}.progress-step.step-failed .progress-step-icon{color:var(--err-fg)}.prose-wrap{position:relative;background:var(--bg-1);border:1px solid var(--bd-2);border-radius:6px;padding:8px 10px}.prose{font-family:var(--font-ui);font-size:12.5px;line-height:1.55;color:var(--fg-1);word-break:break-word}.prose.prose-collapsed{max-height:168px;overflow:hidden;-webkit-mask-image:linear-gradient(180deg,#000 72%,transparent 100%);mask-image:linear-gradient(180deg,#000 72%,transparent 100%)}.prose p{margin:0 0 6px}.prose p:last-child{margin-bottom:0}.prose .md-h{font-size:12.5px;font-weight:700;color:var(--fg-1);margin:8px 0 4px}.prose .md-h:first-child{margin-top:0}.prose .md-list{margin:3px 0 6px;padding-left:16px}.prose .md-list li{margin:2px 0;color:var(--fg-2)}.prose .md-list li strong{color:var(--fg-1)}.prose .md-code{font-family:var(--font-mono);font-size:11px;background:var(--bg-3);color:var(--fg-1);padding:1px 4px;border-radius:4px}.prose .md-link{background:none;border:none;padding:0;font:inherit;color:var(--info-fg);cursor:pointer;text-decoration:none}.prose .md-link:hover{text-decoration:underline}.prose .md-table-wrap{overflow-x:auto;margin:6px 0}.prose .md-table{width:100%;border-collapse:collapse;font-size:11.5px}.prose .md-table th,.prose .md-table td{border:1px solid var(--bd-1);padding:3px 6px;text-align:left}.prose .md-table th{background:var(--bg-2);color:var(--fg-2);font-weight:600}.prose-toggle-row{display:flex;justify-content:flex-end;margin-top:4px}.diff-line-add{color:var(--ok-fg)}.diff-line-del{color:var(--err-fg)}.diff-line-hunk{color:var(--info-fg);font-weight:600}.commit-detail{margin-top:4px;padding-top:6px;border-top:1px solid var(--bd-2);display:flex;flex-direction:column;gap:6px}.commit-body{font-size:11.5px;color:var(--fg-2);white-space:pre-wrap;background:var(--bg-1);border:1px solid var(--bd-2);border-radius:5px;padding:5px 8px}.commit-files{display:flex;flex-direction:column;gap:5px}.commit-file-item{background:var(--bg-1);border:1px solid var(--bd-2);border-radius:6px;padding:5px 7px;display:flex;flex-direction:column;gap:5px}.commit-file-row{display:flex;align-items:center;justify-content:space-between;gap:6px}.commit-file-path{font-family:var(--font-mono);font-size:11.5px;color:var(--fg-1);word-break:break-all;min-width:0;flex:1 1 auto}.check-list{display:flex;flex-direction:column;gap:3px;margin-top:4px;padding-top:5px;border-top:1px solid var(--bd-2)}.check-row{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px;padding:2px 4px;border-radius:4px}.check-row:hover{background:var(--bg-3)}.check-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto}.label-tag{font-size:10.5px;padding:0 5px;border-radius:4px;background:var(--bg-3);color:var(--fg-2);border:1px solid var(--bd-1)}.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:6px}.kpi{background:var(--bg-2);border:1px solid var(--bd-1);border-radius:8px;padding:7px 9px;cursor:pointer;text-align:left;color:inherit;font-family:inherit}.kpi:hover{border-color:var(--info-fg)}.kpi-val{font-size:17px;font-weight:700;line-height:1.2}.kpi-lbl{font-size:11px;color:var(--fg-2)}.empty-state{text-align:center;color:var(--fg-3);padding:26px 12px;font-size:12.5px;background:var(--bg-2);border:1px dashed var(--bd-1);border-radius:8px}.banner-warn{background:var(--warn-bg);color:var(--warn-fg);border:1px solid var(--warn-fg);border-radius:6px;padding:6px 8px;font-size:12px}.banner-warn-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.colab-form-grid{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:2px}.input-wrap{display:flex;align-items:center;gap:5px;background:var(--bg-1);border:1px solid var(--bd-1);border-radius:6px;padding:3px 7px;min-width:0}.input-wrap.grow{flex:1 1 130px}.input-text{background:transparent;color:var(--fg-1);border:none;outline:none;font-size:12px;font-family:var(--font-mono);width:100%;min-width:60px}.input-text:disabled,select:disabled{opacity:.55;cursor:not-allowed}.checkbox-label{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--fg-2);cursor:pointer;user-select:none}.colab-action-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;margin-top:2px}.colab-keepalive-card{padding:7px 10px}.colab-keepalive-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px}.colab-keepalive-info{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}.colab-keepalive-title{font-size:12px;font-weight:600;color:var(--fg-1)}.colab-keepalive-stat{font-size:11px;color:var(--fg-2)}.gpu-section-head-left{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}.gpu-summary-line{font-size:11.5px;color:var(--fg-2);margin-top:-4px}.gpu-section-divider{border:none;border-top:1px solid var(--bd-1);margin:4px 0 2px}.card.card-leased{background:linear-gradient(90deg,rgba(245,158,11,.08),transparent 45%),var(--bg-2)}.gpu-lease-label{font-family:var(--font-mono);font-size:11px;color:var(--fg-1);background:var(--bg-1);border:1px solid var(--bd-2);border-radius:5px;padding:2px 6px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.statusbar{flex:0 0 auto;background:var(--bg-2);border-top:1px solid var(--bd-1);padding:5px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:28px}.perf-readout{font-size:10.5px;color:var(--fg-3)}.toast{font-size:11.5px;padding:2px 8px;border-radius:5px;background:var(--ok-bg);color:var(--ok-fg)}.toast.toast-err{background:var(--err-bg);color:var(--err-fg)}
+  <style>*{box-sizing:border-box}:root{--bg-1: var(--background, var(--color-background-primary, #0f1117));--bg-2: var(--card, var(--color-background-secondary, #161922));--bg-3: var(--secondary, var(--color-background-tertiary, #1f2430));--fg-1: var(--foreground, var(--color-text-primary, #e6eaf2));--fg-2: var(--muted-foreground, var(--color-text-secondary, #9aa4b8));--fg-3: var(--placeholder, var(--color-text-tertiary, #6c768c));--bd-1: var(--border, var(--color-border-primary, #2a3040));--bd-2: var(--card-border, var(--color-border-secondary, #202533));--info-bg: var(--color-background-info, rgba(56, 189, 248, .14));--info-fg: var(--link, var(--color-text-info, #38bdf8));--ok-bg: var(--color-background-success, rgba(34, 197, 94, .14));--ok-fg: var(--success, var(--color-text-success, #22c55e));--warn-bg: var(--color-background-warning, rgba(245, 158, 11, .16));--warn-fg: var(--warning, var(--color-text-warning, #f59e0b));--err-bg: var(--color-background-danger, rgba(239, 68, 68, .15));--err-fg: var(--error, var(--color-text-danger, #ef4444));--font-ui: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);--font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace}@media(prefers-color-scheme:light){:root{--bg-1: var(--background, var(--color-background-primary, #f6f7f9));--bg-2: var(--card, var(--color-background-secondary, #ffffff));--bg-3: var(--secondary, var(--color-background-tertiary, #eef0f4));--fg-1: var(--foreground, var(--color-text-primary, #181c24));--fg-2: var(--muted-foreground, var(--color-text-secondary, #525c70));--fg-3: var(--placeholder, var(--color-text-tertiary, #7a8599));--bd-1: var(--border, var(--color-border-primary, #d8dde6));--bd-2: var(--card-border, var(--color-border-secondary, #e5e8ef))}}html,body{margin:0;padding:0;height:100%;background:var(--bg-1)!important;color:var(--fg-1)!important;font-family:var(--font-ui);font-size:13px;line-height:1.45;-webkit-font-smoothing:antialiased}.hidden{display:none!important}.shell{display:flex;flex-direction:column;height:100vh;min-height:100%;overflow:hidden;background:var(--bg-1);color:var(--fg-1)}.topbar{flex:0 0 auto;background:var(--bg-2);border-bottom:1px solid var(--bd-1);padding:8px 10px 0}.topbar-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}.brand{display:flex;align-items:center;gap:6px;min-width:0}.brand-title{font-weight:600;font-size:13px;white-space:nowrap}.dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto}.dot-running{background:var(--ok-fg);box-shadow:0 0 0 3px var(--ok-bg);animation:pulse 1.6s infinite}.dot-idle{background:var(--fg-3)}.dot-paused{background:var(--warn-fg)}@keyframes pulse{0%,to{opacity:1}50%{opacity:.45}}.topbar-actions{display:flex;align-items:center;gap:4px;flex-shrink:0}.selectors-row{display:flex;align-items:center;gap:6px;margin-bottom:6px}.select-wrap{display:flex;align-items:center;gap:4px;flex:1 1 0;min-width:0;background:var(--bg-1);border:1px solid var(--bd-1);border-radius:6px;padding:2px 6px}.select-label{font-size:11px;color:var(--fg-3);flex:0 0 auto}select{background:transparent;color:var(--fg-1);border:none;outline:none;font-size:12px;font-family:inherit;width:100%;min-width:0;cursor:pointer}select option{background:var(--bg-2);color:var(--fg-1)}.select-mini{flex:0 0 auto;width:auto;background:var(--bg-1);border:1px solid var(--bd-1);border-radius:6px;padding:3px 5px;font-size:11px;color:var(--fg-2)}.focus-strip{background:var(--bg-1);border:1px solid var(--bd-2);border-radius:6px;padding:5px 8px;margin-bottom:6px;font-size:12px}.focus-main{display:flex;align-items:center;gap:6px;min-width:0}.focus-tag{font-size:10px;font-weight:700;letter-spacing:.04em;color:var(--info-fg);background:var(--info-bg);padding:1px 5px;border-radius:4px;flex:0 0 auto}.focus-text{color:var(--fg-1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1 1 auto}.steps-list{margin-top:6px;padding-top:6px;border-top:1px solid var(--bd-2);display:flex;flex-direction:column;gap:3px}.step-row{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--fg-2)}.watermark-bar{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--fg-2);padding:2px 2px 6px}.tabs{display:flex;gap:2px;overflow-x:auto;scrollbar-width:none;margin:0 -2px}.tabs::-webkit-scrollbar{display:none}.tab{background:transparent;border:none;border-bottom:2px solid transparent;color:var(--fg-2);padding:6px 8px;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:5px;font-family:inherit}.tab:hover{color:var(--fg-1)}.tab.active{color:var(--fg-1);border-bottom-color:var(--info-fg);font-weight:600}.tab-badge{font-size:10.5px;padding:0 5px;border-radius:999px;background:var(--bg-3);color:var(--fg-2);min-width:18px;text-align:center}.tab-badge.has-err{background:var(--err-bg);color:var(--err-fg);font-weight:600}.tab-badge.has-warn{background:var(--warn-bg);color:var(--warn-fg)}.tab-badge.has-ok{background:var(--ok-bg);color:var(--ok-fg)}.btn{background:var(--bg-3);color:var(--fg-1);border:1px solid var(--bd-1);border-radius:6px;padding:4px 9px;font-size:12px;font-family:inherit;cursor:pointer;display:inline-flex;align-items:center;gap:4px;white-space:nowrap}.btn:hover{border-color:var(--info-fg)}.btn:disabled{opacity:.45;cursor:not-allowed}.btn-sm{padding:3px 7px;font-size:11.5px}.btn-icon{padding:3px 6px;min-width:26px;justify-content:center}.btn-primary{background:var(--info-fg);color:#0b1220;border-color:transparent;font-weight:600}.btn-primary:hover{filter:brightness(1.08)}.btn-primary-soft{background:var(--info-bg);color:var(--info-fg);border-color:transparent;font-weight:500}.btn-danger-soft{background:var(--err-bg);color:var(--err-fg);border-color:transparent;font-weight:500}.btn-danger-soft:hover{border-color:var(--err-fg)}.btn-update{background:var(--ok-bg);color:var(--ok-fg);border-color:#22c55e59;font-weight:600;padding:2px 7px;font-size:11px}.btn-update:hover{border-color:var(--ok-fg)}.btn-secondary{background:var(--bg-3);color:var(--fg-1);border-color:var(--bd-1);font-weight:500}.btn-active{background:var(--info-bg);color:var(--info-fg);border-color:var(--info-fg)}.btn-link{background:none;border:none;color:var(--info-fg);font-size:11.5px;cursor:pointer;padding:0 2px;font-family:inherit}.btn-link:hover{text-decoration:underline}.pill{display:inline-flex;align-items:center;gap:3px;font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:999px;white-space:nowrap}.pill-ok{background:var(--ok-bg);color:var(--ok-fg)}.pill-err{background:var(--err-bg);color:var(--err-fg)}.pill-warn{background:var(--warn-bg);color:var(--warn-fg)}.pill-info{background:var(--info-bg);color:var(--info-fg)}.pill-muted{background:var(--bg-3);color:var(--fg-2)}.pill-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:0 0 auto}.pill-warn .pill-dot{animation:pulse 1.6s infinite}.pill-dsh{background:#a855f729;color:#c084fc}.pill-cli{background:#0ea5e929;color:#38bdf8}.pill-model{background:var(--bg-3);color:var(--fg-2);font-family:var(--font-mono);font-size:10px;font-weight:500}.pill-reasoning{background:var(--warn-bg);color:var(--warn-fg);font-size:9.5px;text-transform:uppercase;letter-spacing:.03em}.count-chip{font-size:10.5px;font-weight:600;padding:0 5px;border-radius:999px;background:var(--bg-1);color:var(--fg-1)}.content{flex:1 1 auto;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:10px;background:var(--bg-1)}.section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:2px}.section-title{font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--fg-2)}.section-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}.dsh-install-log{max-height:150px;overflow-y:auto;font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-all}.filter-bar{display:flex;flex-wrap:wrap;align-items:center;gap:5px}.chip-filter{background:var(--bg-2);color:var(--fg-2);border:1px solid var(--bd-1);border-radius:999px;padding:2px 9px;font-size:11.5px;cursor:pointer;font-family:inherit}.chip-filter.active{background:var(--info-bg);color:var(--info-fg);border-color:var(--info-fg);font-weight:600}.card-list{display:flex;flex-direction:column;gap:7px}.card{background:var(--bg-2);border:1px solid var(--bd-1);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:5px}.card.card-err{border-left:3px solid var(--err-fg)}.card.card-warn{border-left:3px solid var(--warn-fg)}.card.card-ok{border-left:3px solid var(--ok-fg)}.card.card-info{border-left:3px solid var(--info-fg)}.card.card-dsh{border-left:3px solid #a855f7}.card.card-cli{border-left:3px solid #0ea5e9}.subagent-activity{color:var(--fg-1);font-size:11.5px}.subagent-activity code{font-family:var(--font-mono);font-size:11px;background:var(--bg-3);color:var(--info-fg);padding:0 4px;border-radius:4px}.subagent-prompt{color:var(--fg-3);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.card-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.card-title-wrap{min-width:0;flex:1 1 auto}.card-title{font-weight:600;font-size:12.5px;color:var(--fg-1);word-break:break-word}.card-meta{display:flex;flex-wrap:wrap;align-items:center;gap:5px;font-size:11px;color:var(--fg-2);margin-top:2px}.card-actions{display:flex;align-items:center;gap:4px;flex-shrink:0}.code-block{font-family:var(--font-mono);font-size:11.5px;background:var(--bg-1);border:1px solid var(--bd-2);border-radius:6px;padding:6px 8px;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow-y:auto;color:var(--fg-2)}.progress-bar-wrap{display:flex;flex-direction:column;gap:5px;background:var(--bg-1);border:1px solid var(--bd-2);border-radius:6px;padding:6px 8px}.progress-track{height:4px;border-radius:999px;background:var(--bg-3);overflow:hidden}.progress-fill{height:100%;background:var(--info-fg);border-radius:999px;transition:width .25s ease}.progress-steps{display:flex;flex-direction:column;gap:3px}.progress-step{display:flex;align-items:baseline;gap:6px;font-size:12px;color:var(--fg-2);line-height:1.4}.progress-step.step-done{color:var(--fg-3)}.progress-step.step-active{color:var(--fg-1);font-weight:600}.progress-step.step-failed{color:var(--err-fg)}.progress-step-icon{flex:0 0 13px;text-align:center;font-size:11px}.progress-step.step-done .progress-step-icon{color:var(--ok-fg)}.progress-step.step-active .progress-step-icon{color:var(--info-fg)}.progress-step.step-failed .progress-step-icon{color:var(--err-fg)}.prose-wrap{position:relative;background:var(--bg-1);border:1px solid var(--bd-2);border-radius:6px;padding:8px 10px}.prose{font-family:var(--font-ui);font-size:12.5px;line-height:1.55;color:var(--fg-1);word-break:break-word}.prose.prose-collapsed{max-height:168px;overflow:hidden;-webkit-mask-image:linear-gradient(180deg,#000 72%,transparent 100%);mask-image:linear-gradient(180deg,#000 72%,transparent 100%)}.prose p{margin:0 0 6px}.prose p:last-child{margin-bottom:0}.prose .md-h{font-size:12.5px;font-weight:700;color:var(--fg-1);margin:8px 0 4px}.prose .md-h:first-child{margin-top:0}.prose .md-list{margin:3px 0 6px;padding-left:16px}.prose .md-list li{margin:2px 0;color:var(--fg-2)}.prose .md-list li strong{color:var(--fg-1)}.prose .md-code{font-family:var(--font-mono);font-size:11px;background:var(--bg-3);color:var(--fg-1);padding:1px 4px;border-radius:4px}.prose .md-link{background:none;border:none;padding:0;font:inherit;color:var(--info-fg);cursor:pointer;text-decoration:none}.prose .md-link:hover{text-decoration:underline}.prose .md-table-wrap{overflow-x:auto;margin:6px 0}.prose .md-table{width:100%;border-collapse:collapse;font-size:11.5px}.prose .md-table th,.prose .md-table td{border:1px solid var(--bd-1);padding:3px 6px;text-align:left}.prose .md-table th{background:var(--bg-2);color:var(--fg-2);font-weight:600}.prose-toggle-row{display:flex;justify-content:flex-end;margin-top:4px}.diff-line-add{color:var(--ok-fg)}.diff-line-del{color:var(--err-fg)}.diff-line-hunk{color:var(--info-fg);font-weight:600}.commit-detail{margin-top:4px;padding-top:6px;border-top:1px solid var(--bd-2);display:flex;flex-direction:column;gap:6px}.commit-body{font-size:11.5px;color:var(--fg-2);white-space:pre-wrap;background:var(--bg-1);border:1px solid var(--bd-2);border-radius:5px;padding:5px 8px}.commit-files{display:flex;flex-direction:column;gap:5px}.commit-file-item{background:var(--bg-1);border:1px solid var(--bd-2);border-radius:6px;padding:5px 7px;display:flex;flex-direction:column;gap:5px}.commit-file-row{display:flex;align-items:center;justify-content:space-between;gap:6px}.commit-file-path{font-family:var(--font-mono);font-size:11.5px;color:var(--fg-1);word-break:break-all;min-width:0;flex:1 1 auto}.check-list{display:flex;flex-direction:column;gap:3px;margin-top:4px;padding-top:5px;border-top:1px solid var(--bd-2)}.check-row{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px;padding:2px 4px;border-radius:4px}.check-row:hover{background:var(--bg-3)}.check-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto}.label-tag{font-size:10.5px;padding:0 5px;border-radius:4px;background:var(--bg-3);color:var(--fg-2);border:1px solid var(--bd-1)}.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:6px}.kpi{background:var(--bg-2);border:1px solid var(--bd-1);border-radius:8px;padding:7px 9px;cursor:pointer;text-align:left;color:inherit;font-family:inherit}.kpi:hover{border-color:var(--info-fg)}.kpi-val{font-size:17px;font-weight:700;line-height:1.2}.kpi-lbl{font-size:11px;color:var(--fg-2)}.empty-state{text-align:center;color:var(--fg-3);padding:26px 12px;font-size:12.5px;background:var(--bg-2);border:1px dashed var(--bd-1);border-radius:8px}.banner-warn{background:var(--warn-bg);color:var(--warn-fg);border:1px solid var(--warn-fg);border-radius:6px;padding:6px 8px;font-size:12px}.banner-warn-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.colab-form-grid{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:2px}.input-wrap{display:flex;align-items:center;gap:5px;background:var(--bg-1);border:1px solid var(--bd-1);border-radius:6px;padding:3px 7px;min-width:0}.input-wrap.grow{flex:1 1 130px}.input-text{background:transparent;color:var(--fg-1);border:none;outline:none;font-size:12px;font-family:var(--font-mono);width:100%;min-width:60px}.input-text:disabled,select:disabled{opacity:.55;cursor:not-allowed}.checkbox-label{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--fg-2);cursor:pointer;user-select:none}.colab-action-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;margin-top:2px}.colab-keepalive-card{padding:7px 10px}.colab-keepalive-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px}.colab-keepalive-info{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}.colab-keepalive-title{font-size:12px;font-weight:600;color:var(--fg-1)}.colab-keepalive-stat{font-size:11px;color:var(--fg-2)}.gpu-section-head-left{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}.gpu-summary-line{font-size:11.5px;color:var(--fg-2);margin-top:-4px}.gpu-section-divider{border:none;border-top:1px solid var(--bd-1);margin:4px 0 2px}.card.card-leased{background:linear-gradient(90deg,rgba(245,158,11,.08),transparent 45%),var(--bg-2)}.gpu-lease-label{font-family:var(--font-mono);font-size:11px;color:var(--fg-1);background:var(--bg-1);border:1px solid var(--bd-2);border-radius:5px;padding:2px 6px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.statusbar{flex:0 0 auto;background:var(--bg-2);border-top:1px solid var(--bd-1);padding:5px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:28px}.perf-readout{font-size:10.5px;color:var(--fg-3)}.toast{font-size:11.5px;padding:2px 8px;border-radius:5px;background:var(--ok-bg);color:var(--ok-fg)}.toast.toast-err{background:var(--err-bg);color:var(--err-fg)}
 </style>
 </head>
 <body>
@@ -39,6 +39,7 @@
           <span id="live-dot" class="dot dot-idle"></span>
           <span class="brand-title">审阅面板</span>
           <span id="run-badge" class="pill pill-muted">空闲</span>
+          <button id="btn-update" class="btn btn-sm btn-update hidden" title="发现新版本，点击一键更新并重启面板"></button>
         </div>
         <div class="topbar-actions">
           <button id="btn-unread" class="btn btn-sm" title="只看上次标记已读之后的新增动态">
@@ -110,21 +111,21 @@
       <div id="toast" class="toast hidden"></div>
     </footer>
   </div>
-  <script>(()=>{var s={snapshot:null,github:null,githubLoading:!1,githubRepoLoaded:"",activeTab:"attention",unreadOnly:!1,paused:!1,stepsExpanded:!1,ghSection:"prs",ghShowAll:!1,selectedSessionId:"",hostSessionId:"",manualSessionPinned:!1,selectedRepoPath:"",tailMb:6,expandedIds:new Set,diffCache:new Map,commitFilesCache:new Map,commitDiffCache:new Map,subagentDetailCache:new Map,colabGpu:"",colabSessionName:"",colabSessionDirty:!1,colabHighMem:!1,colabPollSubmitting:!1,colabKeepaliveSubmitting:!1,colabStoppingSessions:new Set,localGpuHoldingIndices:new Set,localGpuReleasingIndices:new Set,localGpuReleasingAll:!1,localGpuRefreshing:!1,dshInstallSubmitting:!1,dshInfoExpanded:!1,colabInstallSubmitting:!1,colabInfoExpanded:!1,cliAdaptersExpanded:!1,pollInFlight:!1,lastRevision:null},ot=null,ct=null,dt=null,vt=window.__RP_T0??performance.now(),gt=performance.now(),Z=0,mt=!1;function n(t){return String(t??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function Y(t){let a=[],i=t.replace(/`([^`\n]+)`/g,(e,l)=>{let o=a.length;return a.push(`<code class="md-code">${n(l)}</code>`),`\0C${o}\0`});return i=n(i),i=i.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,(e,l,o)=>{let p=o.replace(/&amp;/g,"&");if(/^https?:\/\//i.test(p))return`<button class="md-link" data-action="open-url" data-url="${n(p)}">${l} ↗</button>`;if(/^file:\/\//i.test(p)){let r=p.replace(/^file:\/\//i,"").split("#")[0];return`<button class="md-link" data-action="open-file" data-path="${n(r)}" title="在侧边栏打开文件">${l}</button>`}return`<span class="md-code">${l}</span>`}),i=i.replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>"),i=i.replace(/\x00C(\d+)\x00/g,(e,l)=>a[Number(l)]||""),i}function Et(t){let a=t.replace(/\r\n/g,`
+  <script>(()=>{var s={snapshot:null,github:null,githubLoading:!1,githubRepoLoaded:"",activeTab:"attention",unreadOnly:!1,paused:!1,stepsExpanded:!1,ghSection:"prs",ghShowAll:!1,selectedSessionId:"",hostSessionId:"",manualSessionPinned:!1,selectedRepoPath:"",tailMb:6,expandedIds:new Set,diffCache:new Map,commitFilesCache:new Map,commitDiffCache:new Map,subagentDetailCache:new Map,colabGpu:"",colabSessionName:"",colabSessionDirty:!1,colabHighMem:!1,colabPollSubmitting:!1,colabKeepaliveSubmitting:!1,colabStoppingSessions:new Set,localGpuHoldingIndices:new Set,localGpuReleasingIndices:new Set,localGpuReleasingAll:!1,localGpuRefreshing:!1,dshInstallSubmitting:!1,dshInfoExpanded:!1,colabInstallSubmitting:!1,colabInfoExpanded:!1,cliAdaptersExpanded:!1,pluginUpdating:!1,pollInFlight:!1,lastRevision:null},ot=null,ct=null,dt=null,vt=window.__RP_T0??performance.now(),gt=performance.now(),tt=0,mt=!1;function i(t){return String(t??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function J(t){let a=[],n=t.replace(/`([^`\n]+)`/g,(e,l)=>{let o=a.length;return a.push(`<code class="md-code">${i(l)}</code>`),`\0C${o}\0`});return n=i(n),n=n.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,(e,l,o)=>{let r=o.replace(/&amp;/g,"&");if(/^https?:\/\//i.test(r))return`<button class="md-link" data-action="open-url" data-url="${i(r)}">${l} ↗</button>`;if(/^file:\/\//i.test(r)){let p=r.replace(/^file:\/\//i,"").split("#")[0];return`<button class="md-link" data-action="open-file" data-path="${i(p)}" title="在侧边栏打开文件">${l}</button>`}return`<span class="md-code">${l}</span>`}),n=n.replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>"),n=n.replace(/\x00C(\d+)\x00/g,(e,l)=>a[Number(l)]||""),n}function Et(t){let a=t.replace(/\r\n/g,`
 `).split(`
-`),i=[],e=0;for(;e<a.length;){let o=a[e].trim();if(!o||/^-{3,}$/.test(o)){e++;continue}if(o.startsWith("```")){let g=[];for(e++;e<a.length&&!a[e].trim().startsWith("```");)g.push(a[e]),e++;e<a.length&&e++,i.push(`<div class="code-block">${n(g.join(`
-`))}</div>`);continue}if(o.startsWith("|")&&e+1<a.length&&/^\|[\s:|-]+\|?$/.test(a[e+1].trim())){let g=_=>_.trim().replace(/^\|/,"").replace(/\|$/,"").split("|").map(y=>y.trim()),d=g(o);e+=2;let k=[];for(;e<a.length&&a[e].trim().startsWith("|");)k.push(g(a[e])),e++;let I=`<thead><tr>${d.map(_=>`<th>${Y(_)}</th>`).join("")}</tr></thead>`,w=`<tbody>${k.map(_=>`<tr>${_.map(y=>`<td>${Y(y)}</td>`).join("")}</tr>`).join("")}</tbody>`;i.push(`<div class="md-table-wrap"><table class="md-table">${I}${w}</table></div>`);continue}let p=o.match(/^#{1,4}\s+(.+)$/);if(p){i.push(`<div class="md-h">${Y(p[1])}</div>`),e++;continue}if(/^[-*•]\s+/.test(o)){let g=[];for(;e<a.length&&/^\s*[-*•]\s+/.test(a[e]);)g.push(`<li>${Y(a[e].replace(/^\s*[-*•]\s+/,""))}</li>`),e++;i.push(`<ul class="md-list">${g.join("")}</ul>`);continue}if(/^\d+\.\s+/.test(o)){let g=[];for(;e<a.length&&/^\s*\d+\.\s+/.test(a[e]);)g.push(`<li>${Y(a[e].replace(/^\s*\d+\.\s+/,""))}</li>`),e++;i.push(`<ol class="md-list">${g.join("")}</ol>`);continue}let r=[];for(;e<a.length&&a[e].trim()&&!a[e].trim().startsWith("```")&&!a[e].trim().startsWith("|")&&!/^#{1,4}\s+/.test(a[e].trim())&&!/^\s*[-*•]\s+/.test(a[e])&&!/^\s*\d+\.\s+/.test(a[e])&&!/^-{3,}$/.test(a[e].trim());)r.push(Y(a[e].trim())),e++;r.length>0&&i.push(`<p>${r.join("<br/>")}</p>`)}return i.join("")}function D(t,a=""){if(!t)return a;let i=Date.parse(t);if(Number.isNaN(i)||i<9466848e5)return a;let e=Math.max(0,Math.floor((Date.now()-i)/1e3));return e<10?"刚刚":e<60?`${e}秒前`:e<3600?`${Math.floor(e/60)}分钟前`:e<86400?`${Math.floor(e/3600)}小时前`:`${Math.floor(e/86400)}天前`}function Gt(t){let a=(t||"").trim();if(!a)return"";let i=a.lastIndexOf("/");return i>=0?a.slice(i+1):a}function Lt(t){let a=Number(t?.usage?.input_tokens||0),i=Number(t?.usage?.cache_read_tokens||0);return a+i<=0?null:t?.source==="dsh"&&a>0&&i<=a?Math.min(100,Math.round(i/a*100)):Math.min(100,Math.round(i/(a+i)*100))}function ht(t){return t.role?String(t.role):t.source==="dsh"?`${String(t.adapter_label||"DeepSeek Harness")} ${String(t.id||"").slice(-8)}`:t.source==="cli"?`${String(t.adapter_label||t.adapter||"CLI Agent")} ${String(t.id||"").slice(-8)}`:`子 Agent ${String(t.id||"").slice(0,8)}`}function $t(t){return t?.run_state==="RUN_STATE_RUNNING"||t?.run_state==="RUN_STATE_CANCELLING"}function Tt(t){let a=String(t?.subagent_state||"").trim(),i=String(t?.subagent_state_label||"").trim();return a==="waiting_task"?`<span class="pill pill-warn">${n(i||"等待后台任务")}</span>`:a==="waiting"?`<span class="pill pill-info">${n(i||"等待唤醒")}</span>`:a==="cancelling"||t?.run_state==="RUN_STATE_CANCELLING"?`<span class="pill pill-err">${n(i||"停止中")}</span>`:`<span class="pill pill-ok">${n(i||"运行中")}</span>`}function _t(t){let a=Gt(t.model),i=Tt(t);if(t.source==="dsh"){let l=String(t.adapter_label||"DeepSeek Harness");return[i,`<span class="pill pill-dsh">${n(l)}</span>`,a?`<span class="pill pill-model">${n(a)}</span>`:"",t.reasoning_effort?`<span class="pill pill-reasoning">${n(t.reasoning_effort)}</span>`:""].join("")}if(t.source==="cli"){let l=String(t.adapter_label||t.adapter||"CLI");return[i,`<span class="pill pill-cli">${n(l)}</span>`,a?`<span class="pill pill-model">${n(a)}</span>`:"",t.reasoning_effort?`<span class="pill pill-reasoning">${n(t.reasoning_effort)}</span>`:""].join("")}let e=t.type_name?`AGY · ${t.type_name}`:"AGY";return[i,`<span class="pill pill-info">${n(e)}</span>`,a?`<span class="pill pill-model">${n(a)}</span>`:""].join("")}function yt(t){let a=[`${Number(t.steps_count||0)} 步`],i=Number(t.tool_calls_count||0);i>0&&a.push(`${i} 次工具`);let e=Lt(t);return e!==null&&a.push(`缓存 ${e}%`),a.push(D(t.update_time)||"刚刚启动"),a.join(" · ")}function wt(t){let a=[],i=Array.isArray(t.background_tasks)?t.background_tasks:[];if(i.length>0){let e=i.length>1?`后台任务（${i.length}）`:"后台任务",l=i.slice(0,2).map(o=>String(o?.summary||o?.task_id||"").trim()).filter(Boolean).join("；");l&&a.push(`<div class="card-meta subagent-activity">${e}：${n(l)}</div>`)}if(t.latest_focus)a.push(`<div class="card-meta subagent-activity">当前焦点：${n(t.latest_focus)}</div>`);else if(t.active_tool&&!(i.length>0&&t.active_tool==="run_command")){let e=t.active_tool_summary?` — ${n(t.active_tool_summary)}`:"";a.push(`<div class="card-meta subagent-activity">当前工具：<code>${n(t.active_tool)}</code>${e}</div>`)}return t.prompt_preview&&a.push(`<div class="card-meta subagent-prompt" title="${n(t.prompt_preview)}">任务：${n(t.prompt_preview)}</div>`),a.join("")}function Rt(t){let a=t.kind==="error"?"错误":t.kind==="tool"?"工具":"输出",i=Array.isArray(t.tools)?t.tools.filter(Boolean):[],e=i.length>0?` ⚙ ${i.join(", ")}`:"",l=D(t.time),o=l?` · ${l}`:"";return`[#${t.step??0} ${a}${e}${o}] ${t.text||""}`}function St(t){return{test:"测试",colab:"Colab",ci:"CI",git:"Git",cmd:"命令",error:"错误",subagent:"子 Agent"}[(t||"").toLowerCase()]||t||"任务"}function It(t){return{success:"通过",failure:"失败",pending:"运行中",none:"无检查"}[(t||"").toLowerCase()]||t||"未知"}function $(t,a=!1){let i=document.getElementById("toast");i&&(i.textContent=t,i.classList.toggle("toast-err",a),i.classList.remove("hidden"),ct&&window.clearTimeout(ct),ct=window.setTimeout(()=>i.classList.add("hidden"),3200))}function Ht(){let t=window.sidecar?.conversationId;if(typeof t=="string"&&t.trim())return t.trim();let a=window.__ANTIGRAVITY_SIDECAR_CONFIG__?.conversationId;if(typeof a=="string"&&a.trim())return a.trim();try{let i=new URLSearchParams(window.location.search).get("conversationId");if(i&&i.trim())return i.trim()}catch{}return""}function tt(t=!1){let a=Ht();return a?(s.hostSessionId=a,t&&(s.manualSessionPinned=!1),!s.manualSessionPinned&&s.selectedSessionId!==a?(s.selectedSessionId=a,s.selectedRepoPath="",s.lastRevision=null,s.github=null,s.githubRepoLoaded="",!0):!1):!1}async function et(t,a={}){let e=await(window.sidecar?.fetch?window.sidecar.fetch:(l,o)=>fetch(l,{...o,headers:{"Content-Type":"application/json",...o?.headers||{}}}))(t,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(a)});if(!e.ok)throw new Error(`HTTP ${e.status}: ${await e.text()}`);return e.json()}async function G(t,a={}){return et("/api/action",{name:t,arguments:a})}async function P(t=!1){if(!s.pollInFlight){tt(!1)&&(t=!1),s.pollInFlight=!0;try{let a=await G("poll_local_state",{session_id:s.selectedSessionId||null,repo_path:s.selectedRepoPath||null,tail_mb:s.tailMb,last_revision:t?null:s.lastRevision,force:t});a&&!a.unchanged&&Mt(a)}catch(a){console.error("poll_local_state failed:",a)}finally{s.pollInFlight=!1}}}async function J(t=!1){let a=s.selectedRepoPath||s.snapshot?.active_repo_path||"";if(a&&!(s.githubLoading&&!t)){s.githubLoading=!0,s.activeTab==="github"&&C();try{let i=await G("get_github_data",{repo_path:a,force:t});i&&(s.github=i,s.githubRepoLoaded=a)}catch(i){s.github={ok:!1,errors:[String(i?.message||i)],prs:[],issues:[],runs:[]}}finally{s.githubLoading=!1,at(),C()}}}function Mt(t,a="poll"){if(typeof t.ui_hash=="number"&&t.ui_hash>0){if(dt===null)dt=t.ui_hash;else if(t.ui_hash!==dt){window.location.reload();return}}let i=performance.now(),e=s.selectedRepoPath;s.snapshot=t,typeof t.revision=="number"&&(s.lastRevision=t.revision),!s.selectedSessionId&&t.active_session_id&&(s.selectedSessionId=t.active_session_id),!s.selectedRepoPath&&t.active_repo_path&&(s.selectedRepoPath=t.active_repo_path);let l=s.selectedRepoPath||t.active_repo_path||"";t.github_cached&&l&&t.github_cached.repo_path===l&&(s.github=t.github_cached,s.githubRepoLoaded=l);let o=t.colab_live?.cli_options?.gpu_candidates||[];!s.colabGpu&&o.length>0&&(s.colabGpu=o.includes("A100")?"A100":o[0],s.colabSessionDirty||(s.colabSessionName=`colab-${s.colabGpu.toLowerCase()}`));let p=t.colab_poller;if(p?.status==="running"&&(p.gpu&&(s.colabGpu=p.gpu),p.session_name&&!s.colabSessionDirty&&(s.colabSessionName=p.session_name),s.colabHighMem=!!p.high_mem),Bt(),nt(),at(),C(),!mt){mt=!0;let r=performance.now(),g=Math.round(gt-vt),d=Z?Math.round(Z-gt):0,k=Z?Math.max(0,Math.round(i-Z)):0,I=Math.round(r-i),w=Math.round(r-vt),_=document.getElementById("perf-readout");_&&(_.textContent=`首屏 ${w}ms (JS ${g} · 握手 ${d} · 数据 ${k} · 渲染 ${I})`),G("report_perf",{total_ms:w,js_ms:g,connect_ms:d,data_ms:k,render_ms:I,source:a}).catch(()=>{})}l&&l!==s.githubRepoLoaded&&(!e||l!==e)&&J(!1)}async function Nt(t){if(!t)return;let a=window.sidecar;if(!a?.ui?.toggleAuxPane){$("当前视图不支持在侧边栏打开文件",!0);return}let i=t.startsWith("file://")?t:`file://${t}`;a.ui.toggleAuxPane({tabType:"fileView",uri:i}),$(`已打开 ${t.split("/").pop()}`)}async function At(t){t&&window.open(t,"_blank","noopener,noreferrer")}function Bt(){let t=s.snapshot;if(!t)return;let a=document.getElementById("sel-session");if(a){let e=s.selectedSessionId||t.active_session_id||"",l=[...t.sessions||[]];e&&!l.some(p=>p.id===e)&&l.unshift({id:e,title:t.session_meta?.title||`会话 ${e.slice(0,8)}`,run_state:t.session_meta?.run_state||"RUN_STATE_IDLE"});let o=l.map(p=>{let r=p.run_state==="RUN_STATE_RUNNING"?"● ":"",g=s.hostSessionId&&p.id===s.hostSessionId?"[当前] ":"",d=`${r}${g}${p.title||`会话 ${p.id.slice(0,8)}`}`;return`<option value="${n(p.id)}" ${p.id===e?"selected":""}>${n(d)}</option>`}).join("");a.innerHTML!==o&&(a.innerHTML=o),a.value=e}let i=document.getElementById("sel-repo");if(i){let e=s.selectedRepoPath||t.active_repo_path||"",l=new Set(t.transcript?.inferred_repos||[]),p=(t.repos||[]).map(r=>{let g=l.has(r.path)?"★ ":"",d=r.branch?` (${r.branch})`:"";return`<option value="${n(r.path)}" ${r.path===e?"selected":""}>${n(g+r.name+d)}</option>`}).join("")||'<option value="">未发现 Git 仓库</option>';i.innerHTML!==p&&(i.innerHTML=p),i.value=e}}function nt(){let t=s.snapshot;if(!t)return;let i=(t.session_meta?.run_state||"RUN_STATE_IDLE")==="RUN_STATE_RUNNING",e=document.getElementById("live-dot"),l=document.getElementById("run-badge");e&&(e.className=`dot ${s.paused?"dot-paused":i?"dot-running":"dot-idle"}`),l&&(l.textContent=s.paused?"已暂停":i?"运行中":"空闲",l.className=`pill ${s.paused?"pill-warn":i?"pill-ok":"pill-muted"}`);let o=document.getElementById("btn-pause");o&&(o.textContent=s.paused?"▶":"⏸");let p=document.getElementById("btn-unread"),r=document.getElementById("unread-count"),g=t.counts?.unread_timeline||0;r&&(r.textContent=String(g)),p&&p.classList.toggle("btn-active",s.unreadOnly);let d=document.getElementById("focus-strip"),k=document.getElementById("focus-text"),I=document.getElementById("btn-toggle-steps"),w=document.getElementById("steps-list"),_=t.transcript?.focus||"",y=t.transcript?.steps||[];if(d&&k&&I&&w)if(_||y.length>0)if(d.classList.remove("hidden"),k.textContent=_||`已完成 ${y.filter(c=>c.status==="done").length}/${y.length} 个步骤`,y.length>0){I.classList.remove("hidden");let c=y.filter(u=>u.status==="done").length;I.textContent=`步骤 ${c}/${y.length} ${s.stepsExpanded?"▴":"▾"}`,w.classList.toggle("hidden",!s.stepsExpanded),s.stepsExpanded&&(w.innerHTML=y.map(u=>`<div class="step-row"><span>${u.status==="done"?"✓":u.status==="in_progress"?"●":u.status==="failed"?"✗":"○"}</span><span>${n(u.title)}</span></div>`).join(""))}else I.classList.add("hidden"),w.classList.add("hidden");else d.classList.add("hidden");let f=document.getElementById("watermark-bar"),b=document.getElementById("watermark-text");f&&b&&(t.watermark?(f.classList.remove("hidden"),b.textContent=`已审阅至步骤 #${t.watermark.last_reviewed_step}（${D(t.watermark.last_reviewed_at)}）`):f.classList.add("hidden"))}function at(){let t=s.snapshot;if(!t)return;let a=t.counts||{},i=s.github?.summary||{},e=i.failing_prs||0,l=i.failing_runs||0,o=a.live_colab_sessions||0,p=a.occupied_colab_sessions??(t.colab_live?.active_sessions||[]).filter(u=>X(u)).length,r=a.held_local_gpus||0,g=a.leased_local_gpus||0,d=a.pending_rehold_local_gpus||0,I=r+g+d+o,w=t.colab_poller?.status==="running"?1:0,_=(a.running_tasks||0)+w,y=a.running_subagents||0,f=_+y,b=e+l+f+o,c=(u,v,T)=>{let L=document.getElementById(u);L&&(L.textContent=String(v),L.className=`tab-badge ${v>0&&T==="err"?"has-err":v>0&&T==="warn"?"has-warn":v>0&&T==="ok"?"has-ok":""}`)};c("badge-attention",b,e+l>0?"err":f+o>0?"warn":void 0),c("badge-github",(i.open_prs||0)+(i.open_issues||0),e>0||l>0?"err":i.pending_prs>0?"warn":void 0),c("badge-activity",f,f>0?"warn":void 0),c("badge-diff",a.dirty_files||0),c("badge-colab",I,p>0||g>0||w>0?"warn":I>0?"ok":void 0),document.querySelectorAll("#tab-bar .tab").forEach(u=>{u.classList.toggle("active",u.dataset.tab===s.activeTab)})}function C(){let t=document.getElementById("content");if(!t)return;if(!s.snapshot){t.innerHTML='<div class="empty-state">正在加载会话状态...</div>';return}let a=document.activeElement,i=a?.id||"",e=i==="colab-session-input"?a?.selectionStart:null,l=i==="colab-session-input"?a?.selectionEnd:null,o="";switch(s.activeTab){case"attention":o=Ut();break;case"github":o=Ot();break;case"activity":o=Kt();break;case"diff":o=Ft();break;case"colab":o=Vt();break}if(t.innerHTML=o,i==="colab-session-input"){let p=document.getElementById("colab-session-input");if(p&&(p.focus(),e!==null&&l!==null))try{p.setSelectionRange(e,l)}catch{}}}function Ut(){let t=s.snapshot,a=t.counts||{},i=s.github?.summary||{},e=t.session_meta?.title||t.active_session_id?.slice(0,8)||"当前会话",l=t.session_meta?.run_state==="RUN_STATE_RUNNING",o=t.transcript?.running_tasks||[],p=(t.subagents||[]).filter(S=>$t(S)),r=t.colab_live?.active_sessions||[],g=t.colab_poller||{status:"idle"},d=g.status==="running",k=o.length+(d?1:0),I=(s.github?.prs||[]).filter(S=>S.state==="OPEN"),w=I.filter(S=>S.ci?.overall==="failure"),_=(s.github?.runs||[]).filter(S=>S.conclusion==="failure"&&!S.superseded).slice(0,3),y=w.length+_.length,b=[`
+`),n=[],e=0;for(;e<a.length;){let o=a[e].trim();if(!o||/^-{3,}$/.test(o)){e++;continue}if(o.startsWith("```")){let g=[];for(e++;e<a.length&&!a[e].trim().startsWith("```");)g.push(a[e]),e++;e<a.length&&e++,n.push(`<div class="code-block">${i(g.join(`
+`))}</div>`);continue}if(o.startsWith("|")&&e+1<a.length&&/^\|[\s:|-]+\|?$/.test(a[e+1].trim())){let g=_=>_.trim().replace(/^\|/,"").replace(/\|$/,"").split("|").map(w=>w.trim()),d=g(o);e+=2;let C=[];for(;e<a.length&&a[e].trim().startsWith("|");)C.push(g(a[e])),e++;let S=`<thead><tr>${d.map(_=>`<th>${J(_)}</th>`).join("")}</tr></thead>`,I=`<tbody>${C.map(_=>`<tr>${_.map(w=>`<td>${J(w)}</td>`).join("")}</tr>`).join("")}</tbody>`;n.push(`<div class="md-table-wrap"><table class="md-table">${S}${I}</table></div>`);continue}let r=o.match(/^#{1,4}\s+(.+)$/);if(r){n.push(`<div class="md-h">${J(r[1])}</div>`),e++;continue}if(/^[-*•]\s+/.test(o)){let g=[];for(;e<a.length&&/^\s*[-*•]\s+/.test(a[e]);)g.push(`<li>${J(a[e].replace(/^\s*[-*•]\s+/,""))}</li>`),e++;n.push(`<ul class="md-list">${g.join("")}</ul>`);continue}if(/^\d+\.\s+/.test(o)){let g=[];for(;e<a.length&&/^\s*\d+\.\s+/.test(a[e]);)g.push(`<li>${J(a[e].replace(/^\s*\d+\.\s+/,""))}</li>`),e++;n.push(`<ol class="md-list">${g.join("")}</ol>`);continue}let p=[];for(;e<a.length&&a[e].trim()&&!a[e].trim().startsWith("```")&&!a[e].trim().startsWith("|")&&!/^#{1,4}\s+/.test(a[e].trim())&&!/^\s*[-*•]\s+/.test(a[e])&&!/^\s*\d+\.\s+/.test(a[e])&&!/^-{3,}$/.test(a[e].trim());)p.push(J(a[e].trim())),e++;p.length>0&&n.push(`<p>${p.join("<br/>")}</p>`)}return n.join("")}function D(t,a=""){if(!t)return a;let n=Date.parse(t);if(Number.isNaN(n)||n<9466848e5)return a;let e=Math.max(0,Math.floor((Date.now()-n)/1e3));return e<10?"刚刚":e<60?`${e}秒前`:e<3600?`${Math.floor(e/60)}分钟前`:e<86400?`${Math.floor(e/3600)}小时前`:`${Math.floor(e/86400)}天前`}function Lt(t){let a=(t||"").trim();if(!a)return"";let n=a.lastIndexOf("/");return n>=0?a.slice(n+1):a}function Gt(t){let a=Number(t?.usage?.input_tokens||0),n=Number(t?.usage?.cache_read_tokens||0);return a+n<=0?null:t?.source==="dsh"&&a>0&&n<=a?Math.min(100,Math.round(n/a*100)):Math.min(100,Math.round(n/(a+n)*100))}function ht(t){return t.role?String(t.role):t.source==="dsh"?`${String(t.adapter_label||"DeepSeek Harness")} ${String(t.id||"").slice(-8)}`:t.source==="cli"?`${String(t.adapter_label||t.adapter||"CLI Agent")} ${String(t.id||"").slice(-8)}`:`子 Agent ${String(t.id||"").slice(0,8)}`}function $t(t){return t?.run_state==="RUN_STATE_RUNNING"||t?.run_state==="RUN_STATE_CANCELLING"}function Tt(t){let a=String(t?.subagent_state||"").trim(),n=String(t?.subagent_state_label||"").trim();return a==="waiting_task"?`<span class="pill pill-warn">${i(n||"等待后台任务")}</span>`:a==="waiting"?`<span class="pill pill-info">${i(n||"等待唤醒")}</span>`:a==="cancelling"||t?.run_state==="RUN_STATE_CANCELLING"?`<span class="pill pill-err">${i(n||"停止中")}</span>`:`<span class="pill pill-ok">${i(n||"运行中")}</span>`}function _t(t){let a=Lt(t.model),n=Tt(t);if(t.source==="dsh"){let l=String(t.adapter_label||"DeepSeek Harness");return[n,`<span class="pill pill-dsh">${i(l)}</span>`,a?`<span class="pill pill-model">${i(a)}</span>`:"",t.reasoning_effort?`<span class="pill pill-reasoning">${i(t.reasoning_effort)}</span>`:""].join("")}if(t.source==="cli"){let l=String(t.adapter_label||t.adapter||"CLI");return[n,`<span class="pill pill-cli">${i(l)}</span>`,a?`<span class="pill pill-model">${i(a)}</span>`:"",t.reasoning_effort?`<span class="pill pill-reasoning">${i(t.reasoning_effort)}</span>`:""].join("")}let e=t.type_name?`AGY · ${t.type_name}`:"AGY";return[n,`<span class="pill pill-info">${i(e)}</span>`,a?`<span class="pill pill-model">${i(a)}</span>`:""].join("")}function yt(t){let a=[`${Number(t.steps_count||0)} 步`],n=Number(t.tool_calls_count||0);n>0&&a.push(`${n} 次工具`);let e=Gt(t);return e!==null&&a.push(`缓存 ${e}%`),a.push(D(t.update_time)||"刚刚启动"),a.join(" · ")}function wt(t){let a=[],n=Array.isArray(t.background_tasks)?t.background_tasks:[];if(n.length>0){let e=n.length>1?`后台任务（${n.length}）`:"后台任务",l=n.slice(0,2).map(o=>String(o?.summary||o?.task_id||"").trim()).filter(Boolean).join("；");l&&a.push(`<div class="card-meta subagent-activity">${e}：${i(l)}</div>`)}if(t.latest_focus)a.push(`<div class="card-meta subagent-activity">当前焦点：${i(t.latest_focus)}</div>`);else if(t.active_tool&&!(n.length>0&&t.active_tool==="run_command")){let e=t.active_tool_summary?` — ${i(t.active_tool_summary)}`:"";a.push(`<div class="card-meta subagent-activity">当前工具：<code>${i(t.active_tool)}</code>${e}</div>`)}return t.prompt_preview&&a.push(`<div class="card-meta subagent-prompt" title="${i(t.prompt_preview)}">任务：${i(t.prompt_preview)}</div>`),a.join("")}function Rt(t){let a=t.kind==="error"?"错误":t.kind==="tool"?"工具":"输出",n=Array.isArray(t.tools)?t.tools.filter(Boolean):[],e=n.length>0?` ⚙ ${n.join(", ")}`:"",l=D(t.time),o=l?` · ${l}`:"";return`[#${t.step??0} ${a}${e}${o}] ${t.text||""}`}function St(t){return{test:"测试",colab:"Colab",ci:"CI",git:"Git",cmd:"命令",error:"错误",subagent:"子 Agent"}[(t||"").toLowerCase()]||t||"任务"}function It(t){return{success:"通过",failure:"失败",pending:"运行中",none:"无检查"}[(t||"").toLowerCase()]||t||"未知"}function f(t,a=!1){let n=document.getElementById("toast");n&&(n.textContent=t,n.classList.toggle("toast-err",a),n.classList.remove("hidden"),ct&&window.clearTimeout(ct),ct=window.setTimeout(()=>n.classList.add("hidden"),3200))}function Ht(){let t=window.sidecar?.conversationId;if(typeof t=="string"&&t.trim())return t.trim();let a=window.__ANTIGRAVITY_SIDECAR_CONFIG__?.conversationId;if(typeof a=="string"&&a.trim())return a.trim();try{let n=new URLSearchParams(window.location.search).get("conversationId");if(n&&n.trim())return n.trim()}catch{}return""}function at(t=!1){let a=Ht();return a?(s.hostSessionId=a,t&&(s.manualSessionPinned=!1),!s.manualSessionPinned&&s.selectedSessionId!==a?(s.selectedSessionId=a,s.selectedRepoPath="",s.lastRevision=null,s.github=null,s.githubRepoLoaded="",!0):!1):!1}async function nt(t,a={}){let e=await(window.sidecar?.fetch?window.sidecar.fetch:(l,o)=>fetch(l,{...o,headers:{"Content-Type":"application/json",...o?.headers||{}}}))(t,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(a)});if(!e.ok)throw new Error(`HTTP ${e.status}: ${await e.text()}`);return e.json()}async function L(t,a={}){return nt("/api/action",{name:t,arguments:a})}async function E(t=!1){if(!s.pollInFlight){at(!1)&&(t=!1),s.pollInFlight=!0;try{let a=await L("poll_local_state",{session_id:s.selectedSessionId||null,repo_path:s.selectedRepoPath||null,tail_mb:s.tailMb,last_revision:t?null:s.lastRevision,force:t});a&&!a.unchanged&&Mt(a)}catch(a){console.error("poll_local_state failed:",a)}finally{s.pollInFlight=!1}}}async function Q(t=!1){let a=s.selectedRepoPath||s.snapshot?.active_repo_path||"";if(a&&!(s.githubLoading&&!t)){s.githubLoading=!0,s.activeTab==="github"&&k();try{let n=await L("get_github_data",{repo_path:a,force:t});n&&(s.github=n,s.githubRepoLoaded=a)}catch(n){s.github={ok:!1,errors:[String(n?.message||n)],prs:[],issues:[],runs:[]}}finally{s.githubLoading=!1,st(),k()}}}function Mt(t,a="poll"){if(typeof t.ui_hash=="number"&&t.ui_hash>0){if(dt===null)dt=t.ui_hash;else if(t.ui_hash!==dt){window.location.reload();return}}let n=performance.now(),e=s.selectedRepoPath;s.snapshot=t,typeof t.revision=="number"&&(s.lastRevision=t.revision),!s.selectedSessionId&&t.active_session_id&&(s.selectedSessionId=t.active_session_id),!s.selectedRepoPath&&t.active_repo_path&&(s.selectedRepoPath=t.active_repo_path);let l=s.selectedRepoPath||t.active_repo_path||"";t.github_cached&&l&&t.github_cached.repo_path===l&&(s.github=t.github_cached,s.githubRepoLoaded=l);let o=t.colab_live?.cli_options?.gpu_candidates||[];!s.colabGpu&&o.length>0&&(s.colabGpu=o.includes("A100")?"A100":o[0],s.colabSessionDirty||(s.colabSessionName=`colab-${s.colabGpu.toLowerCase()}`));let r=t.colab_poller;if(r?.status==="running"&&(r.gpu&&(s.colabGpu=r.gpu),r.session_name&&!s.colabSessionDirty&&(s.colabSessionName=r.session_name),s.colabHighMem=!!r.high_mem),Bt(),V(),st(),k(),!mt){mt=!0;let p=performance.now(),g=Math.round(gt-vt),d=tt?Math.round(tt-gt):0,C=tt?Math.max(0,Math.round(n-tt)):0,S=Math.round(p-n),I=Math.round(p-vt),_=document.getElementById("perf-readout");_&&(_.textContent=`首屏 ${I}ms (JS ${g} · 握手 ${d} · 数据 ${C} · 渲染 ${S})`),L("report_perf",{total_ms:I,js_ms:g,connect_ms:d,data_ms:C,render_ms:S,source:a}).catch(()=>{})}l&&l!==s.githubRepoLoaded&&(!e||l!==e)&&Q(!1)}async function Nt(t){if(!t)return;let a=window.sidecar;if(!a?.ui?.toggleAuxPane){f("当前视图不支持在侧边栏打开文件",!0);return}let n=t.startsWith("file://")?t:`file://${t}`;a.ui.toggleAuxPane({tabType:"fileView",uri:n}),f(`已打开 ${t.split("/").pop()}`)}async function At(t){t&&window.open(t,"_blank","noopener,noreferrer")}function Bt(){let t=s.snapshot;if(!t)return;let a=document.getElementById("sel-session");if(a){let e=s.selectedSessionId||t.active_session_id||"",l=[...t.sessions||[]];e&&!l.some(r=>r.id===e)&&l.unshift({id:e,title:t.session_meta?.title||`会话 ${e.slice(0,8)}`,run_state:t.session_meta?.run_state||"RUN_STATE_IDLE"});let o=l.map(r=>{let p=r.run_state==="RUN_STATE_RUNNING"?"● ":"",g=s.hostSessionId&&r.id===s.hostSessionId?"[当前] ":"",d=`${p}${g}${r.title||`会话 ${r.id.slice(0,8)}`}`;return`<option value="${i(r.id)}" ${r.id===e?"selected":""}>${i(d)}</option>`}).join("");a.innerHTML!==o&&(a.innerHTML=o),a.value=e}let n=document.getElementById("sel-repo");if(n){let e=s.selectedRepoPath||t.active_repo_path||"",l=new Set(t.transcript?.inferred_repos||[]),r=(t.repos||[]).map(p=>{let g=l.has(p.path)?"★ ":"",d=p.branch?` (${p.branch})`:"";return`<option value="${i(p.path)}" ${p.path===e?"selected":""}>${i(g+p.name+d)}</option>`}).join("")||'<option value="">未发现 Git 仓库</option>';n.innerHTML!==r&&(n.innerHTML=r),n.value=e}}function V(){let t=s.snapshot;if(!t)return;let n=(t.session_meta?.run_state||"RUN_STATE_IDLE")==="RUN_STATE_RUNNING",e=document.getElementById("live-dot"),l=document.getElementById("run-badge");e&&(e.className=`dot ${s.paused?"dot-paused":n?"dot-running":"dot-idle"}`),l&&(l.textContent=s.paused?"已暂停":n?"运行中":"空闲",l.className=`pill ${s.paused?"pill-warn":n?"pill-ok":"pill-muted"}`);let o=document.getElementById("btn-update"),r=t.plugin_update;if(o){let v=!!(r?.update_available&&r?.latest_tag);if(o.classList.toggle("hidden",!v),v){let P=s.pluginUpdating||!!r.updating;o.disabled=P,o.textContent=P?"更新中...":`↑ ${r.latest_tag}`,o.title=`发现新版本 ${r.latest_tag}（当前 v${r.current_version||"?"}），点击一键更新并重启面板`}}let p=document.getElementById("btn-pause");p&&(p.textContent=s.paused?"▶":"⏸");let g=document.getElementById("btn-unread"),d=document.getElementById("unread-count"),C=t.counts?.unread_timeline||0;d&&(d.textContent=String(C)),g&&g.classList.toggle("btn-active",s.unreadOnly);let S=document.getElementById("focus-strip"),I=document.getElementById("focus-text"),_=document.getElementById("btn-toggle-steps"),w=document.getElementById("steps-list"),h=t.transcript?.focus||"",b=t.transcript?.steps||[];if(S&&I&&_&&w)if(h||b.length>0)if(S.classList.remove("hidden"),I.textContent=h||`已完成 ${b.filter(v=>v.status==="done").length}/${b.length} 个步骤`,b.length>0){_.classList.remove("hidden");let v=b.filter(P=>P.status==="done").length;_.textContent=`步骤 ${v}/${b.length} ${s.stepsExpanded?"▴":"▾"}`,w.classList.toggle("hidden",!s.stepsExpanded),s.stepsExpanded&&(w.innerHTML=b.map(P=>`<div class="step-row"><span>${P.status==="done"?"✓":P.status==="in_progress"?"●":P.status==="failed"?"✗":"○"}</span><span>${i(P.title)}</span></div>`).join(""))}else _.classList.add("hidden"),w.classList.add("hidden");else S.classList.add("hidden");let c=document.getElementById("watermark-bar"),u=document.getElementById("watermark-text");c&&u&&(t.watermark?(c.classList.remove("hidden"),u.textContent=`已审阅至步骤 #${t.watermark.last_reviewed_step}（${D(t.watermark.last_reviewed_at)}）`):c.classList.add("hidden"))}function st(){let t=s.snapshot;if(!t)return;let a=t.counts||{},n=s.github?.summary||{},e=n.failing_prs||0,l=n.failing_runs||0,o=a.live_colab_sessions||0,r=a.occupied_colab_sessions??(t.colab_live?.active_sessions||[]).filter(u=>Z(u)).length,p=a.held_local_gpus||0,g=a.leased_local_gpus||0,d=a.pending_rehold_local_gpus||0,S=p+g+d+o,I=t.colab_poller?.status==="running"?1:0,_=(a.running_tasks||0)+I,w=a.running_subagents||0,h=_+w,b=e+l+h+o,c=(u,v,P)=>{let T=document.getElementById(u);T&&(T.textContent=String(v),T.className=`tab-badge ${v>0&&P==="err"?"has-err":v>0&&P==="warn"?"has-warn":v>0&&P==="ok"?"has-ok":""}`)};c("badge-attention",b,e+l>0?"err":h+o>0?"warn":void 0),c("badge-github",(n.open_prs||0)+(n.open_issues||0),e>0||l>0?"err":n.pending_prs>0?"warn":void 0),c("badge-activity",h,h>0?"warn":void 0),c("badge-diff",a.dirty_files||0),c("badge-colab",S,r>0||g>0||I>0?"warn":S>0?"ok":void 0),document.querySelectorAll("#tab-bar .tab").forEach(u=>{u.classList.toggle("active",u.dataset.tab===s.activeTab)})}function k(){let t=document.getElementById("content");if(!t)return;if(!s.snapshot){t.innerHTML='<div class="empty-state">正在加载会话状态...</div>';return}let a=document.activeElement,n=a?.id||"",e=n==="colab-session-input"?a?.selectionStart:null,l=n==="colab-session-input"?a?.selectionEnd:null,o="";switch(s.activeTab){case"attention":o=Ut();break;case"github":o=Ot();break;case"activity":o=Kt();break;case"diff":o=Ft();break;case"colab":o=Vt();break}if(t.innerHTML=o,n==="colab-session-input"){let r=document.getElementById("colab-session-input");if(r&&(r.focus(),e!==null&&l!==null))try{r.setSelectionRange(e,l)}catch{}}}function Ut(){let t=s.snapshot,a=t.counts||{},n=s.github?.summary||{},e=t.session_meta?.title||t.active_session_id?.slice(0,8)||"当前会话",l=t.session_meta?.run_state==="RUN_STATE_RUNNING",o=t.transcript?.running_tasks||[],r=(t.subagents||[]).filter(y=>$t(y)),p=t.colab_live?.active_sessions||[],g=t.colab_poller||{status:"idle"},d=g.status==="running",C=o.length+(d?1:0),S=(s.github?.prs||[]).filter(y=>y.state==="OPEN"),I=S.filter(y=>y.ci?.overall==="failure"),_=(s.github?.runs||[]).filter(y=>y.conclusion==="failure"&&!y.superseded).slice(0,3),w=I.length+_.length,b=[`
     <div class="kpi-grid">
       <button class="kpi" data-action="goto-tab" data-tab="github" data-gh-section="prs">
-        <div class="kpi-val" style="color:${w.length>0?"var(--err-fg)":"var(--info-fg)"}">${i.open_prs??"–"} / ${i.open_issues??"–"}</div>
+        <div class="kpi-val" style="color:${I.length>0?"var(--err-fg)":"var(--info-fg)"}">${n.open_prs??"–"} / ${n.open_issues??"–"}</div>
         <div class="kpi-lbl">PR / Issue</div>
       </button>
       <button class="kpi" data-action="goto-tab" data-tab="github" data-gh-section="runs">
-        <div class="kpi-val" style="color:${y>0?"var(--err-fg)":"var(--ok-fg)"}">${y}</div>
+        <div class="kpi-val" style="color:${w>0?"var(--err-fg)":"var(--ok-fg)"}">${w}</div>
         <div class="kpi-lbl">CI 失败项</div>
       </button>
       <button class="kpi" data-action="goto-tab" data-tab="activity">
-        <div class="kpi-val" style="color:${k+p.length>0?"var(--warn-fg)":"var(--fg-1)"}">${k} / ${p.length}</div>
+        <div class="kpi-val" style="color:${C+r.length>0?"var(--warn-fg)":"var(--fg-1)"}">${C} / ${r.length}</div>
         <div class="kpi-lbl">运行任务 / 子Agent</div>
       </button>
       <button class="kpi" data-action="goto-tab" data-tab="diff">
@@ -132,12 +133,12 @@
         <div class="kpi-lbl">未提交变更</div>
       </button>
     </div>
-  `],c=t.transcript?.latest_agent_message||"",u=t.transcript?.latest_agent_message_time||t.session_meta?.update_time||"",v=t.transcript?.steps||[],T=v.filter(S=>S.status==="done").length,L=v.length>0?Math.round(T/v.length*100):0,R=s.expandedIds.has("latest-agent-msg"),M=c.length>260||c.split(`
+  `],c=t.transcript?.latest_agent_message||"",u=t.transcript?.latest_agent_message_time||t.session_meta?.update_time||"",v=t.transcript?.steps||[],P=v.filter(y=>y.status==="done").length,T=v.length>0?Math.round(P/v.length*100):0,R=s.expandedIds.has("latest-agent-msg"),M=c.length>260||c.split(`
 `).length>6,N=v.length>0?`
         <div class="progress-bar-wrap">
-          <div class="progress-track"><div class="progress-fill" style="width:${L}%"></div></div>
+          <div class="progress-track"><div class="progress-fill" style="width:${T}%"></div></div>
           <div class="progress-steps">
-            ${v.map(S=>{let E=S.status==="done"?"step-done":S.status==="in_progress"?"step-active":S.status==="failed"?"step-failed":"",x=S.status==="done"?"✓":S.status==="in_progress"?"●":S.status==="failed"?"✗":"○";return`<div class="progress-step ${E}"><span class="progress-step-icon">${x}</span><span>${n(S.title)}</span></div>`}).join("")}
+            ${v.map(y=>{let G=y.status==="done"?"step-done":y.status==="in_progress"?"step-active":y.status==="failed"?"step-failed":"",x=y.status==="done"?"✓":y.status==="in_progress"?"●":y.status==="failed"?"✗":"○";return`<div class="progress-step ${G}"><span class="progress-step-icon">${x}</span><span>${i(y.title)}</span></div>`}).join("")}
           </div>
         </div>
       `:"",A=c?`
@@ -152,10 +153,10 @@
     <div class="card card-info">
       <div class="card-top">
         <div class="card-title-wrap">
-          <div class="card-title">${n(e)}</div>
+          <div class="card-title">${i(e)}</div>
           <div class="card-meta">
             <span class="pill ${l?"pill-ok":"pill-muted"}">${l?"运行中":"空闲"}</span>
-            ${v.length>0?`<span class="pill pill-info">步骤 ${T}/${v.length}</span>`:""}
+            ${v.length>0?`<span class="pill pill-info">步骤 ${P}/${v.length}</span>`:""}
             ${u?`<span>最近更新 ${D(u)}</span>`:""}
           </div>
         </div>
@@ -163,17 +164,17 @@
       ${N}
       ${A}
     </div>
-  `);let K=(t.local_gpu?.visible_gpus||[]).filter(S=>S.is_held||S.is_leased||S.is_pending_rehold||S.status==="pending_rehold");if(K.length>0||r.length>0){let S=t.colab_keepalive||{},E=S.sessions||{},x=K.map(h=>{let F=Number(h.index),j=h.holder||{},q=s.localGpuReleasingIndices.has(F)||s.localGpuReleasingAll;if(h.is_pending_rehold||h.status==="pending_rehold"){let O=h.pending_rehold||{},z=String(O.label||"").trim(),V=[`${U(h.memory_used_mib)} / ${U(h.memory_total_mib)} GB`,h.external_app_count>0?`${h.external_app_count} 个本用户进程`:""].filter(Boolean).join(" · ");return`
+  `);let K=(t.local_gpu?.visible_gpus||[]).filter(y=>y.is_held||y.is_leased||y.is_pending_rehold||y.status==="pending_rehold");if(K.length>0||p.length>0){let y=t.colab_keepalive||{},G=y.sessions||{},x=K.map($=>{let F=Number($.index),j=$.holder||{},q=s.localGpuReleasingIndices.has(F)||s.localGpuReleasingAll;if($.is_pending_rehold||$.status==="pending_rehold"){let O=$.pending_rehold||{},z=String(O.label||"").trim(),Y=[`${U($.memory_used_mib)} / ${U($.memory_total_mib)} GB`,$.external_app_count>0?`${$.external_app_count} 个本用户进程`:""].filter(Boolean).join(" · ");return`
       <div class="card card-info">
         <div class="card-top">
           <div class="card-title-wrap">
-            <div class="card-title">本地 GPU ${F} · ${n(h.name)}</div>
+            <div class="card-title">本地 GPU ${F} · ${i($.name)}</div>
             <div class="card-meta">
               <span class="pill pill-info">等待回占中</span>
               <span>等待本用户进程释放显存后自动回占...</span>
             </div>
-            ${z?`<div class="gpu-lease-label" title="${n(z)}">${n(z)}</div>`:""}
-            ${V?`<div class="card-meta"><span>${n(V)}</span></div>`:""}
+            ${z?`<div class="gpu-lease-label" title="${i(z)}">${i(z)}</div>`:""}
+            ${Y?`<div class="card-meta"><span>${i(Y)}</span></div>`:""}
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
@@ -181,21 +182,21 @@
           </div>
         </div>
       </div>
-    `}if(h.is_leased){let O=h.lease||j,z=String(O.lease_id||j.leased_to||""),V=String(O.label||j.label||"").trim(),pt=O.owner_pid??j.owner_pid,ut=String(O.acquired_at||j.acquired_at||j.leased_at||""),Pt=!!(O.rehold_on_release??j.rehold_on_release),bt=[pt?`PID ${pt}`:"",ut?`已借用 ${st(ut)}`:"",`${U(h.memory_used_mib)} / ${U(h.memory_total_mib)} GB`].filter(Boolean).join(" · ");return`
+    `}if($.is_leased){let O=$.lease||j,z=String(O.lease_id||j.leased_to||""),Y=String(O.label||j.label||"").trim(),pt=O.owner_pid??j.owner_pid,ut=String(O.acquired_at||j.acquired_at||j.leased_at||""),Pt=!!(O.rehold_on_release??j.rehold_on_release),bt=[pt?`PID ${pt}`:"",ut?`已借用 ${et(ut)}`:"",`${U($.memory_used_mib)} / ${U($.memory_total_mib)} GB`].filter(Boolean).join(" · ");return`
       <div class="card card-warn card-leased">
         <div class="card-top">
           <div class="card-title-wrap">
-            <div class="card-title">本地 GPU ${F} · ${n(h.name)}</div>
+            <div class="card-title">本地 GPU ${F} · ${i($.name)}</div>
             <div class="card-meta">
               <span class="pill pill-warn">任务借用中</span>
               ${Pt?'<span class="pill pill-info">完成后自动回占</span>':""}
             </div>
-            ${V?`<div class="gpu-lease-label" title="${n(V)}">${n(V)}</div>`:z?`<div class="gpu-lease-label" title="${n(z)}">租约 ${n(z)}</div>`:""}
-            ${bt?`<div class="card-meta"><span>${n(bt)}</span></div>`:""}
+            ${Y?`<div class="gpu-lease-label" title="${i(Y)}">${i(Y)}</div>`:z?`<div class="gpu-lease-label" title="${i(z)}">租约 ${i(z)}</div>`:""}
+            ${bt?`<div class="card-meta"><span>${i(bt)}</span></div>`:""}
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
-            ${z?`<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${n(z)}" data-gpu-index="${F}" ${q?"disabled":""}>${q?"归还中...":"归还占位"}</button>`:""}
+            ${z?`<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${i(z)}" data-gpu-index="${F}" ${q?"disabled":""}>${q?"归还中...":"归还占位"}</button>`:""}
           </div>
         </div>
       </div>
@@ -203,11 +204,11 @@
       <div class="card card-ok">
         <div class="card-top">
           <div class="card-title-wrap">
-            <div class="card-title">本地 GPU ${F} · ${n(h.name)}</div>
+            <div class="card-title">本地 GPU ${F} · ${i($.name)}</div>
             <div class="card-meta">
               <span class="pill pill-ok">已占用</span>
-              <span>已占位 ${U(j.mib??h.memory_used_mib)} GB · ${h.utilization_gpu??0}% 算力</span>
-              ${j.started_at?`<span>已保持 ${st(j.started_at)}</span>`:""}
+              <span>已占位 ${U(j.mib??$.memory_used_mib)} GB · ${$.utilization_gpu??0}% 算力</span>
+              ${j.started_at?`<span>已保持 ${et(j.started_at)}</span>`:""}
             </div>
           </div>
           <div class="card-actions">
@@ -216,31 +217,31 @@
           </div>
         </div>
       </div>
-    `}),W=t.colab_live?.cli_options?.gpu_sm_map,m=r.map(h=>{let F=s.colabStoppingSessions.has(h.name),j=E[h.name];return`
-      <div class="card ${X(h)?"card-warn card-leased":j?.last_status==="error"?"card-err":"card-ok"}">
+    `}),W=t.colab_live?.cli_options?.gpu_sm_map,m=p.map($=>{let F=s.colabStoppingSessions.has($.name),j=G[$.name];return`
+      <div class="card ${Z($)?"card-warn card-leased":j?.last_status==="error"?"card-err":"card-ok"}">
         <div class="card-top">
           <div class="card-title-wrap">
-            <div class="card-title">Colab 实例：${n(h.name)}</div>
+            <div class="card-title">Colab 实例：${i($.name)}</div>
             <div class="card-meta">
-              ${kt(h)}
-              ${h.accelerator?`<span class="pill pill-info">${n(Q(h.accelerator,W,h.accelerator_sm))}</span>`:""}
-              ${h.machine_shape==="HIGH_MEM"?'<span class="pill pill-muted">大内存</span>':""}
-              ${S.enabled?xt(j):""}
-              ${h.created_at?`<span>${D(h.created_at)}</span>`:""}
+              ${kt($)}
+              ${$.accelerator?`<span class="pill pill-info">${i(X($.accelerator,W,$.accelerator_sm))}</span>`:""}
+              ${$.machine_shape==="HIGH_MEM"?'<span class="pill pill-muted">大内存</span>':""}
+              ${y.enabled?xt(j):""}
+              ${$.created_at?`<span>${D($.created_at)}</span>`:""}
             </div>
-            ${Ct(h)}
+            ${Ct($)}
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
-            <button class="btn btn-sm btn-danger-soft" data-action="colab-stop" data-session="${n(h.name)}" ${F?"disabled":""}>${F?"停止中...":"停止实例"}</button>
+            <button class="btn btn-sm btn-danger-soft" data-action="colab-stop" data-session="${i($.name)}" ${F?"disabled":""}>${F?"停止中...":"停止实例"}</button>
           </div>
         </div>
       </div>
-    `}),B=K.length+r.length;b.push(`<div class="section-head"><span class="section-title">已管理 GPU（${B}）</span></div><div class="card-list">${[...x,...m].join("")}</div>`)}if(p.length>0||o.length>0||d){let E=[d?`
+    `}),B=K.length+p.length;b.push(`<div class="section-head"><span class="section-title">已管理 GPU（${B}）</span></div><div class="card-list">${[...x,...m].join("")}</div>`)}if(r.length>0||o.length>0||d){let G=[d?`
         <div class="card card-warn">
           <div class="card-top">
             <div class="card-title-wrap">
-              <div class="card-title">Colab GPU 轮询申请：${n(Q(g.gpu,t.colab_live?.cli_options?.gpu_sm_map))}（${n(g.session_name)}）</div>
+              <div class="card-title">Colab GPU 轮询申请：${i(X(g.gpu,t.colab_live?.cli_options?.gpu_sm_map))}（${i(g.session_name)}）</div>
               <div class="card-meta">
                 <span class="pill pill-warn">每 ${g.interval_sec||60}s 轮询中</span>
                 <span>第 ${g.attempt||0} 次尝试</span>
@@ -253,18 +254,18 @@
             </div>
           </div>
         </div>
-      `:"",...p.map(x=>`
+      `:"",...r.map(x=>`
         <div class="card ${x.source==="dsh"?"card-dsh":x.source==="cli"?"card-cli":"card-info"}">
           <div class="card-top">
             <div class="card-title-wrap">
-              <div class="card-title">${n(ht(x))}</div>
+              <div class="card-title">${i(ht(x))}</div>
               <div class="card-meta">
                 ${_t(x)}
-                <span>${n(yt(x))}</span>
+                <span>${i(yt(x))}</span>
               </div>
             </div>
             <div class="card-actions">
-              <button class="btn btn-sm" data-action="goto-tab" data-tab="activity" data-inspect-subagent="${n(x.id)}">详情 →</button>
+              <button class="btn btn-sm" data-action="goto-tab" data-tab="activity" data-inspect-subagent="${i(x.id)}">详情 →</button>
             </div>
           </div>
           ${wt(x)}
@@ -273,11 +274,11 @@
         <div class="card card-warn">
           <div class="card-top">
             <div class="card-title-wrap">
-              <div class="card-title">${n(x.summary)}</div>
+              <div class="card-title">${i(x.summary)}</div>
               <div class="card-meta">
                 <span class="pill pill-warn">运行中</span>
-                <span class="pill pill-muted">${n(St(x.category))}</span>
-                <span>${n(e)} · ${D(x.updated_at)}</span>
+                <span class="pill pill-muted">${i(St(x.category))}</span>
+                <span>${i(e)} · ${D(x.updated_at)}</span>
               </div>
             </div>
             <div class="card-actions">
@@ -285,60 +286,60 @@
             </div>
           </div>
         </div>
-      `)].join("");b.push(`<div class="section-head"><span class="section-title">正在进行</span></div><div class="card-list">${E}</div>`)}if(I.length>0||_.length>0){let S=[...I.slice(0,4).map(E=>{let x=E.ci||{overall:"none",failed:0,passed:0,pending:0,total:0,checks:[]},W=x.overall==="failure"?"err":x.overall==="pending"?"warn":x.overall==="success"?"ok":"info",m=(x.checks||[]).filter(B=>B.bucket==="failed").map(B=>B.name).join(", ");return`
+      `)].join("");b.push(`<div class="section-head"><span class="section-title">正在进行</span></div><div class="card-list">${G}</div>`)}if(S.length>0||_.length>0){let y=[...S.slice(0,4).map(G=>{let x=G.ci||{overall:"none",failed:0,passed:0,pending:0,total:0,checks:[]},W=x.overall==="failure"?"err":x.overall==="pending"?"warn":x.overall==="success"?"ok":"info",m=(x.checks||[]).filter(B=>B.bucket==="failed").map(B=>B.name).join(", ");return`
           <div class="card card-${W}">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">PR #${E.number}: ${n(E.title)}</div>
+                <div class="card-title">PR #${G.number}: ${i(G.title)}</div>
                 <div class="card-meta">
-                  <span class="pill pill-${W==="info"?"muted":W}">CI ${n(It(x.overall))} (${x.passed}✓ ${x.failed}✗ ${x.pending}◷)</span>
-                  ${E.is_current_branch?'<span class="pill pill-info">当前分支</span>':""}
-                  <span>${n(E.head_branch)}</span>
+                  <span class="pill pill-${W==="info"?"muted":W}">CI ${i(It(x.overall))} (${x.passed}✓ ${x.failed}✗ ${x.pending}◷)</span>
+                  ${G.is_current_branch?'<span class="pill pill-info">当前分支</span>':""}
+                  <span>${i(G.head_branch)}</span>
                 </div>
               </div>
               <div class="card-actions">
                 <button class="btn btn-sm" data-action="goto-tab" data-tab="github" data-gh-section="prs">查看 PR →</button>
-                <button class="btn btn-sm" data-action="open-url" data-url="${n(E.url)}" title="在 GitHub 打开">↗</button>
+                <button class="btn btn-sm" data-action="open-url" data-url="${i(G.url)}" title="在 GitHub 打开">↗</button>
               </div>
             </div>
-            ${m?`<div class="card-meta" style="color:var(--err-fg)">失败检查：${n(m)}</div>`:""}
+            ${m?`<div class="card-meta" style="color:var(--err-fg)">失败检查：${i(m)}</div>`:""}
           </div>
-        `}),..._.map(E=>`
+        `}),..._.map(G=>`
           <div class="card card-err">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">${n(E.workflow)}: ${n(E.title)}</div>
+                <div class="card-title">${i(G.workflow)}: ${i(G.title)}</div>
                 <div class="card-meta">
                   <span class="pill pill-err">CI 失败</span>
-                  ${E.pr_number?`<span class="pill pill-info">PR #${E.pr_number}</span>`:""}
-                  <span>${n(s.github?.repo_slug||"")} · ${n(E.branch)} · ${D(E.updated_at)}</span>
+                  ${G.pr_number?`<span class="pill pill-info">PR #${G.pr_number}</span>`:""}
+                  <span>${i(s.github?.repo_slug||"")} · ${i(G.branch)} · ${D(G.updated_at)}</span>
                 </div>
               </div>
               <div class="card-actions">
                 <button class="btn btn-sm" data-action="goto-tab" data-tab="github" data-gh-section="runs">查看 CI →</button>
-                <button class="btn btn-sm" data-action="open-url" data-url="${n(E.url)}" title="在 GitHub 打开">↗</button>
+                <button class="btn btn-sm" data-action="open-url" data-url="${i(G.url)}" title="在 GitHub 打开">↗</button>
               </div>
             </div>
           </div>
-        `)].join("");b.push(`<div class="section-head"><span class="section-title">远端 PR 与 CI 状态</span><button class="btn-link" data-action="goto-tab" data-tab="github" data-gh-section="issues">查看 ${i.open_issues??0} 个 Issue →</button></div><div class="card-list">${S}</div>`)}let H=t.git;if(H?.ok&&H.dirty_count>0){let S=(H.recent_commits||[])[0];b.push(`
+        `)].join("");b.push(`<div class="section-head"><span class="section-title">远端 PR 与 CI 状态</span><button class="btn-link" data-action="goto-tab" data-tab="github" data-gh-section="issues">查看 ${n.open_issues??0} 个 Issue →</button></div><div class="card-list">${y}</div>`)}let H=t.git;if(H?.ok&&H.dirty_count>0){let y=(H.recent_commits||[])[0];b.push(`
       <div class="section-head"><span class="section-title">工作区代码变更</span></div>
       <div class="card">
         <div class="card-top">
           <div class="card-title-wrap">
-            <div class="card-title">${n(H.repo_name)} <span class="pill pill-info">${n(H.branch)}</span></div>
+            <div class="card-title">${i(H.repo_name)} <span class="pill pill-info">${i(H.branch)}</span></div>
             <div class="card-meta">
               <span>${H.dirty_count} 个未提交文件</span>
               <span style="color:var(--ok-fg)">+${H.total_additions}</span>
               <span style="color:var(--err-fg)">-${H.total_deletions}</span>
             </div>
-            ${S?`<div class="card-meta">最新提交：<code>${n(S.hash)}</code> ${n(S.subject)}</div>`:""}
+            ${y?`<div class="card-meta">最新提交：<code>${i(y.hash)}</code> ${i(y.subject)}</div>`:""}
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-action="goto-tab" data-tab="diff">查看 Diff →</button>
           </div>
         </div>
       </div>
-    `)}return b.join("")}var jt=new Set(["success","cancelled","canceled","skipped","neutral","stale"]);function Dt(t){return t.superseded?!1:t.status!=="completed"?!0:!jt.has((t.conclusion||"").toLowerCase())}function Ot(){let t=s.github,a=t?.repo_slug||s.snapshot?.git?.remote_slug||"",i=t?.prs||[],e=t?.issues||[],l=t?.runs||[],o=i.filter(b=>(b.state||"").toUpperCase()==="OPEN"),p=e.filter(b=>(b.state||"OPEN").toUpperCase()==="OPEN"),r=l.filter(Dt),g=s.ghShowAll?i:o,d=s.ghShowAll?e:p,k=s.ghShowAll?l:r,I=i.length-o.length+(e.length-p.length)+(l.length-r.length),w=`
+    `)}return b.join("")}var jt=new Set(["success","cancelled","canceled","skipped","neutral","stale"]);function Dt(t){return t.superseded?!1:t.status!=="completed"?!0:!jt.has((t.conclusion||"").toLowerCase())}function Ot(){let t=s.github,a=t?.repo_slug||s.snapshot?.git?.remote_slug||"",n=t?.prs||[],e=t?.issues||[],l=t?.runs||[],o=n.filter(b=>(b.state||"").toUpperCase()==="OPEN"),r=e.filter(b=>(b.state||"OPEN").toUpperCase()==="OPEN"),p=l.filter(Dt),g=s.ghShowAll?n:o,d=s.ghShowAll?e:r,C=s.ghShowAll?l:p,S=n.length-o.length+(e.length-r.length)+(l.length-p.length),I=`
     <div class="section-head">
       <div class="filter-bar">
         <button class="chip-filter ${s.ghSection==="prs"?"active":""}" data-action="gh-section" data-section="prs">
@@ -348,12 +349,12 @@
           Issue（${d.length}）
         </button>
         <button class="chip-filter ${s.ghSection==="runs"?"active":""}" data-action="gh-section" data-section="runs">
-          CI 记录（${k.length}）
+          CI 记录（${C.length}）
         </button>
       </div>
       <div class="card-actions">
         <button class="btn btn-sm ${s.ghShowAll?"btn-active":""}" data-action="gh-toggle-all" title="默认隐藏 merged / closed / success / cancelled 等已结束项，点击切换显示全部">
-          ${s.ghShowAll?"✓ 显示全部":`显示全部${I>0?` (+${I})`:""}`}
+          ${s.ghShowAll?"✓ 显示全部":`显示全部${S>0?` (+${S})`:""}`}
         </button>
         <button class="btn btn-sm" data-action="refresh-gh" ${s.githubLoading?"disabled":""}>
           ${s.githubLoading?"拉取中...":"↻ 刷新"}
@@ -361,88 +362,88 @@
       </div>
     </div>
     <div class="card-meta">
-      <span>远端仓库：<strong>${n(a||"未检测到")}</strong></span>
-      ${t?.branch?`<span>· 当前分支：<code>${n(t.branch)}</code></span>`:""}
+      <span>远端仓库：<strong>${i(a||"未检测到")}</strong></span>
+      ${t?.branch?`<span>· 当前分支：<code>${i(t.branch)}</code></span>`:""}
       ${t?.fetched_at?`<span>· 更新于 ${D(t.fetched_at)}${t.from_cache?"（缓存）":""}</span>`:""}
       ${s.ghShowAll?"":"<span>· 默认隐藏已结束项</span>"}
     </div>
-  `;if(!t&&s.githubLoading||t?.loading)return`${w}<div class="empty-state">正在后台拉取远端 Issue、PR 与 CI 状态，完成后自动刷新...</div>`;if(!t)return`${w}<div class="empty-state">点击「刷新」拉取远端仓库的 Issue、PR 与 CI 检查状态。</div>`;let _=t.errors&&t.errors.length>0?`<div class="banner-warn">${n(t.errors.join(" | "))}</div>`:"";if(s.ghSection==="prs"){let b=i.length-o.length;if(g.length===0)return`${w}${_}<div class="empty-state">${!s.ghShowAll&&b>0?`当前无开启中的 PR（已隐藏 ${b} 个已合并/已关闭 PR）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 PR</button></div>`:"当前仓库暂无 PR 记录。"}</div>`;let c=g.map(u=>{let v=u.ci||{overall:"none",passed:0,failed:0,pending:0,total:0,checks:[]},T=v.overall==="failure"?"err":v.overall==="pending"?"warn":v.overall==="success"?"ok":"muted",L=v.total>0?`CI ${It(v.overall)} (${v.passed}✓ ${v.failed}✗ ${v.pending}◷)`:"无 CI 检查",R=u.state==="OPEN"?u.is_draft?'<span class="pill pill-muted">草稿</span>':'<span class="pill pill-ok">开启中</span>':u.state==="MERGED"?'<span class="pill pill-info">已合并</span>':'<span class="pill pill-muted">已关闭</span>',M=`pr-checks-${u.number}`,N=s.expandedIds.has(M),A=v.overall==="failure",K=N||A,H=!s.ghShowAll&&A&&!N?(v.checks||[]).filter(m=>m.bucket==="failed"||m.bucket==="pending"):v.checks||[],S=(v.checks||[]).length-H.length,E=H.length>0&&K?`<div class="check-list">${H.map(m=>{let B=m.bucket==="failed"?"✗":m.bucket==="pending"?"◷":m.bucket==="passed"?"✓":"–";return`
+  `;if(!t&&s.githubLoading||t?.loading)return`${I}<div class="empty-state">正在后台拉取远端 Issue、PR 与 CI 状态，完成后自动刷新...</div>`;if(!t)return`${I}<div class="empty-state">点击「刷新」拉取远端仓库的 Issue、PR 与 CI 检查状态。</div>`;let _=t.errors&&t.errors.length>0?`<div class="banner-warn">${i(t.errors.join(" | "))}</div>`:"";if(s.ghSection==="prs"){let b=n.length-o.length;if(g.length===0)return`${I}${_}<div class="empty-state">${!s.ghShowAll&&b>0?`当前无开启中的 PR（已隐藏 ${b} 个已合并/已关闭 PR）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 PR</button></div>`:"当前仓库暂无 PR 记录。"}</div>`;let c=g.map(u=>{let v=u.ci||{overall:"none",passed:0,failed:0,pending:0,total:0,checks:[]},P=v.overall==="failure"?"err":v.overall==="pending"?"warn":v.overall==="success"?"ok":"muted",T=v.total>0?`CI ${It(v.overall)} (${v.passed}✓ ${v.failed}✗ ${v.pending}◷)`:"无 CI 检查",R=u.state==="OPEN"?u.is_draft?'<span class="pill pill-muted">草稿</span>':'<span class="pill pill-ok">开启中</span>':u.state==="MERGED"?'<span class="pill pill-info">已合并</span>':'<span class="pill pill-muted">已关闭</span>',M=`pr-checks-${u.number}`,N=s.expandedIds.has(M),A=v.overall==="failure",K=N||A,H=!s.ghShowAll&&A&&!N?(v.checks||[]).filter(m=>m.bucket==="failed"||m.bucket==="pending"):v.checks||[],y=(v.checks||[]).length-H.length,G=H.length>0&&K?`<div class="check-list">${H.map(m=>{let B=m.bucket==="failed"?"✗":m.bucket==="pending"?"◷":m.bucket==="passed"?"✓":"–";return`
                     <div class="check-row">
                       <span class="pill ${m.bucket==="failed"?"pill-err":m.bucket==="pending"?"pill-warn":m.bucket==="passed"?"pill-ok":"pill-muted"}">${B}</span>
-                      <span class="check-name" title="${n(m.workflow?`${m.workflow} / ${m.name}`:m.name)}">${n(m.name)}</span>
-                      <span style="color:var(--fg-3);font-size:10.5px">${n(m.status)}</span>
-                      ${m.url?`<button class="btn-link" data-action="open-url" data-url="${n(m.url)}">日志 ↗</button>`:""}
+                      <span class="check-name" title="${i(m.workflow?`${m.workflow} / ${m.name}`:m.name)}">${i(m.name)}</span>
+                      <span style="color:var(--fg-3);font-size:10.5px">${i(m.status)}</span>
+                      ${m.url?`<button class="btn-link" data-action="open-url" data-url="${i(m.url)}">日志 ↗</button>`:""}
                     </div>
                   `}).join("")}</div>`:"",x=(u.state||"").toUpperCase()==="OPEN";return`
-          <div class="card card-${x?T==="muted"?"info":T:"info"}">
+          <div class="card card-${x?P==="muted"?"info":P:"info"}">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">#${u.number} ${n(u.title)}</div>
+                <div class="card-title">#${u.number} ${i(u.title)}</div>
                 <div class="card-meta">
                   ${R}
                   ${u.is_current_branch?'<span class="pill pill-info">当前分支</span>':""}
-                  ${x?`<span class="pill pill-${T}">${n(L)}</span>`:""}
+                  ${x?`<span class="pill pill-${P}">${i(T)}</span>`:""}
                   <span>+${u.additions}/-${u.deletions}</span>
-                  <span>@${n(u.author)} · ${D(u.updated_at)}</span>
+                  <span>@${i(u.author)} · ${D(u.updated_at)}</span>
                 </div>
                 <div class="card-meta">
-                  <code>${n(u.head_branch)}</code> → <code>${n(u.base_branch)}</code>
-                  ${u.review_decision?`<span class="label-tag">${n(u.review_decision)}</span>`:""}
-                  ${(u.labels||[]).map(m=>`<span class="label-tag">${n(m)}</span>`).join("")}
+                  <code>${i(u.head_branch)}</code> → <code>${i(u.base_branch)}</code>
+                  ${u.review_decision?`<span class="label-tag">${i(u.review_decision)}</span>`:""}
+                  ${(u.labels||[]).map(m=>`<span class="label-tag">${i(m)}</span>`).join("")}
                 </div>
               </div>
               <div class="card-actions">
-                <button class="btn btn-sm" data-action="open-url" data-url="${n(u.url)}" title="在 GitHub 打开 PR">↗</button>
+                <button class="btn btn-sm" data-action="open-url" data-url="${i(u.url)}" title="在 GitHub 打开 PR">↗</button>
               </div>
             </div>
-            ${x&&v.checks&&v.checks.length>0&&(!A||S>0||N)?`<div><button class="btn-link" data-action="toggle-expand" data-id="${n(M)}">${N?"收起检查项 ▴":A&&S>0?`展开全部 ${v.checks.length} 项检查（已隐藏 ${S} 项通过/跳过）▾`:`展开 ${v.checks.length} 项 CI 检查 ▾`}</button></div>`:""}
-            ${x?E:""}
+            ${x&&v.checks&&v.checks.length>0&&(!A||y>0||N)?`<div><button class="btn-link" data-action="toggle-expand" data-id="${i(M)}">${N?"收起检查项 ▴":A&&y>0?`展开全部 ${v.checks.length} 项检查（已隐藏 ${y} 项通过/跳过）▾`:`展开 ${v.checks.length} 项 CI 检查 ▾`}</button></div>`:""}
+            ${x?G:""}
           </div>
-        `}).join("");return`${w}${_}<div class="card-list">${c}</div>`}if(s.ghSection==="issues"){let b=e.length-p.length;if(d.length===0)return`${w}${_}<div class="empty-state">${!s.ghShowAll&&b>0?`${n(a)} 当前无开启中的 Issue（已隐藏 ${b} 个已关闭 Issue）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 Issue</button></div>`:`${n(a)} 暂无开启中的 Issue。`}</div>`;let c=d.map(u=>{let v=(u.state||"OPEN").toUpperCase()==="OPEN";return`
+        `}).join("");return`${I}${_}<div class="card-list">${c}</div>`}if(s.ghSection==="issues"){let b=e.length-r.length;if(d.length===0)return`${I}${_}<div class="empty-state">${!s.ghShowAll&&b>0?`${i(a)} 当前无开启中的 Issue（已隐藏 ${b} 个已关闭 Issue）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 Issue</button></div>`:`${i(a)} 暂无开启中的 Issue。`}</div>`;let c=d.map(u=>{let v=(u.state||"OPEN").toUpperCase()==="OPEN";return`
           <div class="card">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">#${u.number} ${n(u.title)}</div>
+                <div class="card-title">#${u.number} ${i(u.title)}</div>
                 <div class="card-meta">
                   <span class="pill ${v?"pill-ok":"pill-muted"}">${v?"开启中":"已关闭"}</span>
-                  <span>@${n(u.author)} · ${u.comments_count} 条评论 · ${D(u.updated_at)}</span>
-                  ${(u.labels||[]).map(T=>`<span class="label-tag">${n(T)}</span>`).join("")}
+                  <span>@${i(u.author)} · ${u.comments_count} 条评论 · ${D(u.updated_at)}</span>
+                  ${(u.labels||[]).map(P=>`<span class="label-tag">${i(P)}</span>`).join("")}
                 </div>
               </div>
               <div class="card-actions">
-                <button class="btn btn-sm" data-action="open-url" data-url="${n(u.url)}" title="在 GitHub 打开 Issue">↗</button>
+                <button class="btn btn-sm" data-action="open-url" data-url="${i(u.url)}" title="在 GitHub 打开 Issue">↗</button>
               </div>
             </div>
           </div>
-        `}).join("");return`${w}${_}<div class="card-list">${c}</div>`}let y=l.length-r.length;if(k.length===0)return`${w}${_}<div class="empty-state">${!s.ghShowAll&&y>0?`当前无开启中 PR 的运行或失败 CI 记录（已隐藏 ${y} 条已合并/历史记录）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 CI 记录</button></div>`:"暂无近期 GitHub Actions 工作流记录。"}</div>`;let f=k.map(b=>{let c=!!b.superseded,u=c?"muted":b.conclusion==="failure"?"err":b.status!=="completed"?"warn":b.conclusion==="success"?"ok":"muted",v=b.status!=="completed"?"运行中":b.conclusion==="success"?"成功":b.conclusion==="failure"?"失败":b.conclusion==="cancelled"?"已取消":b.conclusion||"完成";return`
+        `}).join("");return`${I}${_}<div class="card-list">${c}</div>`}let w=l.length-p.length;if(C.length===0)return`${I}${_}<div class="empty-state">${!s.ghShowAll&&w>0?`当前无开启中 PR 的运行或失败 CI 记录（已隐藏 ${w} 条已合并/历史记录）<div style="margin-top:6px"><button class="btn btn-sm" data-action="gh-toggle-all">显示全部 CI 记录</button></div>`:"暂无近期 GitHub Actions 工作流记录。"}</div>`;let h=C.map(b=>{let c=!!b.superseded,u=c?"muted":b.conclusion==="failure"?"err":b.status!=="completed"?"warn":b.conclusion==="success"?"ok":"muted",v=b.status!=="completed"?"运行中":b.conclusion==="success"?"成功":b.conclusion==="failure"?"失败":b.conclusion==="cancelled"?"已取消":b.conclusion||"完成";return`
         <div class="card card-${u==="muted"?"info":u}">
           <div class="card-top">
             <div class="card-title-wrap">
-              <div class="card-title">${n(b.workflow)} — ${n(b.title)}</div>
+              <div class="card-title">${i(b.workflow)} — ${i(b.title)}</div>
               <div class="card-meta">
-                <span class="pill pill-${u}">${n(v)}</span>
+                <span class="pill pill-${u}">${i(v)}</span>
                 ${!c&&b.pr_number?`<span class="pill pill-info">PR #${b.pr_number}</span>`:""}
-                ${c?`<span class="pill pill-muted">${n(b.superseded_reason||"已过期")}</span>`:""}
+                ${c?`<span class="pill pill-muted">${i(b.superseded_reason||"已过期")}</span>`:""}
                 ${b.is_current_branch?'<span class="pill pill-info">当前分支</span>':""}
-                <code>${n(b.branch)}</code>
-                <span>${n(b.event)} · ${D(b.updated_at||b.created_at)}</span>
+                <code>${i(b.branch)}</code>
+                <span>${i(b.event)} · ${D(b.updated_at||b.created_at)}</span>
               </div>
             </div>
             <div class="card-actions">
-              <button class="btn btn-sm" data-action="open-url" data-url="${n(b.url)}" title="在 GitHub 查看">↗</button>
+              <button class="btn btn-sm" data-action="open-url" data-url="${i(b.url)}" title="在 GitHub 查看">↗</button>
             </div>
           </div>
         </div>
-      `}).join("");return`${w}${_}<div class="card-list">${f}</div>`}function Kt(){let t=s.snapshot,a=t.transcript?.running_tasks||[],i=t.colab_poller||{status:"idle"},e=i.status==="running",l=(t.subagents||[]).filter(c=>$t(c)),o=a.length+(e?1:0),p=e?`
+      `}).join("");return`${I}${_}<div class="card-list">${h}</div>`}function Kt(){let t=s.snapshot,a=t.transcript?.running_tasks||[],n=t.colab_poller||{status:"idle"},e=n.status==="running",l=(t.subagents||[]).filter(c=>$t(c)),o=a.length+(e?1:0),r=e?`
       <div class="card card-warn">
         <div class="card-top">
           <div class="card-title-wrap">
-            <div class="card-title">Colab GPU 轮询申请：${n(Q(i.gpu,t.colab_live?.cli_options?.gpu_sm_map))}（${n(i.session_name)}）</div>
+            <div class="card-title">Colab GPU 轮询申请：${i(X(n.gpu,t.colab_live?.cli_options?.gpu_sm_map))}（${i(n.session_name)}）</div>
             <div class="card-meta">
               <span class="pill pill-warn">运行中</span>
               <span class="pill pill-info">Colab</span>
-              <span>第 ${i.attempt||0} 次尝试 · 每 ${i.interval_sec||60}s</span>
-              <span data-colab-countdown="${i.next_attempt_at||0}">${lt(i.next_attempt_at)}</span>
+              <span>第 ${n.attempt||0} 次尝试 · 每 ${n.interval_sec||60}s</span>
+              <span data-colab-countdown="${n.next_attempt_at||0}">${lt(n.next_attempt_at)}</span>
             </div>
           </div>
           <div class="card-actions">
@@ -450,69 +451,69 @@
             <button class="btn btn-sm btn-danger-soft" data-action="colab-poll-stop">停止轮询</button>
           </div>
         </div>
-        ${i.last_message?`<div class="card-meta">${n(i.last_message)}</div>`:""}
+        ${n.last_message?`<div class="card-meta">${i(n.last_message)}</div>`:""}
       </div>
-    `:"",r=o===0?'<div class="empty-state">当前无运行中任务。</div>':`<div class="card-list">${p}${a.map(c=>{let u=s.expandedIds.has(c.id);return`
+    `:"",p=o===0?'<div class="empty-state">当前无运行中任务。</div>':`<div class="card-list">${r}${a.map(c=>{let u=s.expandedIds.has(c.id);return`
               <div class="card card-warn">
                 <div class="card-top">
                   <div class="card-title-wrap">
-                    <div class="card-title">${n(c.summary)}</div>
+                    <div class="card-title">${i(c.summary)}</div>
                     <div class="card-meta">
                       <span class="pill pill-warn">运行中</span>
-                      <span class="pill pill-muted">${n(St(c.category))}</span>
+                      <span class="pill pill-muted">${i(St(c.category))}</span>
                       <span>步骤 #${c.step_index} · ${D(c.updated_at||c.created_at)}</span>
                     </div>
                   </div>
                   <div class="card-actions">
-                    <button class="btn btn-sm" data-action="toggle-expand" data-id="${n(c.id)}">${u?"收起":"命令"}</button>
+                    <button class="btn btn-sm" data-action="toggle-expand" data-id="${i(c.id)}">${u?"收起":"命令"}</button>
                   </div>
                 </div>
-                ${u&&c.command?`<div class="code-block">$ ${n(c.command)}</div>`:""}
+                ${u&&c.command?`<div class="code-block">$ ${i(c.command)}</div>`:""}
               </div>
-            `}).join("")}</div>`,g=l.length===0?'<div class="empty-state">当前无运行中子 Agent。</div>':`<div class="card-list">${l.map(c=>{let u=s.subagentDetailCache.get(c.id),v=s.expandedIds.has(`sub-${c.id}`),T=u?(u.events||[]).slice(-8).map(L=>Rt(L)).join(`
+            `}).join("")}</div>`,g=l.length===0?'<div class="empty-state">当前无运行中子 Agent。</div>':`<div class="card-list">${l.map(c=>{let u=s.subagentDetailCache.get(c.id),v=s.expandedIds.has(`sub-${c.id}`),P=u?(u.events||[]).slice(-8).map(T=>Rt(T)).join(`
 
 `)||"暂无输出步骤":"正在加载详情...";return`
               <div class="card ${c.source==="dsh"?"card-dsh":c.source==="cli"?"card-cli":"card-ok"}">
                 <div class="card-top">
                   <div class="card-title-wrap">
-                    <div class="card-title">${n(ht(c))}</div>
+                    <div class="card-title">${i(ht(c))}</div>
                     <div class="card-meta">
                       ${_t(c)}
-                      <span>${n(yt(c))}</span>
+                      <span>${i(yt(c))}</span>
                     </div>
                   </div>
                   <div class="card-actions">
-                    <button class="btn btn-sm" data-action="inspect-subagent" data-id="${n(c.id)}">${v?"收起":"详情"}</button>
+                    <button class="btn btn-sm" data-action="inspect-subagent" data-id="${i(c.id)}">${v?"收起":"详情"}</button>
                   </div>
                 </div>
                 ${wt(c)}
-                ${c.last_error?`<div class="code-block" style="color:var(--err-fg)">${n(c.last_error)}</div>`:""}
-                ${c.latest_output?`<div class="code-block">${n(c.latest_output)}</div>`:""}
-                ${v?`<div class="code-block">${n(T)}</div>`:""}
+                ${c.last_error?`<div class="code-block" style="color:var(--err-fg)">${i(c.last_error)}</div>`:""}
+                ${c.latest_output?`<div class="code-block">${i(c.latest_output)}</div>`:""}
+                ${v?`<div class="code-block">${i(P)}</div>`:""}
               </div>
-            `}).join("")}</div>`,d=t.dsh_setup||null,k=s.dshInstallSubmitting||d?.install_state==="running",I="";d&&(k?I='<button class="btn btn-sm btn-primary-soft" disabled>安装 DSH 中...</button>':d.installed?d.configured?I=`<button class="btn btn-sm" data-action="dsh-toggle-info" title="查看 DeepSeek Harness 运行时状态与配置提示">${s.dshInfoExpanded?"收起 DSH":"DSH 已就绪"}</button>`:I='<button class="btn btn-sm btn-primary-soft" data-action="dsh-install" data-config-only="1" title="已检测到 dsh，点击应用默认 approval: never 与 permission presets 通用配置">补齐 DSH 配置</button>':I='<button class="btn btn-sm btn-primary-soft" data-action="dsh-install" title="一键安装裸版 DeepSeek Harness (Node 24 + @deepseek-ai/dsh) 并写入默认 approval: never 通用配置">一键安装 DSH</button>');let w="";if(d){let c=d.install_state||"idle",u=Array.isArray(d.install_log)?d.install_log:[],v=u.length?`<div class="code-block dsh-install-log">${n(u.slice(-10).join(`
-`))}</div>`:"";if(c==="running"||s.dshInstallSubmitting)w=`
+            `}).join("")}</div>`,d=t.dsh_setup||null,C=s.dshInstallSubmitting||d?.install_state==="running",S="";d&&(C?S='<button class="btn btn-sm btn-primary-soft" disabled>安装 DSH 中...</button>':d.installed?d.configured?S=`<button class="btn btn-sm" data-action="dsh-toggle-info" title="查看 DeepSeek Harness 运行时状态与配置提示">${s.dshInfoExpanded?"收起 DSH":"DSH 已就绪"}</button>`:S='<button class="btn btn-sm btn-primary-soft" data-action="dsh-install" data-config-only="1" title="已检测到 dsh，点击应用默认 approval: never 与 permission presets 通用配置">补齐 DSH 配置</button>':S='<button class="btn btn-sm btn-primary-soft" data-action="dsh-install" title="一键安装裸版 DeepSeek Harness (Node 24 + @deepseek-ai/dsh) 并写入默认 approval: never 通用配置">一键安装 DSH</button>');let I="";if(d){let c=d.install_state||"idle",u=Array.isArray(d.install_log)?d.install_log:[],v=u.length?`<div class="code-block dsh-install-log">${i(u.slice(-10).join(`
+`))}</div>`:"";if(c==="running"||s.dshInstallSubmitting)I=`
         <div class="card card-warn">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">正在安装裸版 DeepSeek Harness</div>
               <div class="card-meta">
                 <span class="pill pill-warn">安装中</span>
-                <span>${n(d.install_step||d.install_message||"准备环境...")}</span>
+                <span>${i(d.install_step||d.install_message||"准备环境...")}</span>
               </div>
             </div>
           </div>
           ${v}
         </div>
-      `;else if(c==="succeeded")w=`
+      `;else if(c==="succeeded")I=`
         <div class="card card-dsh">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">DeepSeek Harness 已就绪</div>
               <div class="card-meta">
                 <span class="pill pill-ok">已安装</span>
-                ${d.dsh_version?`<span class="pill pill-muted">dsh ${n(d.dsh_version)}</span>`:""}
-                ${d.node_version?`<span class="pill pill-muted">node ${n(d.node_version)}</span>`:""}
+                ${d.dsh_version?`<span class="pill pill-muted">dsh ${i(d.dsh_version)}</span>`:""}
+                ${d.node_version?`<span class="pill pill-muted">node ${i(d.node_version)}</span>`:""}
                 ${d.approval_never?'<span class="pill pill-info">approval: never</span>':""}
               </div>
             </div>
@@ -523,14 +524,14 @@
           <div class="card-meta">已完成裸版安装与通用权限配置（不含私有 Provider）。请手动在 <code>~/.dsh/cordis.patch.yml</code> 配置 Provider / 默认模型，并在 <code>~/.dsh/.env</code> 写入 API Key（或运行 <code>dsh auth login</code>）。</div>
           ${v}
         </div>
-      `;else if(c==="failed")w=`
+      `;else if(c==="failed")I=`
         <div class="card card-err">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">DeepSeek Harness 安装失败</div>
               <div class="card-meta">
                 <span class="pill pill-err">失败</span>
-                <span>${n(d.install_error||d.install_message||"未知错误")}</span>
+                <span>${i(d.install_error||d.install_message||"未知错误")}</span>
               </div>
             </div>
             <div class="card-actions">
@@ -540,15 +541,15 @@
           </div>
           ${v}
         </div>
-      `;else if(s.dshInfoExpanded){let T=d.configured_provider?`当前默认模型：<code>${n(d.configured_provider)}${d.configured_model?` / ${n(d.configured_model)}`:""}</code>`:"未检测到自定义 Provider（裸版默认 <code>deepseek-official</code>，可手动编辑 <code>~/.dsh/cordis.patch.yml</code> 与 <code>~/.dsh/.env</code> 添加）。";w=`
+      `;else if(s.dshInfoExpanded){let P=d.configured_provider?`当前默认模型：<code>${i(d.configured_provider)}${d.configured_model?` / ${i(d.configured_model)}`:""}</code>`:"未检测到自定义 Provider（裸版默认 <code>deepseek-official</code>，可手动编辑 <code>~/.dsh/cordis.patch.yml</code> 与 <code>~/.dsh/.env</code> 添加）。";I=`
         <div class="card card-dsh">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">DeepSeek Harness 运行时</div>
               <div class="card-meta">
                 <span class="pill pill-ok">已就绪</span>
-                ${d.dsh_version?`<span class="pill pill-muted">dsh ${n(d.dsh_version)}</span>`:""}
-                ${d.node_version?`<span class="pill pill-muted">node ${n(d.node_version)}</span>`:""}
+                ${d.dsh_version?`<span class="pill pill-muted">dsh ${i(d.dsh_version)}</span>`:""}
+                ${d.node_version?`<span class="pill pill-muted">node ${i(d.node_version)}</span>`:""}
                 ${d.approval_never?'<span class="pill pill-info">approval: never</span>':""}
               </div>
             </div>
@@ -557,95 +558,95 @@
               <button class="btn btn-sm" data-action="dsh-install" data-force="1">重装</button>
             </div>
           </div>
-          <div class="card-meta">${T}</div>
-          ${d.dsh_bin?`<div class="card-meta">路径：<code>${n(d.dsh_bin)}</code></div>`:""}
+          <div class="card-meta">${P}</div>
+          ${d.dsh_bin?`<div class="card-meta">路径：<code>${i(d.dsh_bin)}</code></div>`:""}
         </div>
-      `}}let _=(Array.isArray(t.cli_adapters)?t.cli_adapters:[]).filter(c=>c&&c.kind!=="dsh_sdk"),y="";if(_.length===1){let c=_[0],u=c.label||c.id||"CLI",v=c.installed?`${u} 已就绪`:`${u} 未安装`;y=`<button class="btn btn-sm" data-action="cli-adapters-toggle-info" title="查看 ${n(u)} CLI 适配器配置与路径">${s.cliAdaptersExpanded?`收起 ${n(u)}`:n(v)}</button>`}else if(_.length>1){let c=_.filter(u=>u.installed).length;y=`<button class="btn btn-sm" data-action="cli-adapters-toggle-info" title="查看已配置的通用 CLI Agent 适配器">${s.cliAdaptersExpanded?"收起 CLI 适配器":`CLI 适配器 (${c}/${_.length})`}</button>`}let f="";s.cliAdaptersExpanded&&_.length>0&&(f=_.map(c=>{let u=c.label||c.id,v=c.installed?'<span class="pill pill-ok">已就绪</span>':'<span class="pill pill-err">未安装</span>',T=c.default_model?`<span class="pill pill-cli">${n(c.default_model)}</span>`:"",L=c.output_format==="jsonl"?'<span class="pill pill-info">stream-json</span>':`<span class="pill pill-muted">${n(c.output_format||"text")}</span>`,R=c.source==="user"?'<span class="pill pill-muted">user</span>':"";return`
+      `}}let _=(Array.isArray(t.cli_adapters)?t.cli_adapters:[]).filter(c=>c&&c.kind!=="dsh_sdk"),w="";if(_.length===1){let c=_[0],u=c.label||c.id||"CLI",v=c.installed?`${u} 已就绪`:`${u} 未安装`;w=`<button class="btn btn-sm" data-action="cli-adapters-toggle-info" title="查看 ${i(u)} CLI 适配器配置与路径">${s.cliAdaptersExpanded?`收起 ${i(u)}`:i(v)}</button>`}else if(_.length>1){let c=_.filter(u=>u.installed).length;w=`<button class="btn btn-sm" data-action="cli-adapters-toggle-info" title="查看已配置的通用 CLI Agent 适配器">${s.cliAdaptersExpanded?"收起 CLI 适配器":`CLI 适配器 (${c}/${_.length})`}</button>`}let h="";s.cliAdaptersExpanded&&_.length>0&&(h=_.map(c=>{let u=c.label||c.id,v=c.installed?'<span class="pill pill-ok">已就绪</span>':'<span class="pill pill-err">未安装</span>',P=c.default_model?`<span class="pill pill-cli">${i(c.default_model)}</span>`:"",T=c.output_format==="jsonl"?'<span class="pill pill-info">stream-json</span>':`<span class="pill pill-muted">${i(c.output_format||"text")}</span>`,R=c.source==="user"?'<span class="pill pill-muted">user</span>':"";return`
           <div class="card card-cli">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">${n(u)} <span class="pill pill-muted">${n(c.id)}</span></div>
+                <div class="card-title">${i(u)} <span class="pill pill-muted">${i(c.id)}</span></div>
                 <div class="card-meta">
                   ${v}
+                  ${P}
                   ${T}
-                  ${L}
                   ${R}
                 </div>
               </div>
             </div>
-            ${c.resolved_binary?`<div class="card-meta">路径：<code>${n(c.resolved_binary)}</code></div>`:`<div class="card-meta">未在 PATH 中找到 <code>${n(c.binary||c.id)}</code></div>`}
+            ${c.resolved_binary?`<div class="card-meta">路径：<code>${i(c.resolved_binary)}</code></div>`:`<div class="card-meta">未在 PATH 中找到 <code>${i(c.binary||c.id)}</code></div>`}
             <div class="card-meta">通过 MCP <code>cli-agents</code>（<code>agent_run</code> / <code>agent_spawn</code>）调用时自动显示实时进度；自定义覆盖路径：<code>~/.config/review-pane/agents.json</code></div>
           </div>
-        `}).join(""));let b=[y,I].filter(Boolean).join("");return`
+        `}).join(""));let b=[w,S].filter(Boolean).join("");return`
     <div class="section-head"><span class="section-title">运行中任务（${o}）</span></div>
-    ${r}
+    ${p}
     <div class="section-head">
       <span class="section-title">运行中子 Agent（${l.length}）</span>
       ${b?`<div class="section-actions">${b}</div>`:""}
     </div>
-    ${f}
-    ${w}
+    ${h}
+    ${I}
     ${g}
   `}function ft(t){return t.split(`
-`).map(a=>{let i=n(a);return a.startsWith("+")&&!a.startsWith("+++")?`<span class="diff-line-add">${i}</span>`:a.startsWith("-")&&!a.startsWith("---")?`<span class="diff-line-del">${i}</span>`:a.startsWith("@@")?`<span class="diff-line-hunk">${i}</span>`:i}).join(`
-`)}function Ft(){let t=s.snapshot?.git;if(!t||!t.ok)return`<div class="empty-state">${n(t?.error||"请先在顶部选择一个 Git 仓库以查看代码变更。")}</div>`;let a=`
+`).map(a=>{let n=i(a);return a.startsWith("+")&&!a.startsWith("+++")?`<span class="diff-line-add">${n}</span>`:a.startsWith("-")&&!a.startsWith("---")?`<span class="diff-line-del">${n}</span>`:a.startsWith("@@")?`<span class="diff-line-hunk">${n}</span>`:n}).join(`
+`)}function Ft(){let t=s.snapshot?.git;if(!t||!t.ok)return`<div class="empty-state">${i(t?.error||"请先在顶部选择一个 Git 仓库以查看代码变更。")}</div>`;let a=`
     <div class="card">
       <div class="card-top">
         <div class="card-title-wrap">
-          <div class="card-title">${n(t.repo_name)} <span class="pill pill-info">${n(t.branch)}</span></div>
+          <div class="card-title">${i(t.repo_name)} <span class="pill pill-info">${i(t.branch)}</span></div>
           <div class="card-meta">
             <span>${t.dirty_count} 个变更文件</span>
             <span style="color:var(--ok-fg)">+${t.total_additions}</span>
             <span style="color:var(--err-fg)">-${t.total_deletions}</span>
             ${t.ahead||t.behind?`<span>领先 ${t.ahead} / 落后 ${t.behind}</span>`:""}
-            ${t.remote_slug?`<span>· ${n(t.remote_slug)}</span>`:""}
+            ${t.remote_slug?`<span>· ${i(t.remote_slug)}</span>`:""}
           </div>
         </div>
       </div>
     </div>
-  `,i=t.files||[],e=i.length===0?'<div class="empty-state">工作区干净，暂无未提交修改。</div>':`<div class="card-list">${i.map(r=>{let g=`${t.repo_path}::${r.path}`,d=s.expandedIds.has(g),k=s.diffCache.get(g),I=r.untracked?'<span class="pill pill-warn">未跟踪</span>':r.staged&&r.unstaged?'<span class="pill pill-info">暂存+修改</span>':r.staged?'<span class="pill pill-ok">已暂存</span>':'<span class="pill pill-muted">已修改</span>';return`
+  `,n=t.files||[],e=n.length===0?'<div class="empty-state">工作区干净，暂无未提交修改。</div>':`<div class="card-list">${n.map(p=>{let g=`${t.repo_path}::${p.path}`,d=s.expandedIds.has(g),C=s.diffCache.get(g),S=p.untracked?'<span class="pill pill-warn">未跟踪</span>':p.staged&&p.unstaged?'<span class="pill pill-info">暂存+修改</span>':p.staged?'<span class="pill pill-ok">已暂存</span>':'<span class="pill pill-muted">已修改</span>';return`
               <div class="card">
                 <div class="card-top">
                   <div class="card-title-wrap">
-                    <div class="card-title" style="font-family:var(--font-mono);font-size:12px">${n(r.path)}</div>
+                    <div class="card-title" style="font-family:var(--font-mono);font-size:12px">${i(p.path)}</div>
                     <div class="card-meta">
-                      ${I}
-                      <span style="color:var(--ok-fg)">+${r.additions}</span>
-                      <span style="color:var(--err-fg)">-${r.deletions}</span>
+                      ${S}
+                      <span style="color:var(--ok-fg)">+${p.additions}</span>
+                      <span style="color:var(--err-fg)">-${p.deletions}</span>
                     </div>
                   </div>
                   <div class="card-actions">
-                    <button class="btn btn-sm" data-action="open-file" data-path="${n(r.abs_path)}" title="在 Antigravity 中打开文件">打开</button>
-                    <button class="btn btn-sm" data-action="toggle-diff" data-repo="${n(t.repo_path)}" data-file="${n(r.path)}">${d?"收起":"Diff"}</button>
+                    <button class="btn btn-sm" data-action="open-file" data-path="${i(p.abs_path)}" title="在 Antigravity 中打开文件">打开</button>
+                    <button class="btn btn-sm" data-action="toggle-diff" data-repo="${i(t.repo_path)}" data-file="${i(p.path)}">${d?"收起":"Diff"}</button>
                   </div>
                 </div>
-                ${d?`<div class="code-block">${k?ft(k.diff||""):"正在加载 Diff..."}</div>`:""}
+                ${d?`<div class="code-block">${C?ft(C.diff||""):"正在加载 Diff..."}</div>`:""}
               </div>
-            `}).join("")}</div>`,l=t.recent_commits||[],o=r=>r==="A"?'<span class="pill pill-ok">新增</span>':r==="D"?'<span class="pill pill-err">删除</span>':r==="R"?'<span class="pill pill-info">重命名</span>':'<span class="pill pill-muted">修改</span>',p=l.length>0?`
+            `}).join("")}</div>`,l=t.recent_commits||[],o=p=>p==="A"?'<span class="pill pill-ok">新增</span>':p==="D"?'<span class="pill pill-err">删除</span>':p==="R"?'<span class="pill pill-info">重命名</span>':'<span class="pill pill-muted">修改</span>',r=l.length>0?`
         <div class="section-head"><span class="section-title">近期提交（点击展开文件与 Diff）</span></div>
         <div class="card-list">
-          ${l.map(r=>{let g=`commit::${t.repo_path}::${r.hash}`,d=s.expandedIds.has(g),k=s.commitFilesCache.get(`${t.repo_path}::${r.hash}`),I="";if(d)if(!k)I='<div class="commit-detail"><div class="card-meta">正在加载提交文件列表...</div></div>';else if(!k.ok)I=`<div class="commit-detail"><div class="card-meta" style="color:var(--err-fg)">${n(k.error||"加载失败")}</div></div>`;else{let w=k.files||[],_=w.length===0?'<div class="card-meta">该提交无文件变更。</div>':`<div class="commit-files">${w.map(y=>{let f=`cdiff::${t.repo_path}::${r.hash}::${y.path}`,b=s.expandedIds.has(f),c=s.commitDiffCache.get(`${t.repo_path}::${r.hash}::${y.path}`);return`
+          ${l.map(p=>{let g=`commit::${t.repo_path}::${p.hash}`,d=s.expandedIds.has(g),C=s.commitFilesCache.get(`${t.repo_path}::${p.hash}`),S="";if(d)if(!C)S='<div class="commit-detail"><div class="card-meta">正在加载提交文件列表...</div></div>';else if(!C.ok)S=`<div class="commit-detail"><div class="card-meta" style="color:var(--err-fg)">${i(C.error||"加载失败")}</div></div>`;else{let I=C.files||[],_=I.length===0?'<div class="card-meta">该提交无文件变更。</div>':`<div class="commit-files">${I.map(w=>{let h=`cdiff::${t.repo_path}::${p.hash}::${w.path}`,b=s.expandedIds.has(h),c=s.commitDiffCache.get(`${t.repo_path}::${p.hash}::${w.path}`);return`
                               <div class="commit-file-item">
                                 <div class="commit-file-row">
-                                  ${o(y.status)}
-                                  <span class="commit-file-path">${n(y.path)}</span>
+                                  ${o(w.status)}
+                                  <span class="commit-file-path">${i(w.path)}</span>
                                   <span style="font-size:11px;white-space:nowrap">
-                                    ${y.binary?'<span style="color:var(--fg-3)">二进制</span>':`<span style="color:var(--ok-fg)">+${y.additions}</span> <span style="color:var(--err-fg)">-${y.deletions}</span>`}
+                                    ${w.binary?'<span style="color:var(--fg-3)">二进制</span>':`<span style="color:var(--ok-fg)">+${w.additions}</span> <span style="color:var(--err-fg)">-${w.deletions}</span>`}
                                   </span>
                                   <div class="card-actions">
-                                    ${y.status!=="D"?`<button class="btn btn-sm" data-action="open-file" data-path="${n(y.abs_path)}" title="在 Antigravity 中打开文件">打开</button>`:""}
-                                    <button class="btn btn-sm" data-action="toggle-commit-diff" data-repo="${n(t.repo_path)}" data-hash="${n(r.hash)}" data-file="${n(y.path)}">${b?"收起":"Diff ▾"}</button>
+                                    ${w.status!=="D"?`<button class="btn btn-sm" data-action="open-file" data-path="${i(w.abs_path)}" title="在 Antigravity 中打开文件">打开</button>`:""}
+                                    <button class="btn btn-sm" data-action="toggle-commit-diff" data-repo="${i(t.repo_path)}" data-hash="${i(p.hash)}" data-file="${i(w.path)}">${b?"收起":"Diff ▾"}</button>
                                   </div>
                                 </div>
-                                ${b?`<div class="code-block">${c?c.ok?ft(c.diff||""):n(c.error||"加载失败"):"正在加载文件 Diff..."}</div>`:""}
+                                ${b?`<div class="code-block">${c?c.ok?ft(c.diff||""):i(c.error||"加载失败"):"正在加载文件 Diff..."}</div>`:""}
                               </div>
-                            `}).join("")}</div>`;I=`
+                            `}).join("")}</div>`;S=`
                     <div class="commit-detail">
-                      ${k.body?`<div class="commit-body">${n(k.body)}</div>`:""}
+                      ${C.body?`<div class="commit-body">${i(C.body)}</div>`:""}
                       <div class="card-meta">
-                        <span>共 ${k.file_count} 个文件</span>
-                        <span style="color:var(--ok-fg)">+${k.total_additions}</span>
-                        <span style="color:var(--err-fg)">-${k.total_deletions}</span>
+                        <span>共 ${C.file_count} 个文件</span>
+                        <span style="color:var(--ok-fg)">+${C.total_additions}</span>
+                        <span style="color:var(--err-fg)">-${C.total_deletions}</span>
                       </div>
                       ${_}
                     </div>
@@ -654,55 +655,55 @@
                   <div class="card-top">
                     <div class="card-title-wrap">
                       <div class="card-title">
-                        <code style="color:var(--info-fg);margin-right:4px">${n(r.hash)}</code>${n(r.subject)}
+                        <code style="color:var(--info-fg);margin-right:4px">${i(p.hash)}</code>${i(p.subject)}
                       </div>
                       <div class="card-meta">
-                        <span>${n(r.author)} · ${n(r.rel_time)}</span>
+                        <span>${i(p.author)} · ${i(p.rel_time)}</span>
                       </div>
                     </div>
                     <div class="card-actions">
-                      <button class="btn btn-sm" data-action="toggle-commit" data-repo="${n(t.repo_path)}" data-hash="${n(r.hash)}">${d?"收起 ▴":"展开文件 ▾"}</button>
+                      <button class="btn btn-sm" data-action="toggle-commit" data-repo="${i(t.repo_path)}" data-hash="${i(p.hash)}">${d?"收起 ▴":"展开文件 ▾"}</button>
                     </div>
                   </div>
-                  ${I}
+                  ${S}
                 </div>
               `}).join("")}
         </div>
-      `:"";return`${a}<div class="section-head"><span class="section-title">变更文件（${i.length}）</span></div>${e}${p}`}function lt(t){if(!t||t<=0)return"";let a=Math.max(0,Math.ceil(t-Date.now()/1e3));return a>0?`下次尝试：${a}s 后`:"正在请求..."}function it(t){let a=Number(t||240);return a>=60&&a%60===0?`${Math.round(a/60)}m`:`${Math.round(a)}s`}var Wt={T4:"sm75",L4:"sm89",G4:"sm120a",H100:"sm90a",A100:"sm80"};function Q(t,a,i){let e=String(t||"").trim();if(!e||/\(sm\d+[a-z]?\)$/i.test(e))return e;let l=e.toUpperCase(),o=String(i||"").trim()||a&&(a[e]||a[l])||Wt[l]||"";return o?`${e}(${o})`:e}function X(t){return t?.usage_status==="occupied"||!!t?.in_use||!!t?.running}function kt(t){if(X(t)){let i=String(t?.in_use_reason||t?.busy_detail||"").trim();return`<span class="pill pill-warn"${i?` title="${n(i)}"`:""}><span class="pill-dot"></span>占用</span>`}let a=String(t?.usage_status||"idle").toLowerCase();return a==="idle"||a==="active"||!a?'<span class="pill pill-ok"><span class="pill-dot"></span>空闲</span>':a==="starting"||a==="connecting"?'<span class="pill pill-info"><span class="pill-dot"></span>启动中</span>':`<span class="pill pill-muted">${n(a)}</span>`}function Ct(t){if(!X(t))return"";let a=t?.lock_holder||{},i=String(t?.busy_detail||a.command||t?.running||t?.in_use_reason||"").trim(),e=[];if(a.pid&&e.push(`PID ${a.pid}`),a.started_at_iso&&e.push(`已占用 ${st(a.started_at_iso)}`),a.worktree){let l=String(a.worktree).split(/[\\/]/).filter(Boolean),o=l[l.length-1]||"";o&&o!==i&&e.push(o)}if(typeof t?.gpu_memory_used_mib=="number"&&t.gpu_memory_used_mib>0){let l=typeof t?.gpu_memory_total_mib=="number"&&t.gpu_memory_total_mib>0?` / ${U(t.gpu_memory_total_mib)}`:"";e.push(`${U(t.gpu_memory_used_mib)}${l} GB`)}return typeof t?.gpu_utilization=="number"&&e.push(`${t.gpu_utilization}% 算力`),`
-    ${i?`<div class="gpu-lease-label" title="${n(i)}">${n(i)}</div>`:""}
-    ${e.length>0?`<div class="card-meta"><span>${n(e.join(" · "))}</span></div>`:""}
-  `}function xt(t){return!t||!t.last_status?"":t.last_status==="ok"?'<span class="pill pill-ok">保活 ok</span>':t.last_status==="skipped_busy"?'<span class="pill pill-warn">busy · 跳过保活</span>':t.last_status==="skipped_recent"?`<span class="pill ${t.ping_count>0?"pill-ok":"pill-info"}">近期活跃</span>`:t.last_status==="error"?`<span class="pill pill-err" title="${n(t.last_error||"")}">保活 error</span>`:""}function qt(){document.querySelectorAll("[data-colab-countdown]").forEach(t=>{let a=Number(t.dataset.colabCountdown||0);t.textContent=lt(a)})}function U(t){let a=Number(t||0)/1024;if(a<=0)return"0";let i=Math.round(a*10)/10;return Number.isInteger(i)?String(i):i.toFixed(1)}function st(t){if(!t)return"刚刚";let a=Date.parse(t);if(Number.isNaN(a)||a<9466848e5)return"刚刚";let i=Math.max(0,Math.floor((Date.now()-a)/1e3));if(i<60)return`${i}秒`;if(i<3600)return`${Math.floor(i/60)}分钟`;let e=Math.floor(i/3600),l=Math.floor(i%3600/60);if(e<24)return l>0?`${e}小时${l}分`:`${e}小时`;let o=Math.floor(e/24),p=e%24;return p>0?`${o}天${p}小时`:`${o}天`}function zt(t){let a=t.local_gpu||{ok:!1,available:!1,error:"",total_gpus:0,held_count:0,leased_count:0,pending_rehold_count:0,idle_count:0,hidden_busy_count:0,visible_gpus:[]},i=Number(a.held_count||0),e=Number(a.leased_count||0),l=Number(a.pending_rehold_count||0),o=Number(a.idle_count||0),p=Number(a.total_gpus||0),r=Number(a.hidden_busy_count||0),g=a.visible_gpus||[],d=`
+      `:"";return`${a}<div class="section-head"><span class="section-title">变更文件（${n.length}）</span></div>${e}${r}`}function lt(t){if(!t||t<=0)return"";let a=Math.max(0,Math.ceil(t-Date.now()/1e3));return a>0?`下次尝试：${a}s 后`:"正在请求..."}function it(t){let a=Number(t||240);return a>=60&&a%60===0?`${Math.round(a/60)}m`:`${Math.round(a)}s`}var Wt={T4:"sm75",L4:"sm89",G4:"sm120a",H100:"sm90a",A100:"sm80"};function X(t,a,n){let e=String(t||"").trim();if(!e||/\(sm\d+[a-z]?\)$/i.test(e))return e;let l=e.toUpperCase(),o=String(n||"").trim()||a&&(a[e]||a[l])||Wt[l]||"";return o?`${e}(${o})`:e}function Z(t){return t?.usage_status==="occupied"||!!t?.in_use||!!t?.running}function kt(t){if(Z(t)){let n=String(t?.in_use_reason||t?.busy_detail||"").trim();return`<span class="pill pill-warn"${n?` title="${i(n)}"`:""}><span class="pill-dot"></span>占用</span>`}let a=String(t?.usage_status||"idle").toLowerCase();return a==="idle"||a==="active"||!a?'<span class="pill pill-ok"><span class="pill-dot"></span>空闲</span>':a==="starting"||a==="connecting"?'<span class="pill pill-info"><span class="pill-dot"></span>启动中</span>':`<span class="pill pill-muted">${i(a)}</span>`}function Ct(t){if(!Z(t))return"";let a=t?.lock_holder||{},n=String(t?.busy_detail||a.command||t?.running||t?.in_use_reason||"").trim(),e=[];if(a.pid&&e.push(`PID ${a.pid}`),a.started_at_iso&&e.push(`已占用 ${et(a.started_at_iso)}`),a.worktree){let l=String(a.worktree).split(/[\\/]/).filter(Boolean),o=l[l.length-1]||"";o&&o!==n&&e.push(o)}if(typeof t?.gpu_memory_used_mib=="number"&&t.gpu_memory_used_mib>0){let l=typeof t?.gpu_memory_total_mib=="number"&&t.gpu_memory_total_mib>0?` / ${U(t.gpu_memory_total_mib)}`:"";e.push(`${U(t.gpu_memory_used_mib)}${l} GB`)}return typeof t?.gpu_utilization=="number"&&e.push(`${t.gpu_utilization}% 算力`),`
+    ${n?`<div class="gpu-lease-label" title="${i(n)}">${i(n)}</div>`:""}
+    ${e.length>0?`<div class="card-meta"><span>${i(e.join(" · "))}</span></div>`:""}
+  `}function xt(t){return!t||!t.last_status?"":t.last_status==="ok"?'<span class="pill pill-ok">保活 ok</span>':t.last_status==="skipped_busy"?'<span class="pill pill-warn">busy · 跳过保活</span>':t.last_status==="skipped_recent"?`<span class="pill ${t.ping_count>0?"pill-ok":"pill-info"}">近期活跃</span>`:t.last_status==="error"?`<span class="pill pill-err" title="${i(t.last_error||"")}">保活 error</span>`:""}function qt(){document.querySelectorAll("[data-colab-countdown]").forEach(t=>{let a=Number(t.dataset.colabCountdown||0);t.textContent=lt(a)})}function U(t){let a=Number(t||0)/1024;if(a<=0)return"0";let n=Math.round(a*10)/10;return Number.isInteger(n)?String(n):n.toFixed(1)}function et(t){if(!t)return"刚刚";let a=Date.parse(t);if(Number.isNaN(a)||a<9466848e5)return"刚刚";let n=Math.max(0,Math.floor((Date.now()-a)/1e3));if(n<60)return`${n}秒`;if(n<3600)return`${Math.floor(n/60)}分钟`;let e=Math.floor(n/3600),l=Math.floor(n%3600/60);if(e<24)return l>0?`${e}小时${l}分`:`${e}小时`;let o=Math.floor(e/24),r=e%24;return r>0?`${o}天${r}小时`:`${o}天`}function zt(t){let a=t.local_gpu||{ok:!1,available:!1,error:"",total_gpus:0,held_count:0,leased_count:0,pending_rehold_count:0,idle_count:0,hidden_busy_count:0,visible_gpus:[]},n=Number(a.held_count||0),e=Number(a.leased_count||0),l=Number(a.pending_rehold_count||0),o=Number(a.idle_count||0),r=Number(a.total_gpus||0),p=Number(a.hidden_busy_count||0),g=a.visible_gpus||[],d=`
     <div class="section-head">
       <div class="gpu-section-head-left">
         <span class="section-title">本地 GPU（弹性空闲卡池）</span>
       </div>
       <div class="card-actions">
-        ${i>0||l>0?`<button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release-all" ${s.localGpuReleasingAll?"disabled":""}>${s.localGpuReleasingAll?"释放中...":"释放全部"}</button>`:""}
+        ${n>0||l>0?`<button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release-all" ${s.localGpuReleasingAll?"disabled":""}>${s.localGpuReleasingAll?"释放中...":"释放全部"}</button>`:""}
         <button class="btn btn-sm btn-icon" data-action="local-gpu-refresh" title="刷新本地 GPU 状态" ${s.localGpuRefreshing?"disabled":""}>↻</button>
       </div>
     </div>
-  `;if(!a.available){let f=a.error?`（${n(a.error)}）`:"";return`
+  `;if(!a.available){let h=a.error?`（${i(a.error)}）`:"";return`
       ${d}
-      <div class="empty-state">未检测到本地 NVIDIA GPU${f}</div>
-    `}let k=e>0?` · 借用中 ${e} 张`:"",I=l>0?` · 等待回占 ${l} 张`:"",w=r>0?`，已隐藏 ${r} 张他人占用`:"",_=`
+      <div class="empty-state">未检测到本地 NVIDIA GPU${h}</div>
+    `}let C=e>0?` · 借用中 ${e} 张`:"",S=l>0?` · 等待回占 ${l} 张`:"",I=p>0?`，已隐藏 ${p} 张他人占用`:"",_=`
     <div class="gpu-summary-line">
-      已占用 ${i} 张${k}${I} · 当前空闲 ${o} 张（共 ${p} 张本地卡${w}）
+      已占用 ${n} 张${C}${S} · 当前空闲 ${o} 张（共 ${r} 张本地卡${I}）
     </div>
   `;if(g.length===0)return`
       ${d}
       ${_}
-      <div class="empty-state">当前无空闲或已占用的本地 GPU（共 ${p} 张本地卡均被他人占用）</div>
-    `;let y=g.map(f=>{let b=Number(f.index),c=f.holder||{},u=s.localGpuHoldingIndices.has(b),v=s.localGpuReleasingIndices.has(b)||s.localGpuReleasingAll;if(f.is_held){let L=Number(c.mib||f.memory_used_mib||0),R=Number(f.utilization_gpu||0),M=c.pid?`PID ${c.pid}`:"",A=[c.started_at?`已保持 ${st(c.started_at)}`:"",M].filter(Boolean).join(" · ");return`
+      <div class="empty-state">当前无空闲或已占用的本地 GPU（共 ${r} 张本地卡均被他人占用）</div>
+    `;let w=g.map(h=>{let b=Number(h.index),c=h.holder||{},u=s.localGpuHoldingIndices.has(b),v=s.localGpuReleasingIndices.has(b)||s.localGpuReleasingAll;if(h.is_held){let T=Number(c.mib||h.memory_used_mib||0),R=Number(h.utilization_gpu||0),M=c.pid?`PID ${c.pid}`:"",A=[c.started_at?`已保持 ${et(c.started_at)}`:"",M].filter(Boolean).join(" · ");return`
           <div class="card card-ok">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">GPU ${b} · ${n(f.name)}</div>
+                <div class="card-title">GPU ${b} · ${i(h.name)}</div>
                 <div class="card-meta">
                   <span class="pill pill-ok">已占用</span>
-                  <span>已占位 ${U(L)} GB · ${R}% 算力</span>
-                  ${f.external_app_count>0?`<span class="pill pill-warn">另有 ${f.external_app_count} 个外部进程</span>`:""}
+                  <span>已占位 ${U(T)} GB · ${R}% 算力</span>
+                  ${h.external_app_count>0?`<span class="pill pill-warn">另有 ${h.external_app_count} 个外部进程</span>`:""}
                 </div>
-                ${A?`<div class="card-meta"><span>${n(A)}</span></div>`:""}
+                ${A?`<div class="card-meta"><span>${i(A)}</span></div>`:""}
               </div>
               <div class="card-actions">
                 <button
@@ -714,34 +715,34 @@
               </div>
             </div>
           </div>
-        `}if(f.is_leased){let L=f.lease||c,R=String(L.lease_id||c.leased_to||""),M=String(L.label||c.label||"").trim(),N=L.owner_pid??c.owner_pid,A=String(L.acquired_at||c.acquired_at||c.leased_at||""),K=!!(L.rehold_on_release??c.rehold_on_release),H=Number(f.utilization_gpu||0),S=A?`已借用 ${st(A)}`:"",E=N?`PID ${N}`:"",x=`${U(f.memory_used_mib)} / ${U(f.memory_total_mib)} GB · ${H}% 算力`,W=[E,S,x].filter(Boolean).join(" · ");return`
+        `}if(h.is_leased){let T=h.lease||c,R=String(T.lease_id||c.leased_to||""),M=String(T.label||c.label||"").trim(),N=T.owner_pid??c.owner_pid,A=String(T.acquired_at||c.acquired_at||c.leased_at||""),K=!!(T.rehold_on_release??c.rehold_on_release),H=Number(h.utilization_gpu||0),y=A?`已借用 ${et(A)}`:"",G=N?`PID ${N}`:"",x=`${U(h.memory_used_mib)} / ${U(h.memory_total_mib)} GB · ${H}% 算力`,W=[G,y,x].filter(Boolean).join(" · ");return`
           <div class="card card-warn card-leased">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">GPU ${b} · ${n(f.name)}</div>
+                <div class="card-title">GPU ${b} · ${i(h.name)}</div>
                 <div class="card-meta">
                   <span class="pill pill-warn">任务借用中</span>
                   ${K?'<span class="pill pill-info">完成后自动回占</span>':""}
                 </div>
-                ${M?`<div class="gpu-lease-label" title="${n(M)}">${n(M)}</div>`:R?`<div class="gpu-lease-label" title="${n(R)}">租约 ${n(R)}</div>`:""}
-                ${W?`<div class="card-meta"><span>${n(W)}</span></div>`:""}
+                ${M?`<div class="gpu-lease-label" title="${i(M)}">${i(M)}</div>`:R?`<div class="gpu-lease-label" title="${i(R)}">租约 ${i(R)}</div>`:""}
+                ${W?`<div class="card-meta"><span>${i(W)}</span></div>`:""}
               </div>
               <div class="card-actions">
-                ${R?`<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${n(R)}" data-gpu-index="${b}" title="手动结束借用并归还占位" ${v?"disabled":""}>${v?"归还中...":"归还占位"}</button>`:`<button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${b}" ${v?"disabled":""}>${v?"释放中...":"释放"}</button>`}
+                ${R?`<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${i(R)}" data-gpu-index="${b}" title="手动结束借用并归还占位" ${v?"disabled":""}>${v?"归还中...":"归还占位"}</button>`:`<button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${b}" ${v?"disabled":""}>${v?"释放中...":"释放"}</button>`}
               </div>
             </div>
           </div>
-        `}if(f.is_pending_rehold||f.status==="pending_rehold"){let L=f.pending_rehold||{},R=String(L.label||"").trim(),M=Number(f.utilization_gpu||0),N=`${U(f.memory_used_mib)} / ${U(f.memory_total_mib)} GB · ${M}% 算力`,K=[f.external_app_count>0?`${f.external_app_count} 个本用户进程`:"",N].filter(Boolean).join(" · ");return`
+        `}if(h.is_pending_rehold||h.status==="pending_rehold"){let T=h.pending_rehold||{},R=String(T.label||"").trim(),M=Number(h.utilization_gpu||0),N=`${U(h.memory_used_mib)} / ${U(h.memory_total_mib)} GB · ${M}% 算力`,K=[h.external_app_count>0?`${h.external_app_count} 个本用户进程`:"",N].filter(Boolean).join(" · ");return`
           <div class="card card-info">
             <div class="card-top">
               <div class="card-title-wrap">
-                <div class="card-title">GPU ${b} · ${n(f.name)}</div>
+                <div class="card-title">GPU ${b} · ${i(h.name)}</div>
                 <div class="card-meta">
                   <span class="pill pill-info">等待回占中</span>
                   <span>等待本用户进程释放显存后自动回占...</span>
                 </div>
-                ${R?`<div class="gpu-lease-label" title="${n(R)}">${n(R)}</div>`:""}
-                ${K?`<div class="card-meta"><span>${n(K)}</span></div>`:""}
+                ${R?`<div class="gpu-lease-label" title="${i(R)}">${i(R)}</div>`:""}
+                ${K?`<div class="card-meta"><span>${i(K)}</span></div>`:""}
               </div>
               <div class="card-actions">
                 <button
@@ -754,15 +755,15 @@
               </div>
             </div>
           </div>
-        `}let T=`占位 GPU ${b}（0% 算力，可随时一键释放）`;return`
+        `}let P=`占位 GPU ${b}（0% 算力，可随时一键释放）`;return`
         <div class="card">
           <div class="card-top">
             <div class="card-title-wrap">
-              <div class="card-title">GPU ${b} · ${n(f.name)}</div>
+              <div class="card-title">GPU ${b} · ${i(h.name)}</div>
               <div class="card-meta">
                 <span class="pill pill-muted">空闲</span>
-                <span>${U(f.memory_free_mib)} / ${U(f.memory_total_mib)} GB 空闲</span>
-                <span>${Number(f.utilization_gpu||0)}% 算力</span>
+                <span>${U(h.memory_free_mib)} / ${U(h.memory_total_mib)} GB 空闲</span>
+                <span>${Number(h.utilization_gpu||0)}% 算力</span>
               </div>
             </div>
             <div class="card-actions">
@@ -770,7 +771,7 @@
                 class="btn btn-sm btn-primary-soft"
                 data-action="local-gpu-hold"
                 data-gpu-index="${b}"
-                title="${n(T)}"
+                title="${i(P)}"
                 ${u?"disabled":""}
               >${u?"占用中...":"占用"}</button>
             </div>
@@ -779,29 +780,29 @@
       `}).join("");return`
     ${d}
     ${_}
-    <div class="card-list">${y}</div>
-  `}function Vt(){let t=s.snapshot,a=zt(t),i=t.colab_live||{active_sessions:[],active_count:0,cli_options:{}},e=i.active_sessions||[],l=i.cli_options||{available:!1,gpu_candidates:[],gpu_sm_map:{},supports_high_mem:!1},o=l.gpu_candidates||[],p=l.gpu_sm_map,r=t.colab_poller||{status:"idle",logs:[]},g=r.status==="running",d=t.colab_setup||null,k=s.colabInstallSubmitting||d?.install_state==="running",I="";d&&(k?I='<button class="btn btn-sm btn-primary-soft" disabled>安装 Colab CLI 中...</button>':d.installed?I=`<button class="btn btn-sm" data-action="colab-toggle-info" title="查看 Google Colab CLI 运行时状态与重装入口">${s.colabInfoExpanded?"收起 CLI":"Colab CLI 已就绪"}</button>`:I='<button class="btn btn-sm btn-primary-soft" data-action="colab-install" title="一键安装 google-colab-cli（隔离虚拟环境 + 软链至 ~/.local/bin/colab）">一键安装 Colab CLI</button>');let w="";if(d){let m=d.install_state||"idle",B=Array.isArray(d.install_log)?d.install_log:[],h=B.length?`<div class="code-block dsh-install-log">${n(B.slice(-10).join(`
-`))}</div>`:"";m==="running"||s.colabInstallSubmitting?w=`
+    <div class="card-list">${w}</div>
+  `}function Vt(){let t=s.snapshot,a=zt(t),n=t.colab_live||{active_sessions:[],active_count:0,cli_options:{}},e=n.active_sessions||[],l=n.cli_options||{available:!1,gpu_candidates:[],gpu_sm_map:{},supports_high_mem:!1},o=l.gpu_candidates||[],r=l.gpu_sm_map,p=t.colab_poller||{status:"idle",logs:[]},g=p.status==="running",d=t.colab_setup||null,C=s.colabInstallSubmitting||d?.install_state==="running",S="";d&&(C?S='<button class="btn btn-sm btn-primary-soft" disabled>安装 Colab CLI 中...</button>':d.installed?S=`<button class="btn btn-sm" data-action="colab-toggle-info" title="查看 Google Colab CLI 运行时状态与重装入口">${s.colabInfoExpanded?"收起 CLI":"Colab CLI 已就绪"}</button>`:S='<button class="btn btn-sm btn-primary-soft" data-action="colab-install" title="一键安装 google-colab-cli（隔离虚拟环境 + 软链至 ~/.local/bin/colab）">一键安装 Colab CLI</button>');let I="";if(d){let m=d.install_state||"idle",B=Array.isArray(d.install_log)?d.install_log:[],$=B.length?`<div class="code-block dsh-install-log">${i(B.slice(-10).join(`
+`))}</div>`:"";m==="running"||s.colabInstallSubmitting?I=`
         <div class="card card-warn">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">正在安装 Google Colab CLI</div>
               <div class="card-meta">
                 <span class="pill pill-warn">安装中</span>
-                <span>${n(d.install_step||d.install_message||"准备环境...")}</span>
+                <span>${i(d.install_step||d.install_message||"准备环境...")}</span>
               </div>
             </div>
           </div>
-          ${h}
+          ${$}
         </div>
-      `:m==="succeeded"?w=`
+      `:m==="succeeded"?I=`
         <div class="card card-ok">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">Google Colab CLI 已就绪</div>
               <div class="card-meta">
                 <span class="pill pill-ok">已安装</span>
-                ${d.colab_version?`<span class="pill pill-muted">colab ${n(d.colab_version)}</span>`:""}
+                ${d.colab_version?`<span class="pill pill-muted">colab ${i(d.colab_version)}</span>`:""}
               </div>
             </div>
             <div class="card-actions">
@@ -809,17 +810,17 @@
             </div>
           </div>
           <div class="card-meta">已完成 <code>google-colab-cli</code> 安装。首次使用请在终端运行 <code>colab usage</code>（或 <code>colab sessions</code>）完成 Google OAuth2 登录，或使用 <code>--auth adc</code>。</div>
-          ${d.colab_bin?`<div class="card-meta">路径：<code>${n(d.colab_bin)}</code></div>`:""}
-          ${h}
+          ${d.colab_bin?`<div class="card-meta">路径：<code>${i(d.colab_bin)}</code></div>`:""}
+          ${$}
         </div>
-      `:m==="failed"?w=`
+      `:m==="failed"?I=`
         <div class="card card-err">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">Google Colab CLI 安装失败</div>
               <div class="card-meta">
                 <span class="pill pill-err">失败</span>
-                <span>${n(d.install_error||d.install_message||"未知错误")}</span>
+                <span>${i(d.install_error||d.install_message||"未知错误")}</span>
               </div>
             </div>
             <div class="card-actions">
@@ -827,16 +828,16 @@
               <button class="btn btn-sm" data-action="colab-dismiss">关闭</button>
             </div>
           </div>
-          ${h}
+          ${$}
         </div>
-      `:s.colabInfoExpanded&&(w=`
+      `:s.colabInfoExpanded&&(I=`
         <div class="card card-info">
           <div class="card-top">
             <div class="card-title-wrap">
               <div class="card-title">Google Colab CLI 运行时</div>
               <div class="card-meta">
                 <span class="pill pill-ok">已就绪</span>
-                ${d.colab_version?`<span class="pill pill-muted">colab ${n(d.colab_version)}</span>`:""}
+                ${d.colab_version?`<span class="pill pill-muted">colab ${i(d.colab_version)}</span>`:""}
               </div>
             </div>
             <div class="card-actions">
@@ -844,86 +845,86 @@
               <button class="btn btn-sm" data-action="colab-install" data-force="1">重装</button>
             </div>
           </div>
-          ${d.colab_bin?`<div class="card-meta">路径：<code>${n(d.colab_bin)}</code></div>`:""}
+          ${d.colab_bin?`<div class="card-meta">路径：<code>${i(d.colab_bin)}</code></div>`:""}
           <div class="card-meta">首次使用可在终端执行 <code>colab usage</code> 完成 Google OAuth2 登录；重装将更新独立虚拟环境中的 <code>google-colab-cli</code>。</div>
         </div>
-      `)}let _=t.colab_keepalive||{enabled:!1,interval_sec:240,sessions:{},total_pings:0,logs:[]},y=!!_.enabled,f=Number(_.interval_sec||240),b=_.sessions||{},c=_.logs||[],u=s.expandedIds.has("colab-keepalive-logs"),v=[120,240,300,600];v.includes(f)||(v.push(f),v.sort((m,B)=>m-B));let T=v.map(m=>`<option value="${m}" ${m===f?"selected":""}>每 ${it(m)}</option>`).join(""),L=`
-    <div class="card ${y?"card-info":""} colab-keepalive-card">
+      `)}let _=t.colab_keepalive||{enabled:!1,interval_sec:240,sessions:{},total_pings:0,logs:[]},w=!!_.enabled,h=Number(_.interval_sec||240),b=_.sessions||{},c=_.logs||[],u=s.expandedIds.has("colab-keepalive-logs"),v=[120,240,300,600];v.includes(h)||(v.push(h),v.sort((m,B)=>m-B));let P=v.map(m=>`<option value="${m}" ${m===h?"selected":""}>每 ${it(m)}</option>`).join(""),T=`
+    <div class="card ${w?"card-info":""} colab-keepalive-card">
       <div class="colab-keepalive-row">
         <div class="colab-keepalive-info">
           <span class="colab-keepalive-title">自动保活</span>
-          <span class="pill ${y?"pill-ok":"pill-muted"}">${y?`保活中 · 每 ${it(f)}`:"已暂停"}</span>
+          <span class="pill ${w?"pill-ok":"pill-muted"}">${w?`保活中 · 每 ${it(h)}`:"已暂停"}</span>
           ${_.total_pings>0?`<span class="colab-keepalive-stat">累计 ${_.total_pings} 次</span>`:""}
-          ${y&&e.length===0?'<span class="colab-keepalive-stat">等待可用实例</span>':""}
+          ${w&&e.length===0?'<span class="colab-keepalive-stat">等待可用实例</span>':""}
         </div>
         <div class="card-actions">
           <select id="colab-keepalive-interval" class="select-mini" title="保活间隔" ${s.colabKeepaliveSubmitting?"disabled":""}>
-            ${T}
+            ${P}
           </select>
           ${c.length>0?`<button class="btn btn-sm" data-action="toggle-expand" data-id="colab-keepalive-logs">${u?"收起日志":"日志"}</button>`:""}
           <button
-            class="btn btn-sm ${y?"btn-secondary":"btn-primary-soft"}"
+            class="btn btn-sm ${w?"btn-secondary":"btn-primary-soft"}"
             data-action="colab-keepalive-toggle"
             ${s.colabKeepaliveSubmitting?"disabled":""}
-          >${s.colabKeepaliveSubmitting?"处理中...":y?"暂停保活":"开启保活"}</button>
+          >${s.colabKeepaliveSubmitting?"处理中...":w?"暂停保活":"开启保活"}</button>
         </div>
       </div>
-      ${u&&c.length>0?`<div class="code-block">${n(c.slice(-10).join(`
+      ${u&&c.length>0?`<div class="code-block">${i(c.slice(-10).join(`
 `))}</div>`:""}
     </div>
-  `,R=s.colabGpu&&o.includes(s.colabGpu)?s.colabGpu:o.includes("A100")?"A100":o[0]||"",M=s.colabSessionName||(R?`colab-${R.toLowerCase()}`:"colab-gpu"),N=typeof i.occupied_count=="number"?i.occupied_count:e.filter(m=>X(m)).length,A=typeof i.idle_count=="number"?i.idle_count:Math.max(0,e.length-N),K=e.length>0?`<div class="gpu-summary-line">占用 ${N} 个 · 空闲 ${A} 个（共 ${e.length} 个实例）</div>`:"",H=e.length===0?`<div class="empty-state">
+  `,R=s.colabGpu&&o.includes(s.colabGpu)?s.colabGpu:o.includes("A100")?"A100":o[0]||"",M=s.colabSessionName||(R?`colab-${R.toLowerCase()}`:"colab-gpu"),N=typeof n.occupied_count=="number"?n.occupied_count:e.filter(m=>Z(m)).length,A=typeof n.idle_count=="number"?n.idle_count:Math.max(0,e.length-N),K=e.length>0?`<div class="gpu-summary-line">占用 ${N} 个 · 空闲 ${A} 个（共 ${e.length} 个实例）</div>`:"",H=e.length===0?`<div class="empty-state">
           <div>当前无已连接 Colab 实例（0 个有效会话）</div>
           <div style="margin-top:4px;font-size:11px;color:var(--fg-3)">实时状态来源：<code>~/.config/colab-cli/sessions.json</code></div>
-        </div>`:`<div class="card-list">${e.map(m=>{let B=s.colabStoppingSessions.has(m.name),h=b[m.name],F=xt(h),q=X(m)?"card-warn card-leased":h?.last_status==="error"?"card-err":"card-ok",O=[];return h?.last_ping_iso&&O.push(`上次保活 ${D(h.last_ping_iso)}`),h?.ping_count>0&&O.push(`已保活 ${h.ping_count} 次`),`
+        </div>`:`<div class="card-list">${e.map(m=>{let B=s.colabStoppingSessions.has(m.name),$=b[m.name],F=xt($),q=Z(m)?"card-warn card-leased":$?.last_status==="error"?"card-err":"card-ok",O=[];return $?.last_ping_iso&&O.push(`上次保活 ${D($.last_ping_iso)}`),$?.ping_count>0&&O.push(`已保活 ${$.ping_count} 次`),`
               <div class="card ${q}">
                 <div class="card-top">
                   <div class="card-title-wrap">
-                    <div class="card-title">${n(m.name)}</div>
+                    <div class="card-title">${i(m.name)}</div>
                     <div class="card-meta">
                       ${kt(m)}
-                      ${m.accelerator?`<span class="pill pill-info">${n(Q(m.accelerator,p,m.accelerator_sm))}</span>`:""}
+                      ${m.accelerator?`<span class="pill pill-info">${i(X(m.accelerator,r,m.accelerator_sm))}</span>`:""}
                       ${m.machine_shape==="HIGH_MEM"?'<span class="pill pill-muted">大内存</span>':""}
                       ${F}
                       ${m.created_at?`<span>${D(m.created_at)}</span>`:""}
                     </div>
                     ${Ct(m)}
-                    ${O.length>0?`<div class="card-meta"><span>${n(O.join(" · "))}</span></div>`:""}
-                    ${h?.last_status==="error"&&h?.last_error?`<div class="card-meta" style="color:var(--err-fg)">保活错误：${n(h.last_error)}</div>`:""}
-                    ${m.endpoint?`<div class="card-meta"><code>${n(m.endpoint)}</code></div>`:""}
+                    ${O.length>0?`<div class="card-meta"><span>${i(O.join(" · "))}</span></div>`:""}
+                    ${$?.last_status==="error"&&$?.last_error?`<div class="card-meta" style="color:var(--err-fg)">保活错误：${i($.last_error)}</div>`:""}
+                    ${m.endpoint?`<div class="card-meta"><code>${i(m.endpoint)}</code></div>`:""}
                   </div>
                   <div class="card-actions">
-                    <button class="btn btn-sm btn-danger-soft" data-action="colab-stop" data-session="${n(m.name)}" ${B?"disabled":""}>${B?"停止中...":"停止实例"}</button>
+                    <button class="btn btn-sm btn-danger-soft" data-action="colab-stop" data-session="${i(m.name)}" ${B?"disabled":""}>${B?"停止中...":"停止实例"}</button>
                   </div>
                 </div>
               </div>
-            `}).join("")}</div>`,S=r.status==="running"?`<span class="pill pill-warn">轮询中 · 第 ${r.attempt||0} 次</span>`:r.status==="acquired"?'<span class="pill pill-ok">已申请成功</span>':r.status==="cancelled"?'<span class="pill pill-muted">已停止</span>':r.status==="error"?'<span class="pill pill-err">异常</span>':'<span class="pill pill-muted">空闲</span>',E=o.length>0?o.map(m=>`<option value="${n(m)}" ${m===R?"selected":""}>${n(Q(m,p))}</option>`).join(""):l.loading?'<option value="">正在读取 colab CLI 型号...</option>':'<option value="">未检测到可用型号</option>',x=r.logs||[],W=`
-    <div class="card ${g?"card-warn":r.status==="acquired"?"card-ok":""}">
+            `}).join("")}</div>`,y=p.status==="running"?`<span class="pill pill-warn">轮询中 · 第 ${p.attempt||0} 次</span>`:p.status==="acquired"?'<span class="pill pill-ok">已申请成功</span>':p.status==="cancelled"?'<span class="pill pill-muted">已停止</span>':p.status==="error"?'<span class="pill pill-err">异常</span>':'<span class="pill pill-muted">空闲</span>',G=o.length>0?o.map(m=>`<option value="${i(m)}" ${m===R?"selected":""}>${i(X(m,r))}</option>`).join(""):l.loading?'<option value="">正在读取 colab CLI 型号...</option>':'<option value="">未检测到可用型号</option>',x=p.logs||[],W=`
+    <div class="card ${g?"card-warn":p.status==="acquired"?"card-ok":""}">
       <div class="card-top">
         <div class="card-title-wrap">
           <div class="card-title">自动轮询申请 Colab GPU</div>
           <div class="card-meta">
-            ${S}
+            ${y}
             <span>间隔 1 分钟 · 单次请求防限流</span>
-            ${g&&r.next_attempt_at?`<span data-colab-countdown="${r.next_attempt_at}">${lt(r.next_attempt_at)}</span>`:""}
+            ${g&&p.next_attempt_at?`<span data-colab-countdown="${p.next_attempt_at}">${lt(p.next_attempt_at)}</span>`:""}
           </div>
         </div>
       </div>
 
       ${!l.available&&l.error?`<div class="banner-warn banner-warn-row">
-              <span>${n(l.error)}</span>
-              ${d&&!d.installed&&!k?'<button class="btn btn-sm btn-primary-soft" data-action="colab-install">一键安装 Colab CLI</button>':""}
+              <span>${i(l.error)}</span>
+              ${d&&!d.installed&&!C?'<button class="btn btn-sm btn-primary-soft" data-action="colab-install">一键安装 Colab CLI</button>':""}
             </div>`:""}
 
       <div class="colab-form-grid">
         <label class="input-wrap" title="候选型号透传自 colab new --help">
           <span class="select-label">GPU 型号</span>
           <select id="colab-gpu-select" ${g||o.length===0?"disabled":""}>
-            ${E}
+            ${G}
           </select>
         </label>
         <label class="input-wrap grow" title="分配到的 Colab 会话名称（colab new -s）">
           <span class="select-label">会话名</span>
-          <input id="colab-session-input" class="input-text" type="text" value="${n(M)}" placeholder="colab-a100" ${g?"disabled":""} />
+          <input id="colab-session-input" class="input-text" type="text" value="${i(M)}" placeholder="colab-a100" ${g?"disabled":""} />
         </label>
         ${l.supports_high_mem?`<label class="checkbox-label" title="透传 --high-mem 参数">
                 <input id="colab-high-mem" type="checkbox" ${s.colabHighMem?"checked":""} ${g?"disabled":""} />
@@ -938,8 +939,8 @@
         <span style="font-size:11px;color:var(--fg-3)">可选型号透传自 <code>colab new --help</code></span>
       </div>
 
-      ${r.probe_output?`<div class="code-block">${n(r.probe_output)}</div>`:""}
-      ${x.length>0?`<div class="code-block">${n(x.slice(-10).join(`
+      ${p.probe_output?`<div class="code-block">${i(p.probe_output)}</div>`:""}
+      ${x.length>0?`<div class="code-block">${i(x.slice(-10).join(`
 `))}</div>`:""}
     </div>
   `;return`
@@ -947,16 +948,16 @@
     <hr class="gpu-section-divider" />
     <div class="section-head">
       <span class="section-title">Colab</span>
-      ${I?`<div class="section-actions">${I}</div>`:""}
+      ${S?`<div class="section-actions">${S}</div>`:""}
     </div>
-    ${w}
-    ${L}
+    ${I}
+    ${T}
     <div class="section-head"><span class="section-title">Colab 实例（${e.length}）</span></div>
     ${K}
     ${H}
     <div class="section-head"><span class="section-title">GPU 轮询申请任务</span></div>
     ${W}
-  `}function Yt(){document.getElementById("tab-bar")?.addEventListener("click",t=>{let a=t.target.closest(".tab");!a||!a.dataset.tab||(s.activeTab=a.dataset.tab,at(),C(),s.activeTab==="github"&&!s.github&&J(!1))}),document.getElementById("sel-session")?.addEventListener("change",async t=>{let a=t.target.value;s.selectedSessionId=a,s.manualSessionPinned=!!(s.hostSessionId&&a!==s.hostSessionId),s.selectedRepoPath="",s.lastRevision=null,s.github=null,s.githubRepoLoaded="",s.hostSessionId||G("save_preferences",{session_id:a,persist_global_session:!0}),await P(!1)}),document.getElementById("sel-repo")?.addEventListener("change",async t=>{let a=t.target.value;s.selectedRepoPath=a,s.lastRevision=null,s.github=null,s.githubRepoLoaded="";let i=s.selectedSessionId||s.snapshot?.active_session_id||"";G("save_preferences",{session_id:i,repo_path:a}),await P(!1),await J(!1)}),document.getElementById("sel-tail")?.addEventListener("change",async t=>{s.tailMb=Number(t.target.value)||6,s.lastRevision=null,await P(!0)}),document.getElementById("btn-unread")?.addEventListener("click",()=>{s.unreadOnly=!s.unreadOnly,nt(),at(),C()}),document.getElementById("btn-mark-reviewed")?.addEventListener("click",async()=>{let t=s.snapshot;if(!t?.active_session_id)return;let a=t.transcript?.latest_step??0,i=t.transcript?.latest_timestamp||void 0;await G("mark_reviewed",{session_id:t.active_session_id,step_index:a,timestamp:i}),$(`已标记审阅至步骤 #${a}`),await P(!0)}),document.getElementById("btn-clear-watermark")?.addEventListener("click",async()=>{let t=s.snapshot?.active_session_id;t&&(await G("clear_watermark",{session_id:t}),s.unreadOnly=!1,$("已重置审阅水位线"),await P(!0))}),document.getElementById("btn-pause")?.addEventListener("click",()=>{s.paused=!s.paused,nt()}),document.getElementById("btn-refresh")?.addEventListener("click",()=>{P(!0),J(!0),$("正在刷新本地与 GitHub 数据...")}),document.getElementById("btn-toggle-steps")?.addEventListener("click",()=>{s.stepsExpanded=!s.stepsExpanded,nt()}),document.getElementById("content")?.addEventListener("change",async t=>{let a=t.target;if(a.id==="colab-gpu-select"){let i=a.value;if(s.colabGpu=i,!s.colabSessionDirty&&i){s.colabSessionName=`colab-${i.toLowerCase()}`;let e=document.getElementById("colab-session-input");e&&(e.value=s.colabSessionName)}}else if(a.id==="colab-high-mem")s.colabHighMem=a.checked;else if(a.id==="colab-keepalive-interval"){let i=Number(a.value)||240;if(!!!s.snapshot?.colab_keepalive?.enabled||s.colabKeepaliveSubmitting)return;s.colabKeepaliveSubmitting=!0,C();try{let l=await et("/api/colab/keepalive/start",{interval_sec:i});l?.ok?$(`已更新自动保活间隔为每 ${it(i)}`):$(`更新保活间隔失败：${l?.error||"未知错误"}`,!0)}catch(l){$(`更新保活间隔失败：${l?.message||l}`,!0)}finally{s.colabKeepaliveSubmitting=!1,await P(!0)}}}),document.getElementById("content")?.addEventListener("input",t=>{let a=t.target;a.id==="colab-session-input"&&(s.colabSessionName=a.value,s.colabSessionDirty=!0)}),document.getElementById("content")?.addEventListener("click",async t=>{let a=t.target.closest("[data-action]");if(!a)return;let i=a.dataset.action;if(i==="goto-tab"&&a.dataset.tab){if(s.activeTab=a.dataset.tab,a.dataset.ghSection&&(s.ghSection=a.dataset.ghSection),a.dataset.inspectSubagent){let l=a.dataset.inspectSubagent;s.expandedIds.add(`sub-${l}`),G("get_subagent_detail",{subagent_id:l}).then(o=>{o&&(s.subagentDetailCache.set(l,o),C())})}at(),C();let e=document.getElementById("content");e&&(e.scrollTop=0),s.activeTab==="github"&&!s.github&&J(!1)}else if(i==="toggle-expand"&&a.dataset.id)s.expandedIds.has(a.dataset.id)?s.expandedIds.delete(a.dataset.id):s.expandedIds.add(a.dataset.id),C();else if(i==="gh-section"&&a.dataset.section)s.ghSection=a.dataset.section,C();else if(i==="gh-toggle-all")s.ghShowAll=!s.ghShowAll,C();else if(i==="refresh-gh")await J(!0);else if(i==="open-url"&&a.dataset.url)await At(a.dataset.url);else if(i==="open-file"&&a.dataset.path)await Nt(a.dataset.path);else if(i==="toggle-diff"&&a.dataset.repo&&a.dataset.file){let e=`${a.dataset.repo}::${a.dataset.file}`;if(s.expandedIds.has(e))s.expandedIds.delete(e),C();else{s.expandedIds.add(e),C();let l=await G("get_file_diff",{repo_path:a.dataset.repo,file_path:a.dataset.file});l&&(s.diffCache.set(e,l),C())}}else if(i==="toggle-commit"&&a.dataset.repo&&a.dataset.hash){let e=a.dataset.repo,l=a.dataset.hash,o=`commit::${e}::${l}`,p=`${e}::${l}`;if(s.expandedIds.has(o))s.expandedIds.delete(o),C();else if(s.expandedIds.add(o),C(),!s.commitFilesCache.has(p)){let r=await G("get_commit_files",{repo_path:e,commit_hash:l});r&&(s.commitFilesCache.set(p,r),C())}}else if(i==="toggle-commit-diff"&&a.dataset.repo&&a.dataset.hash&&a.dataset.file){let e=a.dataset.repo,l=a.dataset.hash,o=a.dataset.file,p=`cdiff::${e}::${l}::${o}`,r=`${e}::${l}::${o}`;if(s.expandedIds.has(p))s.expandedIds.delete(p),C();else if(s.expandedIds.add(p),C(),!s.commitDiffCache.has(r)){let g=await G("get_commit_file_diff",{repo_path:e,commit_hash:l,file_path:o});g&&(s.commitDiffCache.set(r,g),C())}}else if(i==="local-gpu-hold"&&a.dataset.gpuIndex!==void 0){let e=Number(a.dataset.gpuIndex);if(Number.isNaN(e)||s.localGpuHoldingIndices.has(e))return;s.localGpuHoldingIndices.add(e),C(),$(`正在占用本地 GPU ${e}...`);try{let l=await G("local_gpu_hold",{gpu_index:e});l?.ok?$(`已占用本地 GPU ${e}（${U(l.mib)} GB）`):$(`占用 GPU ${e} 失败：${l?.error||"未知错误"}`,!0)}catch(l){$(`占用 GPU ${e} 失败：${l?.message||l}`,!0)}finally{s.localGpuHoldingIndices.delete(e),await P(!0)}}else if(i==="local-gpu-release"&&a.dataset.gpuIndex!==void 0){let e=Number(a.dataset.gpuIndex);if(Number.isNaN(e)||s.localGpuReleasingIndices.has(e))return;s.localGpuReleasingIndices.add(e),C(),$(`正在释放本地 GPU ${e}...`);try{let l=await G("local_gpu_release",{gpu_index:e});l?.ok?$(l.cancelled_pending_rehold?`已取消本地 GPU ${e} 自动回占`:`已释放本地 GPU ${e}`):$(`释放 GPU ${e} 失败：${l?.error||"未知错误"}`,!0)}catch(l){$(`释放 GPU ${e} 失败：${l?.message||l}`,!0)}finally{s.localGpuReleasingIndices.delete(e),await P(!0)}}else if(i==="local-gpu-release-all"){if(s.localGpuReleasingAll)return;s.localGpuReleasingAll=!0,C(),$("正在释放全部已占用本地 GPU...");try{let e=await G("local_gpu_release_all",{});if(!e?.ok)$(`释放全部失败：${e?.error||"未知错误"}`,!0);else{let l=Array.isArray(e.released)?e.released.length:0;$(`已释放 ${l} 张本地 GPU`)}}catch(e){$(`释放全部失败：${e?.message||e}`,!0)}finally{s.localGpuReleasingAll=!1,await P(!0)}}else if(i==="local-gpu-release-lease"&&a.dataset.leaseId){let e=a.dataset.leaseId,l=Number(a.dataset.gpuIndex);Number.isNaN(l)||s.localGpuReleasingIndices.add(l),C();try{let o=await G("local_gpu_release_lease",{lease_id:e});o?.ok?$(o.reheld?`已归还租约并恢复占位 GPU ${o.gpu_index}`:o.pending_rehold?`已归还租约，等待显存释放后自动回占 GPU ${o.gpu_index}`:`已归还租约（GPU ${o.gpu_index}）`):$(`归还租约失败：${o?.error||"未知错误"}`,!0)}catch(o){$(`归还租约失败：${o?.message||o}`,!0)}finally{Number.isNaN(l)||s.localGpuReleasingIndices.delete(l),await P(!0)}}else if(i==="local-gpu-refresh"){if(s.localGpuRefreshing)return;s.localGpuRefreshing=!0,C();try{await G("local_gpu_refresh",{})}catch(e){$(`刷新本地 GPU 失败：${e?.message||e}`,!0)}finally{s.localGpuRefreshing=!1,await P(!0)}}else if(i==="colab-keepalive-toggle"){if(s.colabKeepaliveSubmitting)return;let e=!!s.snapshot?.colab_keepalive?.enabled,l=document.getElementById("colab-keepalive-interval"),o=Number(l?.value||s.snapshot?.colab_keepalive?.interval_sec||240);s.colabKeepaliveSubmitting=!0,C();try{if(e){let p=await et("/api/colab/keepalive/stop",{});p?.ok?$("已暂停 Colab 自动保活"):$(`暂停保活失败：${p?.error||"未知错误"}`,!0)}else{let p=await et("/api/colab/keepalive/start",{interval_sec:o});p?.ok?$(`已开启 Colab 自动保活（每 ${it(o)}）`):$(`开启保活失败：${p?.error||"未知错误"}`,!0)}}catch(p){$(`切换自动保活失败：${p?.message||p}`,!0)}finally{s.colabKeepaliveSubmitting=!1,await P(!0)}}else if(i==="colab-poll-start"){if(s.colabPollSubmitting)return;let e=document.getElementById("colab-gpu-select"),l=document.getElementById("colab-session-input"),o=document.getElementById("colab-high-mem"),p=e?.value||s.colabGpu,r=(l?.value||s.colabSessionName||"").trim(),g=o?o.checked:s.colabHighMem;if(!p){$("请先选择要申请的 GPU 型号",!0);return}s.colabGpu=p,s.colabSessionName=r||`colab-${p.toLowerCase()}`,s.colabHighMem=g,s.colabPollSubmitting=!0,C();try{let d=await G("colab_poll_start",{gpu:p,session_name:s.colabSessionName,high_mem:g,interval_sec:60});d?.ok?$(`已启动 ${Q(p,s.snapshot?.colab_live?.cli_options?.gpu_sm_map)} 轮询申请（每 1 分钟）`):$(`启动轮询失败：${d?.error||"未知错误"}`,!0)}catch(d){$(`启动轮询失败：${d?.message||d}`,!0)}finally{s.colabPollSubmitting=!1,await P(!0)}}else if(i==="colab-poll-stop"){if(s.colabPollSubmitting)return;s.colabPollSubmitting=!0,C();try{await G("colab_poll_stop",{}),$("已停止 Colab GPU 轮询任务")}catch(e){$(`停止轮询失败：${e?.message||e}`,!0)}finally{s.colabPollSubmitting=!1,await P(!0)}}else if(i==="colab-stop"&&a.dataset.session){let e=a.dataset.session;if(s.colabStoppingSessions.has(e))return;s.colabStoppingSessions.add(e),C(),$(`正在停止 Colab 实例 ${e}...`);try{let l=await G("colab_stop",{session_name:e});l?.ok?$(`已停止 Colab 实例 ${e}`):$(`停止失败：${l?.error||"未知错误"}`,!0)}catch(l){$(`停止失败：${l?.message||l}`,!0)}finally{s.colabStoppingSessions.delete(e),await P(!0)}}else if(i==="dsh-install"){if(s.dshInstallSubmitting)return;let e=a.dataset.force==="1",l=a.dataset.configOnly==="1";s.dshInstallSubmitting=!0,C(),$(l?"正在应用 DeepSeek Harness 通用配置...":"已开始后台安装裸版 DeepSeek Harness...");try{let o=await G("dsh_setup_install",{force:e,config_only:l});o?.ok||$(`启动安装失败：${o?.error||"未知错误"}`,!0)}catch(o){$(`启动安装失败：${o?.message||o}`,!0)}finally{s.dshInstallSubmitting=!1,await P(!0)}}else if(i==="dsh-dismiss")try{await G("dsh_setup_dismiss",{})}finally{await P(!0)}else if(i==="dsh-toggle-info")s.dshInfoExpanded=!s.dshInfoExpanded,C();else if(i==="cli-adapters-toggle-info")s.cliAdaptersExpanded=!s.cliAdaptersExpanded,C();else if(i==="dsh-refresh")try{await G("dsh_setup_status",{force:!0}),$("已重新检测 DeepSeek Harness 状态")}finally{await P(!0)}else if(i==="colab-install"){if(s.colabInstallSubmitting)return;let e=a.dataset.force==="1";s.colabInstallSubmitting=!0,C(),$(e?"已开始后台重装 Google Colab CLI...":"已开始后台安装 Google Colab CLI...");try{let l=await G("colab_setup_install",{force:e});l?.ok||$(`启动安装失败：${l?.error||"未知错误"}`,!0)}catch(l){$(`启动安装失败：${l?.message||l}`,!0)}finally{s.colabInstallSubmitting=!1,await P(!0)}}else if(i==="colab-dismiss")try{await G("colab_setup_dismiss",{})}finally{await P(!0)}else if(i==="colab-toggle-info")s.colabInfoExpanded=!s.colabInfoExpanded,C();else if(i==="colab-refresh")try{await G("colab_setup_status",{force:!0}),$("已重新检测 Google Colab CLI 状态")}finally{await P(!0)}else if(i==="inspect-subagent"&&a.dataset.id){let e=a.dataset.id,l=`sub-${e}`;if(s.expandedIds.has(l))s.expandedIds.delete(l),C();else{s.expandedIds.add(l);let o=await G("get_subagent_detail",{subagent_id:e});o&&s.subagentDetailCache.set(e,o),C()}}})}function rt(){ot!==null&&window.clearTimeout(ot);let t=document.hidden?6e3:1e3;ot=window.setTimeout(async()=>{s.paused||await P(!1),rt()},t)}async function Jt(){Yt(),tt(!0),Z=performance.now(),window.addEventListener("message",t=>{let a=t.data?.payload?.conversationId||t.data?.conversationId;typeof a=="string"&&a.trim()&&(window.sidecar&&(window.sidecar.conversationId=a.trim()),tt(!1)&&P(!1))}),await P(!1),rt(),document.addEventListener("visibilitychange",()=>{!document.hidden&&!s.paused&&(tt(!1),P(!1)),rt()}),window.addEventListener("focus",()=>{!s.paused&&tt(!1)&&P(!1)}),window.setInterval(()=>{document.hidden||qt()},1e3)}Jt().catch(t=>{console.error("Review Pane boot error:",t);let a=document.getElementById("content");a&&(a.innerHTML=`<div class="empty-state">初始化失败：${n(t?.message||t)}</div>`)});})();
+  `}function Yt(){document.getElementById("tab-bar")?.addEventListener("click",t=>{let a=t.target.closest(".tab");!a||!a.dataset.tab||(s.activeTab=a.dataset.tab,st(),k(),s.activeTab==="github"&&!s.github&&Q(!1))}),document.getElementById("sel-session")?.addEventListener("change",async t=>{let a=t.target.value;s.selectedSessionId=a,s.manualSessionPinned=!!(s.hostSessionId&&a!==s.hostSessionId),s.selectedRepoPath="",s.lastRevision=null,s.github=null,s.githubRepoLoaded="",s.hostSessionId||L("save_preferences",{session_id:a,persist_global_session:!0}),await E(!1)}),document.getElementById("sel-repo")?.addEventListener("change",async t=>{let a=t.target.value;s.selectedRepoPath=a,s.lastRevision=null,s.github=null,s.githubRepoLoaded="";let n=s.selectedSessionId||s.snapshot?.active_session_id||"";L("save_preferences",{session_id:n,repo_path:a}),await E(!1),await Q(!1)}),document.getElementById("sel-tail")?.addEventListener("change",async t=>{s.tailMb=Number(t.target.value)||6,s.lastRevision=null,await E(!0)}),document.getElementById("btn-unread")?.addEventListener("click",()=>{s.unreadOnly=!s.unreadOnly,V(),st(),k()}),document.getElementById("btn-mark-reviewed")?.addEventListener("click",async()=>{let t=s.snapshot;if(!t?.active_session_id)return;let a=t.transcript?.latest_step??0,n=t.transcript?.latest_timestamp||void 0;await L("mark_reviewed",{session_id:t.active_session_id,step_index:a,timestamp:n}),f(`已标记审阅至步骤 #${a}`),await E(!0)}),document.getElementById("btn-clear-watermark")?.addEventListener("click",async()=>{let t=s.snapshot?.active_session_id;t&&(await L("clear_watermark",{session_id:t}),s.unreadOnly=!1,f("已重置审阅水位线"),await E(!0))}),document.getElementById("btn-update")?.addEventListener("click",async()=>{if(s.pluginUpdating)return;let a=s.snapshot?.plugin_update?.latest_tag||"";s.pluginUpdating=!0,V(),f(`正在更新插件至 ${a||"最新版本"}...`);try{let n=await L("plugin_apply_update",{});if(!n?.ok){s.pluginUpdating=!1,V(),f(`更新失败：${n?.error||"未知错误"}`,!0);return}if(n.already_latest){s.pluginUpdating=!1,V(),f("当前已是最新 Release 版本"),await E(!0);return}f(`已更新至 ${n.updated_to||a}，正在重启面板...`);let e=Date.now()+18e3,l=n.previous_version||"";window.setTimeout(async function o(){try{let r=await fetch("/healthz",{cache:"no-store"});if(r.ok){let p=await r.json().catch(()=>null);if(p?.ok&&(!l||p.version!==l||Date.now()>e-14e3)){window.location.reload();return}}}catch{}Date.now()<e?window.setTimeout(o,500):window.location.reload()},900)}catch(n){s.pluginUpdating=!1,V(),f(`更新失败：${n?.message||n}`,!0)}}),document.getElementById("btn-pause")?.addEventListener("click",()=>{s.paused=!s.paused,V()}),document.getElementById("btn-refresh")?.addEventListener("click",()=>{E(!0),Q(!0),f("正在刷新本地与 GitHub 数据...")}),document.getElementById("btn-toggle-steps")?.addEventListener("click",()=>{s.stepsExpanded=!s.stepsExpanded,V()}),document.getElementById("content")?.addEventListener("change",async t=>{let a=t.target;if(a.id==="colab-gpu-select"){let n=a.value;if(s.colabGpu=n,!s.colabSessionDirty&&n){s.colabSessionName=`colab-${n.toLowerCase()}`;let e=document.getElementById("colab-session-input");e&&(e.value=s.colabSessionName)}}else if(a.id==="colab-high-mem")s.colabHighMem=a.checked;else if(a.id==="colab-keepalive-interval"){let n=Number(a.value)||240;if(!!!s.snapshot?.colab_keepalive?.enabled||s.colabKeepaliveSubmitting)return;s.colabKeepaliveSubmitting=!0,k();try{let l=await nt("/api/colab/keepalive/start",{interval_sec:n});l?.ok?f(`已更新自动保活间隔为每 ${it(n)}`):f(`更新保活间隔失败：${l?.error||"未知错误"}`,!0)}catch(l){f(`更新保活间隔失败：${l?.message||l}`,!0)}finally{s.colabKeepaliveSubmitting=!1,await E(!0)}}}),document.getElementById("content")?.addEventListener("input",t=>{let a=t.target;a.id==="colab-session-input"&&(s.colabSessionName=a.value,s.colabSessionDirty=!0)}),document.getElementById("content")?.addEventListener("click",async t=>{let a=t.target.closest("[data-action]");if(!a)return;let n=a.dataset.action;if(n==="goto-tab"&&a.dataset.tab){if(s.activeTab=a.dataset.tab,a.dataset.ghSection&&(s.ghSection=a.dataset.ghSection),a.dataset.inspectSubagent){let l=a.dataset.inspectSubagent;s.expandedIds.add(`sub-${l}`),L("get_subagent_detail",{subagent_id:l}).then(o=>{o&&(s.subagentDetailCache.set(l,o),k())})}st(),k();let e=document.getElementById("content");e&&(e.scrollTop=0),s.activeTab==="github"&&!s.github&&Q(!1)}else if(n==="toggle-expand"&&a.dataset.id)s.expandedIds.has(a.dataset.id)?s.expandedIds.delete(a.dataset.id):s.expandedIds.add(a.dataset.id),k();else if(n==="gh-section"&&a.dataset.section)s.ghSection=a.dataset.section,k();else if(n==="gh-toggle-all")s.ghShowAll=!s.ghShowAll,k();else if(n==="refresh-gh")await Q(!0);else if(n==="open-url"&&a.dataset.url)await At(a.dataset.url);else if(n==="open-file"&&a.dataset.path)await Nt(a.dataset.path);else if(n==="toggle-diff"&&a.dataset.repo&&a.dataset.file){let e=`${a.dataset.repo}::${a.dataset.file}`;if(s.expandedIds.has(e))s.expandedIds.delete(e),k();else{s.expandedIds.add(e),k();let l=await L("get_file_diff",{repo_path:a.dataset.repo,file_path:a.dataset.file});l&&(s.diffCache.set(e,l),k())}}else if(n==="toggle-commit"&&a.dataset.repo&&a.dataset.hash){let e=a.dataset.repo,l=a.dataset.hash,o=`commit::${e}::${l}`,r=`${e}::${l}`;if(s.expandedIds.has(o))s.expandedIds.delete(o),k();else if(s.expandedIds.add(o),k(),!s.commitFilesCache.has(r)){let p=await L("get_commit_files",{repo_path:e,commit_hash:l});p&&(s.commitFilesCache.set(r,p),k())}}else if(n==="toggle-commit-diff"&&a.dataset.repo&&a.dataset.hash&&a.dataset.file){let e=a.dataset.repo,l=a.dataset.hash,o=a.dataset.file,r=`cdiff::${e}::${l}::${o}`,p=`${e}::${l}::${o}`;if(s.expandedIds.has(r))s.expandedIds.delete(r),k();else if(s.expandedIds.add(r),k(),!s.commitDiffCache.has(p)){let g=await L("get_commit_file_diff",{repo_path:e,commit_hash:l,file_path:o});g&&(s.commitDiffCache.set(p,g),k())}}else if(n==="local-gpu-hold"&&a.dataset.gpuIndex!==void 0){let e=Number(a.dataset.gpuIndex);if(Number.isNaN(e)||s.localGpuHoldingIndices.has(e))return;s.localGpuHoldingIndices.add(e),k(),f(`正在占用本地 GPU ${e}...`);try{let l=await L("local_gpu_hold",{gpu_index:e});l?.ok?f(`已占用本地 GPU ${e}（${U(l.mib)} GB）`):f(`占用 GPU ${e} 失败：${l?.error||"未知错误"}`,!0)}catch(l){f(`占用 GPU ${e} 失败：${l?.message||l}`,!0)}finally{s.localGpuHoldingIndices.delete(e),await E(!0)}}else if(n==="local-gpu-release"&&a.dataset.gpuIndex!==void 0){let e=Number(a.dataset.gpuIndex);if(Number.isNaN(e)||s.localGpuReleasingIndices.has(e))return;s.localGpuReleasingIndices.add(e),k(),f(`正在释放本地 GPU ${e}...`);try{let l=await L("local_gpu_release",{gpu_index:e});l?.ok?f(l.cancelled_pending_rehold?`已取消本地 GPU ${e} 自动回占`:`已释放本地 GPU ${e}`):f(`释放 GPU ${e} 失败：${l?.error||"未知错误"}`,!0)}catch(l){f(`释放 GPU ${e} 失败：${l?.message||l}`,!0)}finally{s.localGpuReleasingIndices.delete(e),await E(!0)}}else if(n==="local-gpu-release-all"){if(s.localGpuReleasingAll)return;s.localGpuReleasingAll=!0,k(),f("正在释放全部已占用本地 GPU...");try{let e=await L("local_gpu_release_all",{});if(!e?.ok)f(`释放全部失败：${e?.error||"未知错误"}`,!0);else{let l=Array.isArray(e.released)?e.released.length:0;f(`已释放 ${l} 张本地 GPU`)}}catch(e){f(`释放全部失败：${e?.message||e}`,!0)}finally{s.localGpuReleasingAll=!1,await E(!0)}}else if(n==="local-gpu-release-lease"&&a.dataset.leaseId){let e=a.dataset.leaseId,l=Number(a.dataset.gpuIndex);Number.isNaN(l)||s.localGpuReleasingIndices.add(l),k();try{let o=await L("local_gpu_release_lease",{lease_id:e});o?.ok?f(o.reheld?`已归还租约并恢复占位 GPU ${o.gpu_index}`:o.pending_rehold?`已归还租约，等待显存释放后自动回占 GPU ${o.gpu_index}`:`已归还租约（GPU ${o.gpu_index}）`):f(`归还租约失败：${o?.error||"未知错误"}`,!0)}catch(o){f(`归还租约失败：${o?.message||o}`,!0)}finally{Number.isNaN(l)||s.localGpuReleasingIndices.delete(l),await E(!0)}}else if(n==="local-gpu-refresh"){if(s.localGpuRefreshing)return;s.localGpuRefreshing=!0,k();try{await L("local_gpu_refresh",{})}catch(e){f(`刷新本地 GPU 失败：${e?.message||e}`,!0)}finally{s.localGpuRefreshing=!1,await E(!0)}}else if(n==="colab-keepalive-toggle"){if(s.colabKeepaliveSubmitting)return;let e=!!s.snapshot?.colab_keepalive?.enabled,l=document.getElementById("colab-keepalive-interval"),o=Number(l?.value||s.snapshot?.colab_keepalive?.interval_sec||240);s.colabKeepaliveSubmitting=!0,k();try{if(e){let r=await nt("/api/colab/keepalive/stop",{});r?.ok?f("已暂停 Colab 自动保活"):f(`暂停保活失败：${r?.error||"未知错误"}`,!0)}else{let r=await nt("/api/colab/keepalive/start",{interval_sec:o});r?.ok?f(`已开启 Colab 自动保活（每 ${it(o)}）`):f(`开启保活失败：${r?.error||"未知错误"}`,!0)}}catch(r){f(`切换自动保活失败：${r?.message||r}`,!0)}finally{s.colabKeepaliveSubmitting=!1,await E(!0)}}else if(n==="colab-poll-start"){if(s.colabPollSubmitting)return;let e=document.getElementById("colab-gpu-select"),l=document.getElementById("colab-session-input"),o=document.getElementById("colab-high-mem"),r=e?.value||s.colabGpu,p=(l?.value||s.colabSessionName||"").trim(),g=o?o.checked:s.colabHighMem;if(!r){f("请先选择要申请的 GPU 型号",!0);return}s.colabGpu=r,s.colabSessionName=p||`colab-${r.toLowerCase()}`,s.colabHighMem=g,s.colabPollSubmitting=!0,k();try{let d=await L("colab_poll_start",{gpu:r,session_name:s.colabSessionName,high_mem:g,interval_sec:60});d?.ok?f(`已启动 ${X(r,s.snapshot?.colab_live?.cli_options?.gpu_sm_map)} 轮询申请（每 1 分钟）`):f(`启动轮询失败：${d?.error||"未知错误"}`,!0)}catch(d){f(`启动轮询失败：${d?.message||d}`,!0)}finally{s.colabPollSubmitting=!1,await E(!0)}}else if(n==="colab-poll-stop"){if(s.colabPollSubmitting)return;s.colabPollSubmitting=!0,k();try{await L("colab_poll_stop",{}),f("已停止 Colab GPU 轮询任务")}catch(e){f(`停止轮询失败：${e?.message||e}`,!0)}finally{s.colabPollSubmitting=!1,await E(!0)}}else if(n==="colab-stop"&&a.dataset.session){let e=a.dataset.session;if(s.colabStoppingSessions.has(e))return;s.colabStoppingSessions.add(e),k(),f(`正在停止 Colab 实例 ${e}...`);try{let l=await L("colab_stop",{session_name:e});l?.ok?f(`已停止 Colab 实例 ${e}`):f(`停止失败：${l?.error||"未知错误"}`,!0)}catch(l){f(`停止失败：${l?.message||l}`,!0)}finally{s.colabStoppingSessions.delete(e),await E(!0)}}else if(n==="dsh-install"){if(s.dshInstallSubmitting)return;let e=a.dataset.force==="1",l=a.dataset.configOnly==="1";s.dshInstallSubmitting=!0,k(),f(l?"正在应用 DeepSeek Harness 通用配置...":"已开始后台安装裸版 DeepSeek Harness...");try{let o=await L("dsh_setup_install",{force:e,config_only:l});o?.ok||f(`启动安装失败：${o?.error||"未知错误"}`,!0)}catch(o){f(`启动安装失败：${o?.message||o}`,!0)}finally{s.dshInstallSubmitting=!1,await E(!0)}}else if(n==="dsh-dismiss")try{await L("dsh_setup_dismiss",{})}finally{await E(!0)}else if(n==="dsh-toggle-info")s.dshInfoExpanded=!s.dshInfoExpanded,k();else if(n==="cli-adapters-toggle-info")s.cliAdaptersExpanded=!s.cliAdaptersExpanded,k();else if(n==="dsh-refresh")try{await L("dsh_setup_status",{force:!0}),f("已重新检测 DeepSeek Harness 状态")}finally{await E(!0)}else if(n==="colab-install"){if(s.colabInstallSubmitting)return;let e=a.dataset.force==="1";s.colabInstallSubmitting=!0,k(),f(e?"已开始后台重装 Google Colab CLI...":"已开始后台安装 Google Colab CLI...");try{let l=await L("colab_setup_install",{force:e});l?.ok||f(`启动安装失败：${l?.error||"未知错误"}`,!0)}catch(l){f(`启动安装失败：${l?.message||l}`,!0)}finally{s.colabInstallSubmitting=!1,await E(!0)}}else if(n==="colab-dismiss")try{await L("colab_setup_dismiss",{})}finally{await E(!0)}else if(n==="colab-toggle-info")s.colabInfoExpanded=!s.colabInfoExpanded,k();else if(n==="colab-refresh")try{await L("colab_setup_status",{force:!0}),f("已重新检测 Google Colab CLI 状态")}finally{await E(!0)}else if(n==="inspect-subagent"&&a.dataset.id){let e=a.dataset.id,l=`sub-${e}`;if(s.expandedIds.has(l))s.expandedIds.delete(l),k();else{s.expandedIds.add(l);let o=await L("get_subagent_detail",{subagent_id:e});o&&s.subagentDetailCache.set(e,o),k()}}})}function rt(){ot!==null&&window.clearTimeout(ot);let t=document.hidden?6e3:1e3;ot=window.setTimeout(async()=>{s.paused||await E(!1),rt()},t)}async function Jt(){Yt(),at(!0),tt=performance.now(),window.addEventListener("message",t=>{let a=t.data?.payload?.conversationId||t.data?.conversationId;typeof a=="string"&&a.trim()&&(window.sidecar&&(window.sidecar.conversationId=a.trim()),at(!1)&&E(!1))}),await E(!1),rt(),document.addEventListener("visibilitychange",()=>{!document.hidden&&!s.paused&&(at(!1),E(!1)),rt()}),window.addEventListener("focus",()=>{!s.paused&&at(!1)&&E(!1)}),window.setInterval(()=>{document.hidden||qt()},1e3)}Jt().catch(t=>{console.error("Review Pane boot error:",t);let a=document.getElementById("content");a&&(a.innerHTML=`<div class="empty-state">初始化失败：${i(t?.message||t)}</div>`)});})();
 </script>
 </body>
 </html>

@@ -43,6 +43,7 @@ from server.proc_tasks import (
     probe_live_run_command_tasks_by_conversation,
     proc_tasks_fingerprint,
 )
+from server.self_update import SelfUpdateManager
 from server.state import ReviewStateStore
 from server.transcript import TranscriptTailer
 
@@ -67,6 +68,7 @@ STORE = ReviewStateStore(_DATA_DIR)
 TAILER = TranscriptTailer()
 PR_STATE_TRACKER = PRStateTracker(store=STORE)
 COLAB_SETUP_MANAGER.set_on_installed(invalidate_colab_cli_options_cache)
+SELF_UPDATE_MANAGER = SelfUpdateManager(ROOT_DIR, STORE.data_dir)
 _LAST_INGESTED_GH_TS: dict[str, str] = {}
 _PERF_LOCK = threading.Lock()
 _PERF_LOG_PATH = STORE.data_dir / "rpc_perf.log"
@@ -236,6 +238,7 @@ def build_local_snapshot(
         "dsh_setup": dsh_setup,
         "colab_setup": colab_setup,
         "cli_adapters": cli_adapters,
+        "plugin_update": SELF_UPDATE_MANAGER.get_state(on_change=lambda: ENGINE.trigger_refresh()),
         "colab_live": live_colab,
         "colab_poller": COLAB_POLLER.get_state(),
         "colab_keepalive": COLAB_KEEPALIVE.get_state(),
@@ -342,6 +345,12 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
                 )
                 for k, v in ((snap.get("colab_keepalive") or {}).get("sessions") or {}).items()
             ),
+        ),
+        "plugin_update": (
+            (snap.get("plugin_update") or {}).get("current_version"),
+            (snap.get("plugin_update") or {}).get("latest_tag"),
+            (snap.get("plugin_update") or {}).get("update_available"),
+            (snap.get("plugin_update") or {}).get("updating"),
         ),
         "gh": (snap.get("github_cached") or {}).get("fetched_at"),
         "wm": snap.get("watermark"),
@@ -620,6 +629,7 @@ class BackgroundSnapshotEngine:
             snap["local_gpu"] = LOCAL_GPU_MANAGER.get_state()
             snap["dsh_setup"] = DSH_SETUP_MANAGER.get_state()
             snap["colab_setup"] = COLAB_SETUP_MANAGER.get_state()
+            snap["plugin_update"] = SELF_UPDATE_MANAGER.get_state(on_change=self.trigger_refresh)
             snap["colab_live"] = get_live_colab_sessions(
                 blocking_cli_probe=False,
                 on_cli_ready=self.trigger_refresh,
@@ -910,6 +920,10 @@ def _action_colab_setup_dismiss(args: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "state": st}
 
 
+def _action_plugin_apply_update(args: dict[str, Any]) -> dict[str, Any]:
+    return SELF_UPDATE_MANAGER.apply_update(on_change=ENGINE.trigger_refresh)
+
+
 ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
     "poll_local_state": _action_poll,
     "get_github_data": _action_github,
@@ -937,6 +951,7 @@ ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
     "colab_setup_status": _action_colab_setup_status,
     "colab_setup_install": _action_colab_setup_install,
     "colab_setup_dismiss": _action_colab_setup_dismiss,
+    "plugin_apply_update": _action_plugin_apply_update,
     "mark_reviewed": _action_mark_reviewed,
     "clear_watermark": _action_clear_watermark,
     "save_preferences": _action_save_prefs,

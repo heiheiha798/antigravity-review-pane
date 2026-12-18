@@ -355,6 +355,17 @@ select option {
 .btn-danger-soft:hover {
   border-color: var(--err-fg);
 }
+.btn-update {
+  background: var(--ok-bg);
+  color: var(--ok-fg);
+  border-color: rgba(34, 197, 94, 0.35);
+  font-weight: 600;
+  padding: 2px 7px;
+  font-size: 11px;
+}
+.btn-update:hover {
+  border-color: var(--ok-fg);
+}
 .btn-secondary {
   background: var(--bg-3);
   color: var(--fg-1);
