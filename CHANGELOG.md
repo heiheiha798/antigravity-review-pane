@@ -3,6 +3,23 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.7] - 2026-12-18
+
+### New Features
+- **AGY Subagent Multi-State Classification & Background Task Visibility**:
+  - Detected active AGY child subagents waiting on background tasks or async wakeups (`not_fully_idle=1` or live `/proc` processes) that were previously hidden while their LLM turn was paused (`CASCADE_RUN_STATUS_IDLE`).
+  - Added distinct subagent state badges in the Sidecar UI: **运行中** (`running`), **等待后台任务** (`waiting_task`, with the exact live background command summary attached), **等待唤醒** (`waiting`), and **停止中** (`cancelling`).
+
+### Major Infrastructure Changes
+- Added single-pass `probe_live_run_command_tasks_by_conversation()` in `server/proc_tasks.py` and expanded `proc_tasks_fingerprint()` across conversations so parent and child background task changes refresh immediately.
+- Added `classify_subagent_state()` and `not_fully_idle` + `/proc` reconciliation in `server/conversations.py` (`list_running_child_subagents()`) and tracked `subagent_state` + `background_tasks` in `server/engine.py` snapshot fingerprints.
+
+### Verification
+- Verified `python3 -m unittest discover -s tests -v` (61/61 passing), clean `npm run build` (`dist/sidecar.html`), `agy plugin validate`, `scripts/create_release.py --tag v0.1.7 --check-versions --render-only`, and live Sidecar verification on active multi-subagent sessions.
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.6] - 2026-12-17
 
 ### New Features

@@ -407,33 +407,137 @@ def subagent_sort_key(item: dict[str, Any]) -> tuple[str, str, str]:
     )
 
 
+def classify_subagent_state(
+    raw_status: str,
+    *,
+    not_fully_idle: bool = False,
+    live_bg_tasks: list[dict[str, Any]] | None = None,
+) -> tuple[str, str, str]:
+    """Classify an AGY subagent's live state into `(subagent_state, label, run_state)`.
+
+    States:
+    - ``running``: LLM / tool turn is actively executing (`CASCADE_RUN_STATUS_RUNNING`).
+    - ``waiting_task``: LLM turn paused (`IDLE`), but live OS `/proc` background `run_command` task(s) are running.
+    - ``waiting``: LLM turn paused (`IDLE`) with `not_fully_idle=1` (waiting on schedule/timer, grandchild subagent, or async wakeup).
+    - ``cancelling``: cancellation in progress (`CANCELLING`).
+    - ``idle``: fully idle / finished.
+    """
+    s = (raw_status or "").upper()
+    if "CANCELLING" in s:
+        return ("cancelling", "停止中", "RUN_STATE_CANCELLING")
+    if "RUNNING" in s or "IN_PROGRESS" in s:
+        return ("running", "运行中", "RUN_STATE_RUNNING")
+    if live_bg_tasks:
+        return ("waiting_task", "等待后台任务", "RUN_STATE_RUNNING")
+    if not_fully_idle:
+        return ("waiting", "等待唤醒", "RUN_STATE_RUNNING")
+    return ("idle", "空闲", "RUN_STATE_IDLE")
+
+
+def _query_active_child_rows(
+    conn: sqlite3.Connection,
+    parent_id: str,
+    limit: int,
+    extra_cids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    try:
+        rows = conn.execute(
+            """
+            SELECT conversation_id, title, preview, step_count, last_modified_time,
+                   status, project_id, agent_name, parent_conversation_id, killed,
+                   COALESCE(not_fully_idle, 0) AS not_fully_idle
+            FROM conversation_summaries
+            WHERE parent_conversation_id = ?
+              AND COALESCE(killed, 0) = 0
+              AND (
+                UPPER(status) LIKE '%RUNNING%'
+                OR UPPER(status) LIKE '%IN_PROGRESS%'
+                OR UPPER(status) LIKE '%CANCELLING%'
+                OR COALESCE(not_fully_idle, 0) != 0
+              )
+            ORDER BY last_modified_time DESC
+            LIMIT ?
+            """,
+            (parent_id, limit),
+        ).fetchall()
+        has_nfi = True
+    except sqlite3.OperationalError:
+        rows = conn.execute(
+            """
+            SELECT conversation_id, title, preview, step_count, last_modified_time,
+                   status, project_id, agent_name, parent_conversation_id, killed
+            FROM conversation_summaries
+            WHERE parent_conversation_id = ?
+              AND COALESCE(killed, 0) = 0
+              AND (
+                UPPER(status) LIKE '%RUNNING%'
+                OR UPPER(status) LIKE '%IN_PROGRESS%'
+                OR UPPER(status) LIKE '%CANCELLING%'
+              )
+            ORDER BY last_modified_time DESC
+            LIMIT ?
+            """,
+            (parent_id, limit),
+        ).fetchall()
+        has_nfi = False
+
+    out = [dict(r) for r in rows]
+    seen = {str(r.get("conversation_id") or "") for r in out}
+
+    missing = [c for c in (extra_cids or []) if c and c not in seen]
+    if missing:
+        placeholders = ",".join("?" for _ in missing)
+        nfi_col = ", COALESCE(not_fully_idle, 0) AS not_fully_idle" if has_nfi else ""
+        try:
+            extra_rows = conn.execute(
+                f"""
+                SELECT conversation_id, title, preview, step_count, last_modified_time,
+                       status, project_id, agent_name, parent_conversation_id, killed{nfi_col}
+                FROM conversation_summaries
+                WHERE parent_conversation_id = ?
+                  AND COALESCE(killed, 0) = 0
+                  AND conversation_id IN ({placeholders})
+                """,
+                (parent_id, *missing),
+            ).fetchall()
+            for r in extra_rows:
+                d = dict(r)
+                cid = str(d.get("conversation_id") or "")
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    out.append(d)
+        except Exception:
+            pass
+    return out
+
+
 def list_running_child_subagents(
     parent_id: str,
     limit: int = 20,
+    *,
+    live_proc_by_cid: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Fast SQL-filtered lookup of ONLY currently RUNNING child subagents (zero IO when none running)."""
+    """Fast lookup of ALL active child subagents (running, waiting on background tasks, or waiting for wakeup)."""
     if not SUMMARIES_DB_PATH.exists():
         return []
+    if live_proc_by_cid is None:
+        try:
+            from server.proc_tasks import probe_live_run_command_tasks_by_conversation
+
+            proc_ok, probed = probe_live_run_command_tasks_by_conversation()
+            live_proc_by_cid = probed if proc_ok else {}
+        except Exception:
+            live_proc_by_cid = {}
+
+    extra_proc_cids = sorted(cid for cid, tasks in live_proc_by_cid.items() if cid and tasks)
     db_key = _db_version_key()
-    cache_k = (f"run:{parent_id}", db_key[0], db_key[1])
+    cache_k = (f"run:{parent_id}", db_key[0], db_key[1], tuple(extra_proc_cids))
     db_rows = _CHILDREN_CACHE.get(cache_k)
     if db_rows is None:
         try:
             conn = sqlite3.connect(f"file:{SUMMARIES_DB_PATH}?mode=ro", uri=True, timeout=1.0)
             conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                """
-                SELECT conversation_id, title, preview, step_count, last_modified_time,
-                       status, project_id, agent_name, parent_conversation_id, killed
-                FROM conversation_summaries
-                WHERE parent_conversation_id = ?
-                  AND (UPPER(status) LIKE '%RUNNING%' OR UPPER(status) LIKE '%IN_PROGRESS%')
-                ORDER BY last_modified_time DESC
-                LIMIT ?
-                """,
-                (parent_id, limit),
-            ).fetchall()
-            db_rows = [dict(r) for r in rows]
+            db_rows = _query_active_child_rows(conn, parent_id, limit, extra_cids=extra_proc_cids)
             conn.close()
         except Exception:
             db_rows = []
@@ -449,6 +553,15 @@ def list_running_child_subagents(
     for row in db_rows:
         cid = row.get("conversation_id") or ""
         if not cid:
+            continue
+        live_bg = live_proc_by_cid.get(cid) or []
+        nfi = bool(row.get("not_fully_idle"))
+        sub_state, sub_state_label, run_state = classify_subagent_state(
+            str(row.get("status") or ""),
+            not_fully_idle=nfi,
+            live_bg_tasks=live_bg,
+        )
+        if sub_state == "idle":
             continue
         tpath = get_transcript_path(cid)
         summary = _read_subagent_tail(tpath)
@@ -469,6 +582,19 @@ def list_running_child_subagents(
             or _normalize_timestamp(summary.get("last_time") or "")
         )
         steps_count = max(int(row.get("step_count") or 0), int(summary.get("steps_count") or 0))
+        bg_summaries = [
+            {
+                "task_id": str(t.get("task_id") or ""),
+                "pid": int(t.get("pid") or 0),
+                "summary": str(t.get("summary") or "")[:120],
+            }
+            for t in live_bg
+        ]
+        active_tool = summary.get("active_tool", "")
+        active_tool_summary = summary.get("active_tool_summary", "")
+        if not active_tool and bg_summaries:
+            active_tool = "run_command"
+            active_tool_summary = bg_summaries[0]["summary"]
         result.append(
             {
                 "id": cid,
@@ -480,15 +606,19 @@ def list_running_child_subagents(
                 "prompt": prompt_preview,
                 "prompt_preview": prompt_preview,
                 "cwd": "",
-                "run_state": "RUN_STATE_RUNNING",
+                "run_state": run_state,
+                "subagent_state": sub_state,
+                "subagent_state_label": sub_state_label,
+                "not_fully_idle": nfi,
+                "background_tasks": bg_summaries,
                 "update_time": update_time,
                 "started_at": _normalize_timestamp(summary.get("started_at") or ""),
                 "elapsed_ms": 0,
                 "step_index": -1,
                 "steps_count": steps_count,
                 "tool_calls_count": int(summary.get("tool_calls_count") or 0),
-                "active_tool": summary.get("active_tool", ""),
-                "active_tool_summary": summary.get("active_tool_summary", ""),
+                "active_tool": active_tool,
+                "active_tool_summary": active_tool_summary,
                 "latest_focus": summary.get("latest_focus", ""),
                 "latest_output": summary.get("latest_output", ""),
                 "last_error": summary.get("last_error", ""),
@@ -815,6 +945,9 @@ def list_running_dsh_subagents(telemetry_dir: Path | None = None) -> list[dict[s
                 "prompt_preview": prompt_preview,
                 "cwd": str(s.get("cwd") or "").strip(),
                 "run_state": "RUN_STATE_RUNNING",
+                "subagent_state": "running",
+                "subagent_state_label": "运行中",
+                "background_tasks": [],
                 "update_time": _normalize_timestamp(str(s.get("updated_at") or default_updated)),
                 "started_at": _normalize_timestamp(str(s.get("started_at") or "")),
                 "elapsed_ms": int(s.get("elapsed_ms") or 0),

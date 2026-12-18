@@ -38,7 +38,11 @@ from server.git_info import (
 from server.github_info import get_cached_github_data, get_github_data
 from server.local_gpu import LOCAL_GPU_MANAGER
 from server.pr_state import PRStateTracker
-from server.proc_tasks import probe_live_run_command_tasks, proc_tasks_fingerprint
+from server.proc_tasks import (
+    probe_live_run_command_tasks,
+    probe_live_run_command_tasks_by_conversation,
+    proc_tasks_fingerprint,
+)
 from server.state import ReviewStateStore
 from server.transcript import TranscriptTailer
 
@@ -168,8 +172,13 @@ def build_local_snapshot(
     )
 
     session_meta = get_session_meta(active_sid) if active_sid else {}
+    proc_authoritative, live_proc_by_cid = probe_live_run_command_tasks_by_conversation()
     agy_subagents = (
-        list_running_child_subagents(active_sid, limit=20)
+        list_running_child_subagents(
+            active_sid,
+            limit=20,
+            live_proc_by_cid=live_proc_by_cid if proc_authoritative else {},
+        )
         if active_sid
         else []
     )
@@ -195,12 +204,8 @@ def build_local_snapshot(
         _feed_pr_state_from_github(gh_cached)
     watermark = STORE.get_watermark(active_sid) if active_sid else None
 
-    proc_authoritative, proc_tasks = (
-        probe_live_run_command_tasks(session_id=active_sid)
-        if active_sid
-        else (False, [])
-    )
-    running_tasks = proc_tasks if proc_authoritative else transcript_data["running_tasks"]
+    proc_tasks = list(live_proc_by_cid.get(active_sid, [])) if (proc_authoritative and active_sid) else []
+    running_tasks = proc_tasks if (proc_authoritative and active_sid) else transcript_data["running_tasks"]
 
     wm_step = watermark["last_reviewed_step"] if watermark else -1
     unread_running = sum(
@@ -350,6 +355,9 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
                 s.get("id"),
                 s.get("source"),
                 s.get("role"),
+                s.get("run_state"),
+                s.get("subagent_state"),
+                tuple((bt.get("task_id"), bt.get("pid")) for bt in (s.get("background_tasks") or [])),
                 s.get("steps_count"),
                 s.get("tool_calls_count"),
                 s.get("active_tool"),
@@ -424,7 +432,7 @@ class BackgroundSnapshotEngine:
                 bytes,
                 int,
                 tuple[tuple[str, int, int], ...],
-                tuple[tuple[str, int, int], ...],
+                tuple[tuple[str, str, int, int], ...],
             ],
         ] = {}
         self._rev_counter = 0

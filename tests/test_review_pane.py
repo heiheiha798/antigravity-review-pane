@@ -2629,6 +2629,114 @@ class TestSubagentObservability(unittest.TestCase):
                 ["cli:s-a1", "cli:s-a2", "cli:s-b", "cli:s-z"],
             )
 
+    def test_child_subagents_not_fully_idle_proc_tasks_and_state_classification(self) -> None:
+        from server import conversations
+
+        self.assertEqual(
+            conversations.classify_subagent_state("CASCADE_RUN_STATUS_RUNNING", not_fully_idle=True),
+            ("running", "运行中", "RUN_STATE_RUNNING"),
+        )
+        self.assertEqual(
+            conversations.classify_subagent_state(
+                "CASCADE_RUN_STATUS_IDLE",
+                not_fully_idle=True,
+                live_bg_tasks=[{"task_id": "task-1", "pid": 123, "summary": "pytest"}],
+            ),
+            ("waiting_task", "等待后台任务", "RUN_STATE_RUNNING"),
+        )
+        self.assertEqual(
+            conversations.classify_subagent_state("CASCADE_RUN_STATUS_IDLE", not_fully_idle=True),
+            ("waiting", "等待唤醒", "RUN_STATE_RUNNING"),
+        )
+        self.assertEqual(
+            conversations.classify_subagent_state("CASCADE_RUN_STATUS_CANCELLING", not_fully_idle=True),
+            ("cancelling", "停止中", "RUN_STATE_CANCELLING"),
+        )
+        self.assertEqual(
+            conversations.classify_subagent_state("CASCADE_RUN_STATUS_IDLE", not_fully_idle=False),
+            ("idle", "空闲", "RUN_STATE_IDLE"),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            brain_dir = root / "brain"
+            db_path = root / "conversation_summaries.db"
+            parent_id = "parent-nfi-1"
+            c_run = "child-a-running"
+            c_wait_task = "child-b-wait-task"
+            c_wait_wake = "child-c-wait-wake"
+            c_wal_lag = "child-d-wal-lag"
+            c_cancel = "child-e-cancelling"
+            c_idle = "child-f-idle"
+            c_killed = "child-g-killed"
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT,
+                    title TEXT,
+                    preview TEXT,
+                    step_count INTEGER,
+                    last_modified_time TEXT,
+                    status TEXT,
+                    project_id TEXT,
+                    agent_name TEXT,
+                    parent_conversation_id TEXT,
+                    killed INTEGER,
+                    not_fully_idle INTEGER
+                )
+                """
+            )
+            rows = [
+                (c_run, "A Running", "", 10, "2026-12-18 00:20:00+00:00", "CASCADE_RUN_STATUS_RUNNING", "", "self", parent_id, 0, 1),
+                (c_wait_task, "B Wait Task", "", 12, "2026-12-18 00:19:00+00:00", "CASCADE_RUN_STATUS_IDLE", "", "self", parent_id, 0, 1),
+                (c_wait_wake, "C Wait Wake", "", 14, "2026-12-18 00:18:00+00:00", "CASCADE_RUN_STATUS_IDLE", "", "self", parent_id, 0, 1),
+                (c_wal_lag, "D WAL Lag", "", 15, "2026-12-18 00:17:00+00:00", "CASCADE_RUN_STATUS_IDLE", "", "self", parent_id, 0, 0),
+                (c_cancel, "E Cancelling", "", 16, "2026-12-18 00:16:00+00:00", "CASCADE_RUN_STATUS_CANCELLING", "", "self", parent_id, 0, 1),
+                (c_idle, "F Done Idle", "", 20, "2026-12-18 00:15:00+00:00", "CASCADE_RUN_STATUS_IDLE", "", "self", parent_id, 0, 0),
+                (c_killed, "G Killed", "", 22, "2026-12-18 00:14:00+00:00", "CASCADE_RUN_STATUS_IDLE", "", "self", parent_id, 1, 1),
+            ]
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+            conn.close()
+
+            live_proc_by_cid = {
+                c_wait_task: [{"task_id": "task-179", "pid": 5555, "summary": "Run diag on GPU 1"}],
+                c_wal_lag: [{"task_id": "task-200", "pid": 6666, "summary": "Compile CUDA kernel"}],
+            }
+
+            with (
+                mock.patch.object(conversations, "BRAIN_DIR", brain_dir),
+                mock.patch.object(conversations, "SUMMARIES_DB_PATH", db_path),
+                mock.patch.object(conversations, "SUMMARIES_WAL_PATH", root / "none.wal"),
+                mock.patch.object(conversations, "ANNOTATIONS_DIR", root / "ann"),
+            ):
+                conversations._CHILDREN_CACHE.clear()
+                subs = conversations.list_running_child_subagents(
+                    parent_id,
+                    limit=20,
+                    live_proc_by_cid=live_proc_by_cid,
+                )
+                by_id = {s["id"]: s for s in subs}
+                self.assertEqual(
+                    [s["id"] for s in subs],
+                    [c_run, c_wait_task, c_wait_wake, c_wal_lag, c_cancel],
+                )
+                self.assertEqual(by_id[c_run]["subagent_state"], "running")
+                self.assertEqual(by_id[c_wait_task]["subagent_state"], "waiting_task")
+                self.assertEqual(by_id[c_wait_task]["background_tasks"][0]["summary"], "Run diag on GPU 1")
+                self.assertEqual(by_id[c_wait_task]["active_tool"], "run_command")
+                self.assertEqual(by_id[c_wait_wake]["subagent_state"], "waiting")
+                self.assertEqual(by_id[c_wal_lag]["subagent_state"], "waiting_task")
+                self.assertEqual(by_id[c_cancel]["subagent_state"], "cancelling")
+                self.assertEqual(by_id[c_cancel]["run_state"], "RUN_STATE_CANCELLING")
+                self.assertNotIn(c_idle, by_id)
+                self.assertNotIn(c_killed, by_id)
+
 
 class _MockLocalGPUManager(LocalGPUManager):
     """Test double that simulates nvidia-smi and holder child processes without touching real GPUs."""

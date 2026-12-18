@@ -93,24 +93,16 @@ def _extract_env_fields(raw_env: bytes) -> tuple[str, str]:
     return conv_id, meta_raw
 
 
-def probe_live_run_command_tasks(
-    session_id: str | None = None,
+def probe_live_run_command_tasks_by_conversation(
     *,
     proc_root: Path = Path("/proc"),
     uid: int | None = None,
-) -> tuple[bool, list[dict[str, Any]]]:
-    """Return `(authoritative, tasks)` of live `run_command` processes for `session_id`.
-
-    `authoritative` is True when `/proc` is readable and at least one live Antigravity
-    `language_server` process is present for the user. When False (e.g. macOS, Windows,
-    or isolated unit tests without a running `language_server`), callers should fall back
-    to structured transcript parsing.
-    """
+) -> tuple[bool, dict[str, list[dict[str, Any]]]]:
+    """Return `(authoritative, {conversation_id: [task, ...]})` for all live `run_command` tasks."""
     if not proc_root.is_dir():
-        return False, []
+        return False, {}
 
     target_uid = os.getuid() if uid is None else uid
-    target_sid = (session_id or "").strip()
 
     # Pass 1: fast stat scan over same-UID processes to construct the process tree.
     procs: dict[int, tuple[str, str, int, int]] = {}
@@ -118,9 +110,10 @@ def probe_live_run_command_tasks(
     ls_pids: list[int] = []
 
     try:
-        entries = list(os.scandir(proc_root))
+        with os.scandir(proc_root) as it:
+            entries = list(it)
     except OSError:
-        return False, []
+        return False, {}
 
     for entry in entries:
         if not entry.name.isdigit():
@@ -145,7 +138,7 @@ def probe_live_run_command_tasks(
             ls_pids.append(pid)
 
     if not ls_pids:
-        return False, []
+        return False, {}
 
     # Collect live descendants strictly owned by Antigravity `language_server` processes.
     # Orphaned daemons reparented to PID 1 are excluded automatically.
@@ -161,7 +154,7 @@ def probe_live_run_command_tasks(
                 queue.append(child)
 
     boot_time = _get_boot_time_epoch(proc_root)
-    grouped: dict[tuple[str, int, str], tuple[int, int, dict[str, Any]]] = {}
+    grouped: dict[tuple[str, int, str], tuple[int, int, str, dict[str, Any]]] = {}
 
     # Pass 2: read structured ANTIGRAVITY_SOURCE_METADATA only for LS descendants.
     for pid in descendant_pids:
@@ -188,7 +181,7 @@ def probe_live_run_command_tasks(
             continue
 
         cid = str(tool.get("conversationId") or meta.get("conversationId") or env_cid or "").strip()
-        if target_sid and cid != target_sid:
+        if not cid:
             continue
 
         raw_step = tool.get("stepIndex")
@@ -235,33 +228,62 @@ def probe_live_run_command_tasks(
             "pid": pid,
             "liveness_source": "proc",
         }
-        grouped[key] = (start_ticks, pid, task_dict)
+        grouped[key] = (start_ticks, pid, cid, task_dict)
 
-    tasks = [item[2] for item in grouped.values()]
-    tasks.sort(key=lambda t: (t["step_index"], t.get("pid", 0)), reverse=True)
-    return True, tasks
+    by_cid: dict[str, list[dict[str, Any]]] = {}
+    for _, _, cid, task_dict in grouped.values():
+        by_cid.setdefault(cid, []).append(task_dict)
+    for tasks in by_cid.values():
+        tasks.sort(key=lambda t: (t["step_index"], t.get("pid", 0)), reverse=True)
+    return True, by_cid
+
+
+def probe_live_run_command_tasks(
+    session_id: str | None = None,
+    *,
+    proc_root: Path = Path("/proc"),
+    uid: int | None = None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Return `(authoritative, tasks)` of live `run_command` processes for `session_id`."""
+    authoritative, by_cid = probe_live_run_command_tasks_by_conversation(
+        proc_root=proc_root,
+        uid=uid,
+    )
+    if not authoritative:
+        return False, []
+    target_sid = (session_id or "").strip()
+    if target_sid:
+        return True, list(by_cid.get(target_sid, []))
+    all_tasks: list[dict[str, Any]] = []
+    for tasks in by_cid.values():
+        all_tasks.extend(tasks)
+    all_tasks.sort(key=lambda t: (t["step_index"], t.get("pid", 0)), reverse=True)
+    return True, all_tasks
 
 
 _FP_CACHE_LOCK = threading.Lock()
-_FP_CACHE: dict[str, tuple[float, tuple[tuple[str, int, int], ...]]] = {}
+_FP_CACHE: dict[str, tuple[float, tuple[tuple[str, str, int, int], ...]]] = {}
 
 
-def proc_tasks_fingerprint(session_id: str | None = None, *, ttl_sec: float = 0.4) -> tuple[tuple[str, int, int], ...]:
-    """Short-TTL fingerprint of live `/proc` tasks for fast poll-path change detection."""
-    sid = (session_id or "").strip()
+def proc_tasks_fingerprint(session_id: str | None = None, *, ttl_sec: float = 0.4) -> tuple[tuple[str, str, int, int], ...]:
+    """Short-TTL fingerprint of live `/proc` tasks across conversations for instant refresh."""
+    cache_key = (session_id or "").strip()
     now = time.monotonic()
     with _FP_CACHE_LOCK:
-        cached = _FP_CACHE.get(sid)
+        cached = _FP_CACHE.get(cache_key)
         if cached is not None and (now - cached[0]) < ttl_sec:
             return cached[1]
-    supported, tasks = probe_live_run_command_tasks(session_id=sid)
-    fp: tuple[tuple[str, int, int], ...] = (
-        tuple((str(t.get("task_id") or t.get("id")), int(t.get("step_index") or -1), int(t.get("pid") or 0)) for t in tasks)
-        if supported
-        else ()
-    )
+    supported, by_cid = probe_live_run_command_tasks_by_conversation()
+    if not supported:
+        fp: tuple[tuple[str, str, int, int], ...] = ()
+    else:
+        rows: list[tuple[str, str, int, int]] = []
+        for cid, tasks in sorted(by_cid.items()):
+            for t in tasks:
+                rows.append((cid, str(t.get("task_id") or t.get("id")), int(t.get("step_index") or -1), int(t.get("pid") or 0)))
+        fp = tuple(rows)
     with _FP_CACHE_LOCK:
         if len(_FP_CACHE) > 32:
             _FP_CACHE.clear()
-        _FP_CACHE[sid] = (now, fp)
+        _FP_CACHE[cache_key] = (now, fp)
     return fp

@@ -297,11 +297,31 @@ function renderSubagentTitle(s: any): string {
   return `子 Agent ${String(s.id || '').slice(0, 8)}`;
 }
 
+function isSubagentActive(s: any): boolean {
+  return s?.run_state === 'RUN_STATE_RUNNING' || s?.run_state === 'RUN_STATE_CANCELLING';
+}
+
+function renderSubagentStatePill(s: any): string {
+  const st = String(s?.subagent_state || '').trim();
+  const label = String(s?.subagent_state_label || '').trim();
+  if (st === 'waiting_task') {
+    return `<span class="pill pill-warn">${esc(label || '等待后台任务')}</span>`;
+  }
+  if (st === 'waiting') {
+    return `<span class="pill pill-info">${esc(label || '等待唤醒')}</span>`;
+  }
+  if (st === 'cancelling' || s?.run_state === 'RUN_STATE_CANCELLING') {
+    return `<span class="pill pill-err">${esc(label || '停止中')}</span>`;
+  }
+  return `<span class="pill pill-ok">${esc(label || '运行中')}</span>`;
+}
+
 function renderSubagentPills(s: any): string {
   const model = shortModelName(s.model);
+  const statePill = renderSubagentStatePill(s);
   if (s.source === 'dsh') {
     return [
-      '<span class="pill pill-ok">运行中</span>',
+      statePill,
       '<span class="pill pill-dsh">DeepSeek</span>',
       model ? `<span class="pill pill-model">${esc(model)}</span>` : '',
       s.reasoning_effort ? `<span class="pill pill-reasoning">${esc(s.reasoning_effort)}</span>` : '',
@@ -310,7 +330,7 @@ function renderSubagentPills(s: any): string {
   if (s.source === 'cli') {
     const adapterLabel = String(s.adapter_label || s.adapter || 'CLI');
     return [
-      '<span class="pill pill-ok">运行中</span>',
+      statePill,
       `<span class="pill pill-cli">${esc(adapterLabel)}</span>`,
       model ? `<span class="pill pill-model">${esc(model)}</span>` : '',
       s.reasoning_effort ? `<span class="pill pill-reasoning">${esc(s.reasoning_effort)}</span>` : '',
@@ -318,7 +338,7 @@ function renderSubagentPills(s: any): string {
   }
   const typeTag = s.type_name ? `AGY · ${s.type_name}` : 'AGY';
   return [
-    '<span class="pill pill-ok">运行中</span>',
+    statePill,
     `<span class="pill pill-info">${esc(typeTag)}</span>`,
     model ? `<span class="pill pill-model">${esc(model)}</span>` : '',
   ].join('');
@@ -340,9 +360,21 @@ function renderSubagentMetaLine(s: any): string {
 
 function renderSubagentActivityLines(s: any): string {
   const lines: string[] = [];
+  const bgTasks: any[] = Array.isArray(s.background_tasks) ? s.background_tasks : [];
+  if (bgTasks.length > 0) {
+    const label = bgTasks.length > 1 ? `后台任务（${bgTasks.length}）` : '后台任务';
+    const text = bgTasks
+      .slice(0, 2)
+      .map((bt: any) => String(bt?.summary || bt?.task_id || '').trim())
+      .filter(Boolean)
+      .join('；');
+    if (text) {
+      lines.push(`<div class="card-meta subagent-activity">${label}：${esc(text)}</div>`);
+    }
+  }
   if (s.latest_focus) {
     lines.push(`<div class="card-meta subagent-activity">当前焦点：${esc(s.latest_focus)}</div>`);
-  } else if (s.active_tool) {
+  } else if (s.active_tool && !(bgTasks.length > 0 && s.active_tool === 'run_command')) {
     const summary = s.active_tool_summary ? ` — ${esc(s.active_tool_summary)}` : '';
     lines.push(`<div class="card-meta subagent-activity">当前工具：<code>${esc(s.active_tool)}</code>${summary}</div>`);
   }
@@ -842,7 +874,7 @@ function renderAttentionTab(): string {
   const isSessionRunning = snap.session_meta?.run_state === 'RUN_STATE_RUNNING';
 
   const runningTasks: any[] = snap.transcript?.running_tasks || [];
-  const runningSubs: any[] = (snap.subagents || []).filter((s: any) => s.run_state === 'RUN_STATE_RUNNING');
+  const runningSubs: any[] = (snap.subagents || []).filter((s: any) => isSubagentActive(s));
   const liveColabSessions: any[] = snap.colab_live?.active_sessions || [];
   const colabPoller: any = snap.colab_poller || { status: 'idle' };
   const isColabPolling = colabPoller.status === 'running';
@@ -1520,7 +1552,7 @@ function renderActivityTab(): string {
   const colabPoller: any = snap.colab_poller || { status: 'idle' };
   const isColabPolling = colabPoller.status === 'running';
   const runningSubs: any[] = (snap.subagents || []).filter(
-    (s: any) => s.run_state === 'RUN_STATE_RUNNING',
+    (s: any) => isSubagentActive(s),
   );
   const totalRunningTasks = runningTasks.length + (isColabPolling ? 1 : 0);
 
