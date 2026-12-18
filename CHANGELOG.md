@@ -3,6 +3,21 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.8] - 2026-12-18
+
+### New Features
+- **Consistent Harness Naming for `dsh` Subagents**:
+  - Replaced the hardcoded vendor/model label `DeepSeek` on `dsh` subagent pills and default titles with the harness name `DeepSeek Harness` (reading `adapter_label` from `agents.json` / user overrides), aligning cleanly alongside `Qoder CLI CN` and `AGY`.
+
+### Major Infrastructure Changes
+- Exposed `adapter` and `adapter_label` consistently for `dsh` subagents in `server/conversations.py` (`list_running_dsh_subagents()` / `get_dsh_subagent_detail()`) and wired `ui/src/app.ts` to render `adapter_label` dynamically.
+
+### Verification
+- Verified `python3 -m unittest discover -s tests -v` (61/61 passing), clean `npm run build` (`dist/sidecar.html`), `agy plugin validate`, and `scripts/create_release.py --tag v0.1.8 --check-versions --render-only`.
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.7] - 2026-12-18
 
 ### New Features

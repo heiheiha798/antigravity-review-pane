@@ -931,8 +931,10 @@ def list_running_dsh_subagents(telemetry_dir: Path | None = None) -> list[dict[s
                 type_name = adapter
             else:
                 adapter = "dsh"
-                adapter_label = "DeepSeek"
-                role = str(s.get("role") or "").strip() or f"DeepSeek {sid[-8:]}"
+                adapter_label = str(
+                    s.get("adapter_label") or default_adapter_label or "DeepSeek Harness"
+                ).strip()
+                role = str(s.get("role") or "").strip() or f"{adapter_label} {sid[-8:]}"
                 type_name = "dsh"
             item: dict[str, Any] = {
                 "id": full_id,
@@ -962,9 +964,8 @@ def list_running_dsh_subagents(telemetry_dir: Path | None = None) -> list[dict[s
                 "usage": usage,
                 "has_transcript": bool(s.get("recent_events") or latest_output),
             }
-            if src == "cli":
-                item["adapter"] = adapter
-                item["adapter_label"] = adapter_label
+            item["adapter"] = adapter
+            item["adapter_label"] = adapter_label
             result.append(item)
     result.sort(key=subagent_sort_key)
     return result
@@ -1002,9 +1003,11 @@ def get_dsh_subagent_detail(
             prefix = "cli" if src == "cli" else "dsh"
             adapter = str(s.get("adapter") or default_adapter or ("cli" if src == "cli" else "dsh")).strip()
             adapter_label = str(
-                s.get("adapter_label") or default_adapter_label or (adapter if src == "cli" else "DeepSeek")
+                s.get("adapter_label")
+                or default_adapter_label
+                or (adapter if src == "cli" else "DeepSeek Harness")
             ).strip()
-            default_title = f"{adapter_label} {target_sid[-8:]}" if src == "cli" else f"DeepSeek {target_sid[-8:]}"
+            default_title = f"{adapter_label} {target_sid[-8:]}"
             meta: dict[str, Any] = {
                 "id": f"{prefix}:{target_sid}",
                 "title": str(s.get("role") or "").strip() or default_title,
@@ -1052,7 +1055,7 @@ def get_dsh_subagent_detail(
                 "events": events[-30:],
             }
     fallback_source = expected_source or "dsh"
-    fallback_prefix = "CLI Agent" if fallback_source == "cli" else "DeepSeek"
+    fallback_prefix = "CLI Agent" if fallback_source == "cli" else "DeepSeek Harness"
     return {
         "meta": {
             "id": subagent_id,

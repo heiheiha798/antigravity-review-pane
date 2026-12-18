@@ -289,7 +289,10 @@ function formatSubagentCachePct(s: any): number | null {
 
 function renderSubagentTitle(s: any): string {
   if (s.role) return String(s.role);
-  if (s.source === 'dsh') return `DeepSeek ${String(s.id || '').slice(-8)}`;
+  if (s.source === 'dsh') {
+    const label = String(s.adapter_label || 'DeepSeek Harness');
+    return `${label} ${String(s.id || '').slice(-8)}`;
+  }
   if (s.source === 'cli') {
     const label = String(s.adapter_label || s.adapter || 'CLI Agent');
     return `${label} ${String(s.id || '').slice(-8)}`;
@@ -320,9 +323,10 @@ function renderSubagentPills(s: any): string {
   const model = shortModelName(s.model);
   const statePill = renderSubagentStatePill(s);
   if (s.source === 'dsh') {
+    const harnessLabel = String(s.adapter_label || 'DeepSeek Harness');
     return [
       statePill,
-      '<span class="pill pill-dsh">DeepSeek</span>',
+      `<span class="pill pill-dsh">${esc(harnessLabel)}</span>`,
       model ? `<span class="pill pill-model">${esc(model)}</span>` : '',
       s.reasoning_effort ? `<span class="pill pill-reasoning">${esc(s.reasoning_effort)}</span>` : '',
     ].join('');
