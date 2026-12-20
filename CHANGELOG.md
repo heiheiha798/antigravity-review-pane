@@ -3,6 +3,20 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.11] - 2026-12-20
+
+### New Features
+- **NVML v2 Memory Accounting Support (`server/local_gpu.py`)**:
+  - Added `_NvmlMemoryV2` (`nvmlDeviceGetMemoryInfo_v2`) support in `_NVMLQueryClient` with automatic fallback to legacy v1 `nvmlDeviceGetMemoryInfo` on older NVIDIA drivers.
+
+### Major Infrastructure Changes
+- **Fix Idle A800 Misclassification & Post-Lease Re-Hold Failure (`server/local_gpu.py`, `tests/test_review_pane.py`)**:
+  - Excluded driver/ECC reserved VRAM (`768 MiB` on A800-80GB + Driver 580) from `memory_used_mib` via NVML v2, fixing the `v0.1.10` regression where empty 0-process GPUs reported `768 MiB > IDLE_MEM_THRESHOLD_MIB (500 MiB)`, appeared as `other_busy`, and aborted post-lease `pending_rehold`.
+  - Added unit regression test `test_nvml_query_client_prefers_memory_info_v2_excluding_driver_reserved` (`72/72` passing).
+
+### Verification
+- Verified `python3 -m unittest discover -s tests` (`72/72` passing), live A800 GPU 1 query (`memory_used_mib = 0`), and `scripts/create_release.py --tag v0.1.11 --check-versions --render-only`.
+
 ## [0.1.10] - 2026-12-18
 
 ### New Features

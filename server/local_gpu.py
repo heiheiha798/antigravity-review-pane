@@ -77,6 +77,19 @@ class _NvmlMemory(ctypes.Structure):
     ]
 
 
+class _NvmlMemoryV2(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint),
+        ("total", ctypes.c_ulonglong),
+        ("reserved", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    ]
+
+
+_NVML_MEMORY_V2_VERSION = ctypes.sizeof(_NvmlMemoryV2) | (2 << 24)
+
+
 class _NvmlUtilization(ctypes.Structure):
     _fields_ = [
         ("gpu", ctypes.c_uint),
@@ -118,6 +131,7 @@ class _NVMLQueryClient:
         self._initialized = False
         self._disabled = False
         self._get_procs_fn: Any = None
+        self._get_mem_v2_fn: Any = None
 
     def _ensure_init_locked(self) -> bool:
         if self._initialized and self._lib is not None:
@@ -150,6 +164,11 @@ class _NVMLQueryClient:
             lib.nvmlDeviceGetName.restype = ctypes.c_int
             lib.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
             lib.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
+            get_mem_v2 = getattr(lib, "nvmlDeviceGetMemoryInfo_v2", None)
+            if get_mem_v2 is not None:
+                get_mem_v2.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemoryV2)]
+                get_mem_v2.restype = ctypes.c_int
+            self._get_mem_v2_fn = get_mem_v2
             lib.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlUtilization)]
             lib.nvmlDeviceGetUtilizationRates.restype = ctypes.c_int
 
@@ -197,12 +216,22 @@ class _NVMLQueryClient:
                     gpu_name = ""
                     if lib.nvmlDeviceGetName(handle, name_buf, 96) == 0:
                         gpu_name = name_buf.value.decode("utf-8", errors="replace").strip()
-                    mem = _NvmlMemory()
                     mem_total = mem_used = mem_free = 0
-                    if lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) == 0:
-                        mem_total = max(0, int(mem.total // (1024 * 1024)))
-                        mem_used = max(0, int(mem.used // (1024 * 1024)))
-                        mem_free = max(0, int(mem.free // (1024 * 1024)))
+                    mem_ok = False
+                    if self._get_mem_v2_fn is not None:
+                        mem2 = _NvmlMemoryV2()
+                        mem2.version = _NVML_MEMORY_V2_VERSION
+                        if self._get_mem_v2_fn(handle, ctypes.byref(mem2)) == 0:
+                            mem_total = max(0, int(mem2.total // (1024 * 1024)))
+                            mem_used = max(0, int(mem2.used // (1024 * 1024)))
+                            mem_free = max(0, int(mem2.free // (1024 * 1024)))
+                            mem_ok = True
+                    if not mem_ok:
+                        mem = _NvmlMemory()
+                        if lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) == 0:
+                            mem_total = max(0, int(mem.total // (1024 * 1024)))
+                            mem_used = max(0, int(mem.used // (1024 * 1024)))
+                            mem_free = max(0, int(mem.free // (1024 * 1024)))
                     util = _NvmlUtilization()
                     util_gpu = 0
                     if lib.nvmlDeviceGetUtilizationRates(handle, ctypes.byref(util)) == 0:

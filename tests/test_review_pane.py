@@ -4861,6 +4861,68 @@ class TestColabSetup(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_nvml_query_client_prefers_memory_info_v2_excluding_driver_reserved(self) -> None:
+        """NVML v2 must report used=0 (excluding 768 MiB driver reserved) so empty A800 GPUs stay idle."""
+        import ctypes
+        from server.local_gpu import _NVMLQueryClient, _NVML_MEMORY_V2_VERSION
+
+        mib = 1024 * 1024
+
+        class _FakeNvmlLib:
+            def nvmlDeviceGetCount_v2(self, count_ptr):
+                count_ptr._obj.value = 1
+                return 0
+
+            def nvmlDeviceGetHandleByIndex_v2(self, idx, handle_ptr):
+                handle_ptr._obj.value = 0x1234
+                return 0
+
+            def nvmlDeviceGetUUID(self, handle, buf, size):
+                buf.value = b"GPU-empty-a800"
+                return 0
+
+            def nvmlDeviceGetName(self, handle, buf, size):
+                buf.value = b"NVIDIA A800-SXM4-80GB"
+                return 0
+
+            def nvmlDeviceGetMemoryInfo(self, handle, mem_ptr):
+                # Legacy v1 folds 768 MiB driver/ECC reserved memory into used.
+                mem_ptr._obj.total = 81920 * mib
+                mem_ptr._obj.free = 81151 * mib
+                mem_ptr._obj.used = 768 * mib
+                return 0
+
+            def nvmlDeviceGetMemoryInfo_v2(self, handle, mem_ptr):
+                assert mem_ptr._obj.version == _NVML_MEMORY_V2_VERSION
+                mem_ptr._obj.total = 81920 * mib
+                mem_ptr._obj.reserved = 768 * mib
+                mem_ptr._obj.free = 81151 * mib
+                mem_ptr._obj.used = 0
+                return 0
+
+            def nvmlDeviceGetUtilizationRates(self, handle, util_ptr):
+                util_ptr._obj.gpu = 0
+                util_ptr._obj.memory = 0
+                return 0
+
+            def nvmlDeviceGetComputeRunningProcesses_v3(self, handle, cnt_ptr, procs):
+                cnt_ptr._obj.value = 0
+                return 0
+
+        fake_lib = _FakeNvmlLib()
+        client = _NVMLQueryClient()
+        client._lib = fake_lib
+        client._initialized = True
+        client._get_mem_v2_fn = fake_lib.nvmlDeviceGetMemoryInfo_v2
+        client._get_procs_fn = fake_lib.nvmlDeviceGetComputeRunningProcesses_v3
+
+        ok, gpus, apps, err = client.query()
+        self.assertTrue(ok, err)
+        self.assertEqual(apps, [])
+        self.assertEqual(len(gpus), 1)
+        self.assertEqual(gpus[0]["memory_used_mib"], 0)
+        self.assertEqual(gpus[0]["memory_free_mib"], 81151)
+
 
 if __name__ == "__main__":
     unittest.main()
