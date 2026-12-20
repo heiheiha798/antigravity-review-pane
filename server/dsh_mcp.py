@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import os
+import random
+import re
 import signal
 import subprocess
 import sys
@@ -28,8 +30,120 @@ from server.dsh_setup import (
 )
 
 
-MCP_SERVER_INFO = {"name": "review-pane-dsh-deepseek", "version": "1.2.0"}
+MCP_SERVER_INFO = {"name": "review-pane-dsh-deepseek", "version": "1.3.0"}
 DEFAULT_TIMEOUT_MS = int(os.environ.get("DSH_TIMEOUT_MS", "300000"))
+DEFAULT_RETRY_MAX_ATTEMPTS = max(0, int(os.environ.get("DSH_RETRY_MAX_ATTEMPTS", "6")))
+DEFAULT_RETRY_BASE_SEC = max(0.0, float(os.environ.get("DSH_RETRY_BASE_SEC", "5.0")))
+DEFAULT_RETRY_MAX_SEC = max(DEFAULT_RETRY_BASE_SEC, float(os.environ.get("DSH_RETRY_MAX_SEC", "45.0")))
+
+_NON_RETRYABLE_STATUS_RE = re.compile(
+    r"(?:^|[\s:\(\[\{=])(400|401|403|404|422)(?:$|[\s:\)\]\},;])"
+)
+_RETRYABLE_STATUS_RE = re.compile(
+    r"(?:^|[\s:\(\[\{=])(408|429|500|502|503|504|520|522|524|529)(?:$|[\s:\)\]\},;])"
+)
+_NON_RETRYABLE_TOKENS = (
+    "invalid_api_key",
+    "incorrect api key",
+    "authentication_error",
+    "unauthorized",
+    "permission_denied",
+    "insufficient_quota",
+    "insufficient_balance",
+    "billing",
+    "context_length_exceeded",
+    "maximum context length",
+    "invalid_request_error",
+    "model_not_found",
+    "content_policy",
+    "content_filter",
+)
+_RETRYABLE_TOKENS = (
+    "upstream_unavailable",
+    "no upstream available",
+    "暂无可用渠道",
+    "service unavailable",
+    "temporarily unavailable",
+    "overloaded",
+    "rate_limit",
+    "rate limit",
+    "too many requests",
+    "bad gateway",
+    "gateway timeout",
+    "server_error",
+    "internal_server_error",
+    "econnreset",
+    "etimedout",
+    "econnrefused",
+    "ehostunreach",
+    "enotfound",
+    "epipe",
+    "socket hang up",
+    "connection reset",
+    "connection closed",
+    "remote end closed",
+    "broken pipe",
+    "stream disconnected",
+    "fetch failed",
+    "network error",
+    "timed out",
+    "timeout",
+    "try again later",
+    "please retry",
+)
+_RETRYABLE_CODES = frozenset({"SERVER", "NETWORK", "TIMEOUT", "RATE_LIMIT", "OVERLOADED", "UNAVAILABLE"})
+
+_MID_TURN_RESUME_PROMPT = (
+    "The previous upstream model API call encountered a transient error mid-turn. "
+    "Your prior conversation history, reasoning context, and tool results in this session are intact. "
+    "Continue directly from where you left off and finish the task."
+)
+
+
+def _error_text_and_code(error: Any) -> tuple[str, str]:
+    if error is None:
+        return ("", "")
+    if isinstance(error, dict):
+        parts = []
+        for k in ("message", "type", "code", "status", "detail", "error"):
+            v = error.get(k)
+            if v is not None:
+                parts.append(str(v))
+        return (" ".join(parts), str(error.get("code") or "").strip().upper())
+    return (str(error), "")
+
+
+def is_transient_api_error(error: Any) -> bool:
+    """Return True when an upstream model/network error is transient and safe to auto-retry."""
+    text, code = _error_text_and_code(error)
+    if not text and not code:
+        return False
+    low = text.lower()
+    if any(tok in low for tok in _NON_RETRYABLE_TOKENS):
+        return False
+    if _NON_RETRYABLE_STATUS_RE.search(low):
+        return False
+    if _RETRYABLE_STATUS_RE.search(low):
+        return True
+    if any(tok in low for tok in _RETRYABLE_TOKENS):
+        return True
+    if code in _RETRYABLE_CODES:
+        return True
+    return False
+
+
+def compute_retry_delay(
+    attempt: int,
+    *,
+    base_sec: float = DEFAULT_RETRY_BASE_SEC,
+    max_sec: float = DEFAULT_RETRY_MAX_SEC,
+) -> float:
+    """Compute exponential backoff delay (attempt >= 1) with +/-20% jitter."""
+    if base_sec <= 0.0:
+        return 0.0
+    raw = min(max_sec, base_sec * (2.0 ** max(0, attempt - 1)))
+    jitter = random.uniform(0.8, 1.2)
+    return max(0.0, min(max_sec, raw * jitter))
 
 
 def _utc_now_iso() -> str:
@@ -121,6 +235,8 @@ def _create_turn_collector() -> dict[str, Any]:
             "lastTotalTokens": 0,
         },
         "reason": None,
+        "retries": 0,
+        "last_retry_error": None,
     }
 
 
@@ -148,6 +264,9 @@ class DshSdkRuntime:
         dsh_home: Path | None = None,
         runtime_dir: Path | None = None,
         default_cwd: str | None = None,
+        retry_max_attempts: int | None = None,
+        retry_base_sec: float | None = None,
+        retry_max_sec: float | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._start_lock = threading.Lock()
@@ -159,7 +278,20 @@ class DshSdkRuntime:
         self._req_seq = 1
         self._ready = False
         self._shutting_down = False
+        self._shutdown_event = threading.Event()
         self._sessions: dict[str, dict[str, Any]] = {}
+
+        self._retry_max_attempts = (
+            max(0, int(retry_max_attempts)) if retry_max_attempts is not None else DEFAULT_RETRY_MAX_ATTEMPTS
+        )
+        self._retry_base_sec = (
+            max(0.0, float(retry_base_sec)) if retry_base_sec is not None else DEFAULT_RETRY_BASE_SEC
+        )
+        self._retry_max_sec = (
+            max(self._retry_base_sec, float(retry_max_sec))
+            if retry_max_sec is not None
+            else max(self._retry_base_sec, DEFAULT_RETRY_MAX_SEC)
+        )
 
         self._telemetry_dir = Path(telemetry_dir) if telemetry_dir is not None else _resolve_telemetry_dir()
         self._telemetry_file = self._telemetry_dir / f"dsh_subagents_{os.getpid()}.json"
@@ -391,10 +523,16 @@ class DshSdkRuntime:
         sess = self._sessions.get(session_id)
         if sess is None:
             now_iso = _utc_now_iso()
+            done_ev = threading.Event()
+            done_ev.set()
             sess = {
                 "session_id": session_id,
                 "live": False,
                 "status": "idle",
+                "supervising": False,
+                "turn_done_event": done_ev,
+                "turn_result": None,
+                "turn_exception": None,
                 "cwd": cwd or self._default_cwd,
                 "role": "DeepSeek Subagent",
                 "prompt_preview": "",
@@ -479,9 +617,15 @@ class DshSdkRuntime:
             sid = str(params.get("sessionId") or "")
             if not sid:
                 return
+            new_status = str(params.get("status") or "idle")
             with self._lock:
                 sess = self._get_or_create_track_locked(sid)
-                sess["status"] = str(params.get("status") or "idle")
+                # While our turn supervisor is managing automatic transient-API retries,
+                # suppress premature SDK "idle" transitions so telemetry watchers stay
+                # cleanly on "running" until the turn truly succeeds or exhausts retries.
+                if sess.get("supervising") and new_status != "running":
+                    return
+                sess["status"] = new_status
                 sess["updated_at"] = _utc_now_iso()
             self._flush_telemetry()
             return
@@ -673,6 +817,193 @@ class DshSdkRuntime:
 
         return sess
 
+    def _send_prompt_with_retry(self, sid: str, prompt: str, turn_collector: dict[str, Any]) -> Any:
+        attempts = 0
+        while True:
+            try:
+                return self.request(
+                    "session/prompt",
+                    {"sessionId": sid, "contentBlocks": [{"type": "text", "text": prompt}]},
+                    timeout_ms=60_000,
+                )
+            except Exception as exc:
+                if (
+                    not is_transient_api_error(exc)
+                    or attempts >= self._retry_max_attempts
+                    or self._shutdown_event.is_set()
+                ):
+                    raise
+                attempts += 1
+                delay = compute_retry_delay(
+                    attempts,
+                    base_sec=self._retry_base_sec,
+                    max_sec=self._retry_max_sec,
+                )
+                with self._lock:
+                    turn_collector["retries"] = int(turn_collector.get("retries") or 0) + 1
+                    turn_collector["last_retry_error"] = str(exc)[:300]
+                    turn_collector["active_tool"] = "api_retry"
+                    turn_collector["active_tool_summary"] = (
+                        f"Transient prompt RPC error; retry {turn_collector['retries']}/{self._retry_max_attempts} "
+                        f"in {delay:.1f}s"
+                    )
+                    _push_turn_event(
+                        turn_collector,
+                        {
+                            "step": turn_collector.get("steps", 0),
+                            "time": _utc_now_iso(),
+                            "kind": "tool",
+                            "tools": ["api_retry"],
+                            "text": turn_collector["active_tool_summary"],
+                        },
+                    )
+                self._flush_telemetry()
+                _log(f"session {sid}: transient session/prompt error ({exc}); retrying in {delay:.1f}s")
+                if self._shutdown_event.wait(timeout=delay):
+                    raise
+
+    def _build_turn_result_locked(self, sess: dict[str, Any], t: dict[str, Any] | None) -> dict[str, Any]:
+        elapsed_ms = max(0, int(time.time() * 1000) - t["started_at_ms"]) if t else 0
+        reason = t.get("reason") if t else None
+        reason_kind = reason.get("kind") if isinstance(reason, dict) and reason.get("kind") else "completed"
+        result: dict[str, Any] = {
+            "session_id": sess["session_id"],
+            "status": reason_kind,
+            "cwd": sess["cwd"],
+            "provider": self._active_provider,
+            "model": self._active_model,
+            "reasoning_effort": self._active_reasoning_effort,
+            "turn": t.get("turn") if (t and t.get("turn") is not None) else sess.get("turns", 0),
+            "steps": t.get("steps", 0) if t else 0,
+            "elapsed_ms": elapsed_ms,
+            "text": t.get("last_text", "") if t else "",
+            "tool_calls": [
+                {"tool": c.get("tool"), "status": c.get("status")}
+                for c in (t.get("tool_calls") or [])
+            ]
+            if t
+            else [],
+            "usage": dict(t["usage"]) if t else None,
+        }
+        if t and t.get("subagents"):
+            result["subagents"] = list(t["subagents"])
+        if t and int(t.get("retries") or 0) > 0:
+            result["retries"] = int(t["retries"])
+        if isinstance(reason, dict) and reason.get("kind") == "error":
+            result["error"] = reason.get("error")
+        return result
+
+    def _supervise_turn(
+        self,
+        sid: str,
+        *,
+        original_prompt: str,
+        turn_collector: dict[str, Any],
+        done_event: threading.Event,
+    ) -> None:
+        retries = 0
+        try:
+            while True:
+                self.request("session/wait", {"sessionId": sid}, timeout_ms=None)
+                with self._lock:
+                    sess = self._sessions.get(sid)
+                    reason = turn_collector.get("reason")
+                    is_err = isinstance(reason, dict) and reason.get("kind") == "error"
+                    err_obj = reason.get("error") if is_err else None
+                    can_retry = (
+                        is_err
+                        and is_transient_api_error(err_obj)
+                        and retries < self._retry_max_attempts
+                        and not self._shutdown_event.is_set()
+                        and sess is not None
+                    )
+                    if can_retry:
+                        retries += 1
+                        turn_collector["retries"] = retries
+                        err_text, _ = _error_text_and_code(err_obj)
+                        turn_collector["last_retry_error"] = err_text[:300]
+                        has_progress = bool(
+                            turn_collector.get("tool_calls")
+                            or int((turn_collector.get("usage") or {}).get("inputTokens") or 0) > 0
+                            or turn_collector.get("last_text")
+                        )
+                        resume_prompt = _MID_TURN_RESUME_PROMPT if has_progress else original_prompt
+                        delay = compute_retry_delay(
+                            retries,
+                            base_sec=self._retry_base_sec,
+                            max_sec=self._retry_max_sec,
+                        )
+                        turn_collector["reason"] = None
+                        turn_collector["active_tool"] = "api_retry"
+                        turn_collector["active_tool_summary"] = (
+                            f"Transient API error; auto-retry {retries}/{self._retry_max_attempts} "
+                            f"in {delay:.1f}s ({'resume' if has_progress else 'replay'})"
+                        )
+                        _push_turn_event(
+                            turn_collector,
+                            {
+                                "step": turn_collector.get("steps", 0),
+                                "time": _utc_now_iso(),
+                                "kind": "tool",
+                                "tools": ["api_retry"],
+                                "text": turn_collector["active_tool_summary"],
+                            },
+                        )
+                        sess["status"] = "running"
+                        sess["updated_at"] = _utc_now_iso()
+
+                if can_retry:
+                    self._flush_telemetry()
+                    _log(
+                        f"session {sid}: transient upstream API error ({turn_collector['last_retry_error']}); "
+                        f"auto-retrying {retries}/{self._retry_max_attempts} in {delay:.1f}s"
+                    )
+                    if self._shutdown_event.wait(timeout=delay):
+                        with self._lock:
+                            sess = self._sessions.get(sid)
+                            if sess is not None and sess.get("turn_done_event") is done_event:
+                                sess["turn_result"] = self._build_turn_result_locked(sess, turn_collector)
+                                sess["supervising"] = False
+                                sess["status"] = "idle"
+                                sess["updated_at"] = _utc_now_iso()
+                        self._flush_telemetry()
+                        done_event.set()
+                        return
+                    with self._lock:
+                        turn_collector["active_tool"] = ""
+                        turn_collector["active_tool_summary"] = ""
+                    self._flush_telemetry()
+                    self._send_prompt_with_retry(sid, resume_prompt, turn_collector)
+                    continue
+
+                with self._lock:
+                    sess = self._sessions.get(sid)
+                    if sess is not None and sess.get("turn_done_event") is done_event:
+                        result = self._build_turn_result_locked(sess, turn_collector)
+                        sess["turn_result"] = result
+                        sess["supervising"] = False
+                        sess["status"] = "idle"
+                        sess["last_result"] = {
+                            "status": result["status"],
+                            "turn": result["turn"],
+                            "elapsed_ms": result["elapsed_ms"],
+                            "preview": result["text"][:200],
+                        }
+                        sess["updated_at"] = _utc_now_iso()
+                self._flush_telemetry()
+                done_event.set()
+                return
+        except Exception as exc:
+            with self._lock:
+                sess = self._sessions.get(sid)
+                if sess is not None and sess.get("turn_done_event") is done_event:
+                    sess["turn_exception"] = exc
+                    sess["supervising"] = False
+                    sess["status"] = "idle"
+                    sess["updated_at"] = _utc_now_iso()
+            self._flush_telemetry()
+            done_event.set()
+
     def spawn_turn(
         self,
         *,
@@ -682,20 +1013,33 @@ class DshSdkRuntime:
         role: str | None = None,
     ) -> dict[str, Any]:
         sess = self._prepare_session(session_id, cwd)
+        turn_collector = _create_turn_collector()
+        done_event = threading.Event()
         with self._lock:
             sess["role"] = _derive_role(role or sess.get("role"), prompt)
             sess["prompt_preview"] = " ".join(str(prompt or "").strip().split())[:140]
-            sess["current_turn"] = _create_turn_collector()
+            sess["current_turn"] = turn_collector
             sess["status"] = "running"
+            sess["supervising"] = True
+            sess["turn_done_event"] = done_event
+            sess["turn_result"] = None
+            sess["turn_exception"] = None
             sess["updated_at"] = _utc_now_iso()
             sid = sess["session_id"]
         self._flush_telemetry()
 
-        receipt = self.request(
-            "session/prompt",
-            {"sessionId": sid, "contentBlocks": [{"type": "text", "text": prompt}]},
-            timeout_ms=60_000,
-        )
+        try:
+            receipt = self._send_prompt_with_retry(sid, prompt, turn_collector)
+        except Exception as exc:
+            with self._lock:
+                sess["supervising"] = False
+                sess["status"] = "idle"
+                sess["turn_exception"] = exc
+                sess["updated_at"] = _utc_now_iso()
+            done_event.set()
+            self._flush_telemetry()
+            raise
+
         with self._lock:
             sess["live"] = True
             sess["turns"] = int(sess.get("turns") or 0) + 1
@@ -710,47 +1054,48 @@ class DshSdkRuntime:
                 "status": "running",
             }
         self._flush_telemetry()
+
+        supervisor = threading.Thread(
+            target=self._supervise_turn,
+            kwargs={
+                "sid": sid,
+                "original_prompt": prompt,
+                "turn_collector": turn_collector,
+                "done_event": done_event,
+            },
+            name=f"dsh-supervise-{sid[:16]}",
+            daemon=True,
+        )
+        supervisor.start()
         return out
 
     def wait_turn(self, *, session_id: str, timeout_ms: int | None = None) -> dict[str, Any]:
         self.ensure_started()
         with self._lock:
             sess = self._sessions.get(session_id)
-        if sess is None:
-            raise ValueError(f'Unknown session_id "{session_id}". Start one with dsh_run or dsh_spawn first.')
+            if sess is None:
+                raise ValueError(f'Unknown session_id "{session_id}". Start one with dsh_run or dsh_spawn first.')
+            done_event = sess.get("turn_done_event")
+            has_supervisor_state = isinstance(done_event, threading.Event)
 
         eff_timeout = int(timeout_ms) if timeout_ms else DEFAULT_TIMEOUT_MS
+        if has_supervisor_state:
+            timeout_sec = (float(eff_timeout) / 1000.0) if eff_timeout > 0 else None
+            if not done_event.wait(timeout=timeout_sec):
+                raise TimeoutError(f'dsh sdk request "session/wait" timed out after {eff_timeout}ms')
+            with self._lock:
+                exc = sess.get("turn_exception")
+                if exc is not None:
+                    raise exc
+                res = sess.get("turn_result")
+                if res is not None:
+                    return res
+
         self.request("session/wait", {"sessionId": session_id}, timeout_ms=eff_timeout)
 
         with self._lock:
             t = sess.get("current_turn")
-            elapsed_ms = max(0, int(time.time() * 1000) - t["started_at_ms"]) if t else 0
-            reason = t.get("reason") if t else None
-            reason_kind = reason.get("kind") if isinstance(reason, dict) and reason.get("kind") else "completed"
-            result: dict[str, Any] = {
-                "session_id": sess["session_id"],
-                "status": reason_kind,
-                "cwd": sess["cwd"],
-                "provider": self._active_provider,
-                "model": self._active_model,
-                "reasoning_effort": self._active_reasoning_effort,
-                "turn": t.get("turn") if (t and t.get("turn") is not None) else sess.get("turns", 0),
-                "steps": t.get("steps", 0) if t else 0,
-                "elapsed_ms": elapsed_ms,
-                "text": t.get("last_text", "") if t else "",
-                "tool_calls": [
-                    {"tool": c.get("tool"), "status": c.get("status")}
-                    for c in (t.get("tool_calls") or [])
-                ]
-                if t
-                else [],
-                "usage": dict(t["usage"]) if t else None,
-            }
-            if t and t.get("subagents"):
-                result["subagents"] = list(t["subagents"])
-            if isinstance(reason, dict) and reason.get("kind") == "error":
-                result["error"] = reason.get("error")
-
+            result = self._build_turn_result_locked(sess, t)
             sess["status"] = "idle"
             sess["last_result"] = {
                 "status": result["status"],
@@ -827,6 +1172,7 @@ class DshSdkRuntime:
             if self._shutting_down:
                 return
             self._shutting_down = True
+        self._shutdown_event.set()
         self._flush_telemetry(cleanup=True)
         self._stop_child()
 

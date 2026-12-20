@@ -37,7 +37,14 @@ from server.agent_registry import (
     probe_adapter,
     resolve_adapter_binary,
 )
-from server.dsh_mcp import DshSdkRuntime
+from server.dsh_mcp import (
+    DEFAULT_RETRY_BASE_SEC,
+    DEFAULT_RETRY_MAX_ATTEMPTS,
+    DEFAULT_RETRY_MAX_SEC,
+    DshSdkRuntime,
+    compute_retry_delay,
+    is_transient_api_error,
+)
 
 
 MCP_SERVER_INFO = {"name": "review-pane-cli-agents", "version": "1.0.0"}
@@ -133,6 +140,9 @@ class AgentRuntime:
         dsh_runtime_dir: Path | str | None = None,
         dsh_home: Path | str | None = None,
         register_atexit: bool = False,
+        retry_max_attempts: int | None = None,
+        retry_base_sec: float | None = None,
+        retry_max_sec: float | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._telemetry_lock = threading.Lock()
@@ -150,7 +160,19 @@ class AgentRuntime:
         self._dsh_session_adapters: dict[str, tuple[str, str]] = {}
         self._dsh_runtime: DshSdkRuntime | None = None
         self._shutting_down = False
+        self._shutdown_event = threading.Event()
         self._last_flush_mono = 0.0
+        self._retry_max_attempts = (
+            max(0, int(retry_max_attempts)) if retry_max_attempts is not None else DEFAULT_RETRY_MAX_ATTEMPTS
+        )
+        self._retry_base_sec = (
+            max(0.0, float(retry_base_sec)) if retry_base_sec is not None else DEFAULT_RETRY_BASE_SEC
+        )
+        self._retry_max_sec = (
+            max(self._retry_base_sec, float(retry_max_sec))
+            if retry_max_sec is not None
+            else max(self._retry_base_sec, DEFAULT_RETRY_MAX_SEC)
+        )
 
         if register_atexit:
             atexit.register(self.shutdown)
@@ -426,6 +448,9 @@ class AgentRuntime:
             "done_event": threading.Event(),
             "proc": None,
             "timed_out": False,
+            "retries": 0,
+            "_spawn_cmd": list(cmd),
+            "_spawn_env": dict(env),
         }
 
         with self._lock:
@@ -484,88 +509,168 @@ class AgentRuntime:
         proc: subprocess.Popen[str],
         stdin_text: str | None,
     ) -> None:
-        stdout_chunks: list[str] = []
-        stderr_chunks: list[str] = []
         output_format = sess["output_format"]
+        deadline_mono = time.monotonic() + max(0.05, float(sess["timeout_ms"]) / 1000.0)
+        retries = 0
+        cur_proc = proc
 
-        def _feed_stdin() -> None:
-            if stdin_text is None or proc.stdin is None:
-                return
-            try:
-                proc.stdin.write(stdin_text)
-                proc.stdin.flush()
-            except Exception:
-                pass
-            finally:
+        while True:
+            stdout_chunks: list[str] = []
+            stderr_chunks: list[str] = []
+
+            def _feed_stdin(p: subprocess.Popen[str] = cur_proc) -> None:
+                if stdin_text is None or p.stdin is None:
+                    return
                 try:
-                    proc.stdin.close()
+                    p.stdin.write(stdin_text)
+                    p.stdin.flush()
                 except Exception:
                     pass
+                finally:
+                    try:
+                        p.stdin.close()
+                    except Exception:
+                        pass
 
-        def _read_stdout() -> None:
-            if proc.stdout is None:
-                return
-            try:
-                for line in proc.stdout:
-                    stdout_chunks.append(line)
-                    self._on_oneshot_stdout_line(sess, line, output_format)
-            except Exception:
-                pass
-            finally:
+            def _read_stdout(p: subprocess.Popen[str] = cur_proc) -> None:
+                if p.stdout is None:
+                    return
                 try:
-                    proc.stdout.close()
+                    for line in p.stdout:
+                        stdout_chunks.append(line)
+                        self._on_oneshot_stdout_line(sess, line, output_format)
                 except Exception:
                     pass
+                finally:
+                    try:
+                        p.stdout.close()
+                    except Exception:
+                        pass
 
-        def _read_stderr() -> None:
-            if proc.stderr is None:
-                return
-            try:
-                for line in proc.stderr:
-                    stderr_chunks.append(line)
-            except Exception:
-                pass
-            finally:
+            def _read_stderr(p: subprocess.Popen[str] = cur_proc) -> None:
+                if p.stderr is None:
+                    return
                 try:
-                    proc.stderr.close()
+                    for line in p.stderr:
+                        stderr_chunks.append(line)
                 except Exception:
                     pass
+                finally:
+                    try:
+                        p.stderr.close()
+                    except Exception:
+                        pass
 
-        t_stdin = threading.Thread(target=_feed_stdin, daemon=True)
-        t_out = threading.Thread(target=_read_stdout, daemon=True)
-        t_err = threading.Thread(target=_read_stderr, daemon=True)
-        t_stdin.start()
-        t_out.start()
-        t_err.start()
+            t_stdin = threading.Thread(target=_feed_stdin, daemon=True)
+            t_out = threading.Thread(target=_read_stdout, daemon=True)
+            t_err = threading.Thread(target=_read_stderr, daemon=True)
+            t_stdin.start()
+            t_out.start()
+            t_err.start()
 
-        timeout_sec = max(0.05, float(sess["timeout_ms"]) / 1000.0)
-        timed_out = False
-        exit_code: int | None = None
-        try:
-            exit_code = proc.wait(timeout=timeout_sec)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _terminate_process_tree(proc)
-            exit_code = proc.poll()
+            remaining_sec = max(0.05, deadline_mono - time.monotonic())
+            timed_out = False
+            exit_code: int | None = None
+            try:
+                exit_code = cur_proc.wait(timeout=remaining_sec)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_process_tree(cur_proc)
+                exit_code = cur_proc.poll()
 
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-        t_stdin.join(timeout=0.5)
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            t_stdin.join(timeout=0.5)
 
-        raw_stdout = "".join(stdout_chunks)
-        raw_stderr = "".join(stderr_chunks).strip()
-        if len(raw_stderr) > _STDERR_TAIL_LIMIT:
-            raw_stderr = raw_stderr[-_STDERR_TAIL_LIMIT:]
+            raw_stdout = "".join(stdout_chunks)
+            raw_stderr = "".join(stderr_chunks).strip()
+            if len(raw_stderr) > _STDERR_TAIL_LIMIT:
+                raw_stderr = raw_stderr[-_STDERR_TAIL_LIMIT:]
 
-        if output_format == "jsonl":
-            parsed = parse_jsonl_output(raw_stdout)
-            final_text = parsed["text"]
-            final_tools = parsed["tool_calls"]
-            final_events = parsed["events"]
-        else:
-            final_text = raw_stdout.strip()
-            final_tools = []
-            final_events = []
+            if output_format == "jsonl":
+                parsed = parse_jsonl_output(raw_stdout)
+                final_text = parsed["text"]
+                final_tools = parsed["tool_calls"]
+                final_events = parsed["events"]
+            else:
+                final_text = raw_stdout.strip()
+                final_tools = []
+                final_events = []
+
+            with self._lock:
+                if sess.get("timed_out"):
+                    timed_out = True
+                seen_tools = bool(final_tools or sess.get("tool_calls"))
+
+            # For stateless oneshot CLI runs, transparently auto-retry transient upstream API errors
+            # ONLY if no tool calls have executed yet (100% idempotent) and budget remains.
+            error_blob = f"{raw_stderr}\n{final_text}"
+            if (
+                not timed_out
+                and exit_code != 0
+                and not seen_tools
+                and retries < self._retry_max_attempts
+                and not self._shutdown_event.is_set()
+                and is_transient_api_error(error_blob)
+            ):
+                retries += 1
+                delay = compute_retry_delay(
+                    retries,
+                    base_sec=self._retry_base_sec,
+                    max_sec=self._retry_max_sec,
+                )
+                remaining_after = deadline_mono - time.monotonic()
+                if remaining_after > delay + 0.1:
+                    now_iso = _utc_now_iso()
+                    with self._lock:
+                        sess["retries"] = retries
+                        sess["proc"] = None
+                        sess["status"] = "running"
+                        sess["active_tool"] = "api_retry"
+                        sess["active_tool_summary"] = (
+                            f"Transient API error; auto-retry {retries}/{self._retry_max_attempts} in {delay:.1f}s"
+                        )
+                        sess["recent_events"].append(
+                            {
+                                "step": int(sess.get("steps") or 0),
+                                "time": now_iso,
+                                "kind": "tool",
+                                "tools": ["api_retry"],
+                                "text": sess["active_tool_summary"],
+                            }
+                        )
+                        del sess["recent_events"][:-24]
+                        sess["updated_at"] = now_iso
+                    self._flush_telemetry(force=True)
+                    _log(
+                        f"session {sess['session_id']}: transient CLI API error (rc={exit_code}); "
+                        f"auto-retrying {retries}/{self._retry_max_attempts} in {delay:.1f}s"
+                    )
+                    if not self._shutdown_event.wait(timeout=delay):
+                        try:
+                            cur_proc = subprocess.Popen(
+                                sess["_spawn_cmd"],
+                                cwd=sess["cwd"],
+                                env=sess["_spawn_env"],
+                                stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                text=True,
+                                errors="replace",
+                                bufsize=1,
+                                start_new_session=True,
+                            )
+                        except Exception as exc:
+                            raw_stderr = f"{raw_stderr}\nRetry spawn failed: {exc}".strip()[-_STDERR_TAIL_LIMIT:]
+                        else:
+                            with self._lock:
+                                sess["proc"] = cur_proc
+                                sess["active_tool"] = ""
+                                sess["active_tool_summary"] = ""
+                                sess["updated_at"] = _utc_now_iso()
+                            self._flush_telemetry(force=True)
+                            continue
+            break
 
         now_ms = int(time.time() * 1000)
         elapsed_ms = max(0, now_ms - int(sess["started_at_ms"]))
@@ -840,6 +945,7 @@ class AgentRuntime:
             self._shutting_down = True
             procs = [s.get("proc") for s in self._sessions.values() if s.get("proc") is not None]
             dsh_rt = self._dsh_runtime
+        self._shutdown_event.set()
 
         for proc in procs:
             _terminate_process_tree(proc)

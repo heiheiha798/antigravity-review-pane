@@ -4521,6 +4521,148 @@ class TestDshSetupAndMCP(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_dsh_transient_api_jitter_classifier_and_leader_transparent_retry(self):
+        from server.dsh_mcp import DshSdkRuntime, is_transient_api_error
+
+        # Classifier: transient upstream errors retry, client/auth/context errors fail fast
+        self.assertTrue(
+            is_transient_api_error(
+                {
+                    "message": '503: {"type":"code_plan.upstream_unavailable","message":"暂无可用渠道"}',
+                    "code": "SERVER",
+                }
+            )
+        )
+        self.assertTrue(is_transient_api_error("HTTP 429 Too Many Requests"))
+        self.assertTrue(is_transient_api_error("502 Bad Gateway"))
+        self.assertTrue(is_transient_api_error("fetch failed: ECONNRESET"))
+        self.assertFalse(is_transient_api_error({"message": "401 Unauthorized: invalid_api_key", "code": "AUTH"}))
+        self.assertFalse(is_transient_api_error({"message": "400 context_length_exceeded", "code": "INVALID"}))
+        self.assertFalse(is_transient_api_error("403 Forbidden"))
+        self.assertFalse(is_transient_api_error(""))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime_dir = root / "dsh-runtime"
+            dsh_home = root / ".dsh"
+            telem_dir = root / "telemetry"
+            dsh_home.mkdir(parents=True, exist_ok=True)
+            (dsh_home / "cordis.patch.yml").write_text(
+                "- id: agent-default-model\n"
+                "  config:\n"
+                "    provider: tokencake\n"
+                "    model: deepseek/test\n",
+                encoding="utf-8",
+            )
+            (runtime_dir / "node" / "bin").mkdir(parents=True, exist_ok=True)
+            (runtime_dir / "bin").mkdir(parents=True, exist_ok=True)
+            mock_node = runtime_dir / "node" / "bin" / "node"
+            mock_node.write_text("#!/usr/bin/env bash\necho v24.24.0\n", encoding="utf-8")
+            os.chmod(mock_node, 0o755)
+
+            prompt_log = root / "prompts.jsonl"
+            mock_dsh = runtime_dir / "bin" / "dsh"
+            mock_dsh.write_text(
+                "#!/usr/bin/python3\n"
+                "import json, sys\n"
+                f"log_path = {str(prompt_log)!r}\n"
+                "counts = {}\n"
+                "for line in sys.stdin:\n"
+                "    line = line.strip()\n"
+                "    if not line:\n"
+                "        continue\n"
+                "    msg = json.loads(line)\n"
+                "    if 'method' not in msg:\n"
+                "        continue\n"
+                "    mid = msg.get('id')\n"
+                "    m = msg['method']\n"
+                "    p = msg.get('params') or {}\n"
+                "    if m == 'initialize':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'serverInfo': {'provider': p.get('provider'), 'model': p.get('model')}}}) + '\\n'); sys.stdout.flush()\n"
+                "    elif m == 'session/working-directory/set':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'cwd': p.get('path')}}) + '\\n'); sys.stdout.flush()\n"
+                "    elif m == 'session/prompt':\n"
+                "        sid = p['sessionId']\n"
+                "        text = (p.get('contentBlocks') or [{}])[0].get('text', '')\n"
+                "        counts[sid] = counts.get(sid, 0) + 1\n"
+                "        n = counts[sid]\n"
+                "        with open(log_path, 'a') as f:\n"
+                "            f.write(json.dumps({'sid': sid, 'n': n, 'text': text}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'messageId': f'm{n}'}}) + '\\n'); sys.stdout.flush()\n"
+                "        # Case 1: step-0 503 then mid-turn 503 (after tool call) then success\n"
+                "        if sid == 'sess-retry-ok':\n"
+                "            if n == 1:\n"
+                "                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'step/start', 'data': {}}}}) + '\\n')\n"
+                "                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'turn/end', 'data': {'reason': {'kind': 'error', 'error': {'message': '503: upstream_unavailable', 'code': 'SERVER'}}}}}}) + '\\n')\n"
+                "                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.status', 'params': {'sessionId': sid, 'status': 'idle'}}) + '\\n')\n"
+                "            elif n == 2:\n"
+                "                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'step/start', 'data': {}}}}) + '\\n')\n"
+                "                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'tool/call', 'data': {'callId': 'c1', 'name': 'bash', 'arguments': {'command': 'ls'}}}}}) + '\\n')\n"
+                "                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'tool/result', 'surfaceOp': 'append', 'data': {'message': {'toolCallId': 'c1', 'isError': False}}}}}) + '\\n')\n"
+                "                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'turn/end', 'data': {'reason': {'kind': 'error', 'error': {'message': '503: upstream_unavailable', 'code': 'SERVER'}}}}}}) + '\\n')\n"
+                "                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.status', 'params': {'sessionId': sid, 'status': 'idle'}}) + '\\n')\n"
+                "            else:\n"
+                "                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'step/start', 'data': {}}}}) + '\\n')\n"
+                "                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'assistant/message', 'data': {'message': {'content': [{'type': 'text', 'text': 'recovered seamlessly'}]}, 'usage': {'inputTokens': 20, 'outputTokens': 8}}}}}) + '\\n')\n"
+                "                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'turn/end', 'data': {'reason': {'kind': 'completed'}}}}}) + '\\n')\n"
+                "                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.status', 'params': {'sessionId': sid, 'status': 'idle'}}) + '\\n')\n"
+                "        elif sid == 'sess-auth-fail':\n"
+                "            sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'turn/end', 'data': {'reason': {'kind': 'error', 'error': {'message': '401 invalid_api_key', 'code': 'AUTH'}}}}}}) + '\\n')\n"
+                "            sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session.status', 'params': {'sessionId': sid, 'status': 'idle'}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    elif m == 'session/wait':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}) + '\\n'); sys.stdout.flush()\n"
+                "    elif m == 'session/resume':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}) + '\\n'); sys.stdout.flush()\n"
+                "    elif m == 'shutdown':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}) + '\\n'); sys.stdout.flush()\n"
+                "        break\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_dsh, 0o755)
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "DSH_BIN": str(mock_dsh),
+                    "DSH_NODE_BIN": str(mock_node),
+                },
+            ):
+                rt = DshSdkRuntime(
+                    telemetry_dir=telem_dir,
+                    dsh_home=dsh_home,
+                    runtime_dir=runtime_dir,
+                    default_cwd=str(root),
+                    retry_max_attempts=3,
+                    retry_base_sec=0.02,
+                    retry_max_sec=0.05,
+                )
+                try:
+                    # 1. Step-0 503 -> replays original prompt; Mid-turn 503 -> sends resume prompt; leader sees completed
+                    res = rt.run_turn(prompt="original task", session_id="sess-retry-ok", cwd=str(root), timeout_ms=5000)
+                    self.assertEqual(res["status"], "completed")
+                    self.assertEqual(res["text"], "recovered seamlessly")
+                    self.assertEqual(res["retries"], 2)
+                    self.assertEqual(len(res["tool_calls"]), 1)
+                    self.assertEqual(res["tool_calls"][0]["tool"], "bash")
+                    self.assertEqual(res["usage"]["inputTokens"], 20)
+
+                    logged = [json.loads(ln) for ln in prompt_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    retry_prompts = [e["text"] for e in logged if e["sid"] == "sess-retry-ok"]
+                    self.assertEqual(len(retry_prompts), 3)
+                    self.assertEqual(retry_prompts[0], "original task")
+                    self.assertEqual(retry_prompts[1], "original task")
+                    self.assertIn("Continue directly from where you left off", retry_prompts[2])
+
+                    # 2. Non-retryable 401 fails fast with zero retries
+                    res_auth = rt.run_turn(prompt="auth check", session_id="sess-auth-fail", cwd=str(root), timeout_ms=5000)
+                    self.assertEqual(res_auth["status"], "error")
+                    self.assertNotIn("retries", res_auth)
+                    logged2 = [json.loads(ln) for ln in prompt_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    self.assertEqual(len([e for e in logged2 if e["sid"] == "sess-auth-fail"]), 1)
+                finally:
+                    rt.shutdown()
+
 
 class TestColabSetup(unittest.TestCase):
     def test_detect_colab_status_and_metadata_version(self) -> None:
