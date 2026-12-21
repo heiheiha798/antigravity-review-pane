@@ -3,6 +3,24 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.12] - 2026-12-21
+
+### New Features
+- **NUMA-Aware Dynamic Local GPU Pool (`server/local_gpu.py`, `server/sidecar_http.py`, `ui/`)**:
+  - Added per-GPU PCI/NUMA topology discovery (`pci_bus_id`, `numa_node`) cached from NVML + Linux sysfs and persisted into `state["gpus"]`, `holders`, and `leases`.
+  - Added NUMA-aware scheduling policies (`one-per-numa` default when `gpu_index` is omitted, plus `spread` and `any`) and `workload_class` (`benchmark`, `verify`, `default`), while strictly enforcing `held_only=True` by default.
+  - Added event-driven FIFO wait queue (`--wait`, `--wait-timeout`, `wait_sec`, `waiter_id`) waking waiters in `<50ms` whenever a lease releases, a dead holder is pruned, or the user claims a new GPU in the Review Pane UI.
+  - Added automatic NUMA binding (`--numa-bind` default when `numactl` is available) and exported `LOCAL_GPU_INDEX`, `LOCAL_GPU_NUMA_NODE`, `LOCAL_GPU_LEASE_ID`, and `LOCAL_GPU_WORKLOAD_CLASS`.
+  - Upgraded Review Pane UI cards with `NUMA N`, `bench`/`verify`, `draining` badges, and live `waiters` queue status.
+
+### Major Infrastructure Changes
+- **Graceful Drain & Concurrency Hardening (`server/local_gpu.py`, `tests/test_review_pane.py`)**:
+  - Fixed `release_gpu(force=False)` on actively leased GPUs to mark `rehold_on_release=False` + `draining=True` while preserving lease/NUMA tracking until job completion (never dropping tracking mid-run).
+  - Hardened release-lease re-hold wake ordering, signal exit status (`128 + signum`), prune/pending-rehold waiter wakeups, and HTTP 401/403/5xx URL/token refresh retries on lease release.
+
+### Verification
+- Verified `pytest -q tests/` (`86 passed`), `cd ui && npm run build`, independent read-only review `VERDICT: SIGN-OFF`, and `scripts/create_release.py --tag v0.1.12 --check-versions --render-only`.
+
 ## [0.1.11] - 2026-12-20
 
 ### New Features
