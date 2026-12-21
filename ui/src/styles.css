@@ -405,6 +405,16 @@ select option {
 .pill-warn { background: var(--warn-bg); color: var(--warn-fg); }
 .pill-info { background: var(--info-bg); color: var(--info-fg); }
 .pill-muted { background: var(--bg-3); color: var(--fg-2); }
+.pill-numa {
+  background: rgba(14, 165, 233, 0.14);
+  color: #38bdf8;
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+.pill-workload-bench { background: rgba(249, 115, 22, 0.18); color: #fb923c; }
+.pill-workload-verify { background: rgba(168, 85, 247, 0.18); color: #c084fc; }
+.pill-draining { background: var(--err-bg); color: var(--err-fg); }
+.pill-wait { background: rgba(168, 85, 247, 0.16); color: #c084fc; }
 .pill-dot {
   width: 6px;
   height: 6px;
@@ -1033,6 +1043,35 @@ select:disabled {
   font-size: 11.5px;
   color: var(--fg-2);
   margin-top: -4px;
+}
+
+.gpu-waiters-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--fg-2);
+  margin-top: 2px;
+}
+
+.gpu-waiter-item {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  border: 1px solid var(--bd-1);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gpu-waiter-more {
+  color: var(--fg-3);
+  font-size: 10.5px;
 }
 
 .gpu-section-divider {

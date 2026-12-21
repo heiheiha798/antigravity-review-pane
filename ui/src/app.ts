@@ -1007,7 +1007,8 @@ function renderAttentionTab(): string {
   const localGpuManaged: any[] = (snap.local_gpu?.visible_gpus || []).filter(
     (g: any) => g.is_held || g.is_leased || g.is_pending_rehold || g.status === 'pending_rehold',
   );
-  if (localGpuManaged.length > 0 || liveColabSessions.length > 0) {
+  const localGpuWaiterSummary = renderGpuWaiterSummary(snap.local_gpu || {});
+  if (localGpuManaged.length > 0 || liveColabSessions.length > 0 || localGpuWaiterSummary) {
     const kaState: any = snap.colab_keepalive || {};
     const kaSessions: Record<string, any> = kaState.sessions || {};
     const localGpuCards = localGpuManaged.map((g: any) => {
@@ -1030,6 +1031,7 @@ function renderAttentionTab(): string {
             <div class="card-title">本地 GPU ${idx} · ${esc(g.name)}</div>
             <div class="card-meta">
               <span class="pill pill-info">等待回占中</span>
+              ${renderNumaBadge(g)}
               <span>等待本用户进程释放显存后自动回占...</span>
             </div>
             ${prLabel ? `<div class="gpu-lease-label" title="${esc(prLabel)}">${esc(prLabel)}</div>` : ''}
@@ -1064,6 +1066,9 @@ function renderAttentionTab(): string {
             <div class="card-title">本地 GPU ${idx} · ${esc(g.name)}</div>
             <div class="card-meta">
               <span class="pill pill-warn">任务借用中</span>
+              ${renderNumaBadge(g)}
+              ${renderWorkloadClassBadge(lease)}
+              ${renderDrainingBadge(lease)}
               ${willRehold ? '<span class="pill pill-info">完成后自动回占</span>' : ''}
             </div>
             ${
@@ -1094,6 +1099,7 @@ function renderAttentionTab(): string {
             <div class="card-title">本地 GPU ${idx} · ${esc(g.name)}</div>
             <div class="card-meta">
               <span class="pill pill-ok">已占用</span>
+              ${renderNumaBadge(g)}
               <span>已占位 ${formatGib(holder.mib ?? g.memory_used_mib)} GB · ${g.utilization_gpu ?? 0}% 算力</span>
               ${holder.started_at ? `<span>已保持 ${formatHoldDuration(holder.started_at)}</span>` : ''}
             </div>
@@ -1140,7 +1146,7 @@ function renderAttentionTab(): string {
     });
     const gpuTotal = localGpuManaged.length + liveColabSessions.length;
     blocks.push(
-      `<div class="section-head"><span class="section-title">已管理 GPU（${gpuTotal}）</span></div><div class="card-list">${[...localGpuCards, ...colabCards].join('')}</div>`,
+      `<div class="section-head"><span class="section-title">已管理 GPU（${gpuTotal}）</span></div>${localGpuWaiterSummary}<div class="card-list">${[...localGpuCards, ...colabCards].join('')}</div>`,
     );
   }
 
@@ -2166,6 +2172,45 @@ function formatHoldDuration(iso?: string): string {
   return remHrs > 0 ? `${days}天${remHrs}小时` : `${days}天`;
 }
 
+function renderNumaBadge(g: any): string {
+  const numa = g?.numa_node;
+  if (numa === null || numa === undefined || numa === '') return '';
+  return `<span class="pill pill-numa" title="Linux NUMA node ${esc(String(numa))}">NUMA ${esc(String(numa))}</span>`;
+}
+
+function renderWorkloadClassBadge(lease: any): string {
+  const wc = String(lease?.workload_class || '').trim();
+  if (wc === 'benchmark') {
+    return '<span class="pill pill-workload-bench" title="workload_class=benchmark">bench</span>';
+  }
+  if (wc === 'verify') {
+    return '<span class="pill pill-workload-verify" title="workload_class=verify">verify</span>';
+  }
+  return '';
+}
+
+function renderDrainingBadge(lease: any): string {
+  if (!lease?.draining) return '';
+  return '<span class="pill pill-draining" title="优雅排空中：等待任务退出后不再回占">释放中/排空</span>';
+}
+
+function renderGpuWaiterSummary(localGpu: any): string {
+  const waiterCount = Number(localGpu?.waiter_count || 0);
+  if (waiterCount <= 0) return '';
+  const waiters: any[] = Array.isArray(localGpu?.waiters) ? localGpu.waiters : [];
+  const items = waiters.slice(0, 8).map((w: any) => {
+    const label = String(w?.label || w?.waiter_id || '').trim() || '未命名任务';
+    const wc = String(w?.workload_class || 'default');
+    const policy = String(w?.numa_policy || '');
+    const extra = [wc !== 'default' ? wc : '', policy].filter(Boolean).join(' / ');
+    const waiting = Number(w?.waiting_sec || 0);
+    const title = `${label}${extra ? ` (${extra})` : ''} · 已等待 ${waiting.toFixed(1)}s`;
+    return `<span class="gpu-waiter-item" title="${esc(title)}">${esc(label)}${extra ? `（${esc(extra)}）` : ''}</span>`;
+  });
+  const more = waiterCount > items.length ? `<span class="gpu-waiter-more">+${waiterCount - items.length}</span>` : '';
+  return `<div class="gpu-waiters-line"><span class="pill pill-wait">排队中 (${waiterCount})</span>${items.join('')}${more}</div>`;
+}
+
 function renderLocalGpuSection(snap: any): string {
   const localGpu = snap.local_gpu || {
     ok: false,
@@ -2186,6 +2231,7 @@ function renderLocalGpuSection(snap: any): string {
   const totalGpus = Number(localGpu.total_gpus || 0);
   const hiddenBusyCount = Number(localGpu.hidden_busy_count || 0);
   const visibleGpus: any[] = localGpu.visible_gpus || [];
+  const waitersHtml = renderGpuWaiterSummary(localGpu);
 
   const headerHtml = `
     <div class="section-head">
@@ -2224,6 +2270,7 @@ function renderLocalGpuSection(snap: any): string {
     return `
       ${headerHtml}
       ${summaryHtml}
+      ${waitersHtml}
       <div class="empty-state">当前无空闲或已占用的本地 GPU（共 ${totalGpus} 张本地卡均被他人占用）</div>
     `;
   }
@@ -2248,6 +2295,7 @@ function renderLocalGpuSection(snap: any): string {
                 <div class="card-title">GPU ${idx} · ${esc(g.name)}</div>
                 <div class="card-meta">
                   <span class="pill pill-ok">已占用</span>
+                  ${renderNumaBadge(g)}
                   <span>已占位 ${formatGib(heldMib)} GB · ${util}% 算力</span>
                   ${g.external_app_count > 0 ? `<span class="pill pill-warn">另有 ${g.external_app_count} 个外部进程</span>` : ''}
                 </div>
@@ -2285,6 +2333,9 @@ function renderLocalGpuSection(snap: any): string {
                 <div class="card-title">GPU ${idx} · ${esc(g.name)}</div>
                 <div class="card-meta">
                   <span class="pill pill-warn">任务借用中</span>
+                  ${renderNumaBadge(g)}
+                  ${renderWorkloadClassBadge(lease)}
+                  ${renderDrainingBadge(lease)}
                   ${willRehold ? '<span class="pill pill-info">完成后自动回占</span>' : ''}
                 </div>
                 ${
@@ -2322,6 +2373,7 @@ function renderLocalGpuSection(snap: any): string {
                 <div class="card-title">GPU ${idx} · ${esc(g.name)}</div>
                 <div class="card-meta">
                   <span class="pill pill-info">等待回占中</span>
+                  ${renderNumaBadge(g)}
                   <span>等待本用户进程释放显存后自动回占...</span>
                 </div>
                 ${prLabel ? `<div class="gpu-lease-label" title="${esc(prLabel)}">${esc(prLabel)}</div>` : ''}
@@ -2350,6 +2402,7 @@ function renderLocalGpuSection(snap: any): string {
               <div class="card-title">GPU ${idx} · ${esc(g.name)}</div>
               <div class="card-meta">
                 <span class="pill pill-muted">空闲</span>
+                ${renderNumaBadge(g)}
                 <span>${formatGib(g.memory_free_mib)} / ${formatGib(g.memory_total_mib)} GB 空闲</span>
                 <span>${Number(g.utilization_gpu || 0)}% 算力</span>
               </div>
@@ -2372,6 +2425,7 @@ function renderLocalGpuSection(snap: any): string {
   return `
     ${headerHtml}
     ${summaryHtml}
+    ${waitersHtml}
     <div class="card-list">${cardsHtml}</div>
   `;
 }

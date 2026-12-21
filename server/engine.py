@@ -304,8 +304,16 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
                     (g.get("holder") or {}).get("pid"),
                     (g.get("holder") or {}).get("mib"),
                     (g.get("holder") or {}).get("leased_to"),
+                    g.get("numa_node"),
+                    (g.get("lease") or {}).get("workload_class"),
+                    bool((g.get("lease") or {}).get("draining")),
                 )
                 for g in ((snap.get("local_gpu") or {}).get("visible_gpus") or [])
+            ],
+            (snap.get("local_gpu") or {}).get("waiter_count"),
+            [
+                (w.get("waiter_id"), w.get("label"))
+                for w in ((snap.get("local_gpu") or {}).get("waiters") or [])
             ],
         ),
         "colab": (
@@ -849,8 +857,10 @@ def _action_local_gpu_release(args: dict[str, Any]) -> dict[str, Any]:
         gpu_index = int(raw_idx)
     except (ValueError, TypeError):
         return {"ok": False, "error": f"Invalid gpu_index: {raw_idx!r}"}
+    force = bool(args.get("force", False))
     return LOCAL_GPU_MANAGER.release_gpu(
         gpu_index=gpu_index,
+        force=force,
         on_change=ENGINE.trigger_refresh,
     )
 

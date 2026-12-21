@@ -6,7 +6,9 @@ import ctypes
 import io
 import json
 import os
+import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -106,6 +108,135 @@ class _NvmlProcessInfo(ctypes.Structure):
     ]
 
 
+class _NvmlPciInfo(ctypes.Structure):
+    # Matches nvmlPciInfo_t from nvml.h (NVML_DEVICE_PCI_BUS_ID_BUFFER_V2_SIZE=16,
+    # NVML_DEVICE_PCI_BUS_ID_BUFFER_SIZE=32).
+    _fields_ = [
+        ("busIdLegacy", ctypes.c_char * 16),
+        ("domain", ctypes.c_uint),
+        ("bus", ctypes.c_uint),
+        ("device", ctypes.c_uint),
+        ("pciDeviceId", ctypes.c_uint),
+        ("pciSubSystemId", ctypes.c_uint),
+        ("busId", ctypes.c_char * 32),
+    ]
+
+
+VALID_NUMA_POLICIES: tuple[str, ...] = ("one-per-numa", "spread", "any")
+VALID_WORKLOAD_CLASSES: tuple[str, ...] = ("default", "benchmark", "verify")
+MAX_HTTP_ACQUIRE_WAIT_SEC = 25.0
+
+PCI_SYSFS_ROOT = Path("/sys/bus/pci/devices")
+_NUMA_NODE_CACHE: dict[str, int | None] = {}
+_PCI_BUS_ID_RE = re.compile(r"^(?:([0-9a-fA-F]+):)?([0-9a-fA-F]+):([0-9a-fA-F]+)\.([0-7])$")
+
+
+def normalize_pci_bus_id(pci_bus_id: Any) -> str:
+    """Normalize PCI bus IDs (e.g. 00000000:01:00.0) to sysfs's 0000:01:00.0 form."""
+    raw = str(pci_bus_id or "").strip().lower()
+    if not raw:
+        return ""
+    match = _PCI_BUS_ID_RE.match(raw)
+    if not match:
+        return raw
+    domain_s, bus_s, dev_s, fn_s = match.groups()
+    domain = int(domain_s, 16) if domain_s else 0
+    bus = int(bus_s, 16)
+    dev = int(dev_s, 16)
+    fn = int(fn_s)
+    return f"{domain & 0xffff:04x}:{bus:02x}:{dev:02x}.{fn}"
+
+
+def _parse_numa_node_value(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if val is None:
+        return None
+    try:
+        node = int(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+    return node if node >= 0 else None
+
+
+def clear_numa_cache() -> None:
+    _NUMA_NODE_CACHE.clear()
+
+
+def resolve_numa_node(
+    pci_bus_id: Any,
+    *,
+    gpu_uuid: str = "",
+    sysfs_root: str | Path | None = None,
+    cache: dict[str, int | None] | None = None,
+) -> int | None:
+    """Resolve Linux NUMA node for a GPU PCI address via sysfs, cached by UUID/PCI."""
+    norm = normalize_pci_bus_id(pci_bus_id)
+    uuid_s = str(gpu_uuid or "").strip()
+    cache_map = _NUMA_NODE_CACHE if cache is None else cache
+    uuid_key = f"uuid:{uuid_s}" if uuid_s else ""
+    pci_key = f"pci:{norm}" if norm else ""
+    if uuid_key and uuid_key in cache_map:
+        return cache_map[uuid_key]
+    if pci_key and pci_key in cache_map:
+        return cache_map[pci_key]
+
+    result: int | None = None
+    if norm:
+        root = Path(sysfs_root) if sysfs_root is not None else PCI_SYSFS_ROOT
+        raw_lower = str(pci_bus_id or "").strip().lower()
+        candidates = [norm]
+        if raw_lower and raw_lower not in candidates:
+            candidates.append(raw_lower)
+        for cand in candidates:
+            try:
+                text = (root / cand / "numa_node").read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            result = _parse_numa_node_value(text)
+            break
+
+    if uuid_key:
+        cache_map[uuid_key] = result
+    if pci_key:
+        cache_map[pci_key] = result
+    return result
+
+
+def _attach_gpu_topology(
+    gpus: list[dict[str, Any]],
+    *,
+    sysfs_root: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Ensure every GPU dict carries normalized pci_bus_id and numa_node."""
+    for gpu in gpus:
+        norm = normalize_pci_bus_id(gpu.get("pci_bus_id") or "")
+        if norm:
+            gpu["pci_bus_id"] = norm
+        else:
+            gpu["pci_bus_id"] = ""
+        raw_node = gpu.get("numa_node")
+        if isinstance(raw_node, int) and not isinstance(raw_node, bool):
+            gpu["numa_node"] = raw_node if raw_node >= 0 else None
+            continue
+        if isinstance(raw_node, str):
+            parsed = _parse_numa_node_value(raw_node)
+            if parsed is not None:
+                gpu["numa_node"] = parsed
+                continue
+        if norm:
+            gpu["numa_node"] = resolve_numa_node(
+                norm,
+                gpu_uuid=str(gpu.get("uuid") or ""),
+                sysfs_root=sysfs_root,
+            )
+        else:
+            gpu["numa_node"] = None
+    return gpus
+
+
 def _pid_process_name(pid: int) -> str:
     if not isinstance(pid, int) or pid <= 0:
         return ""
@@ -132,6 +263,7 @@ class _NVMLQueryClient:
         self._disabled = False
         self._get_procs_fn: Any = None
         self._get_mem_v2_fn: Any = None
+        self._get_pci_fn: Any = None
 
     def _ensure_init_locked(self) -> bool:
         if self._initialized and self._lib is not None:
@@ -171,6 +303,15 @@ class _NVMLQueryClient:
             self._get_mem_v2_fn = get_mem_v2
             lib.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlUtilization)]
             lib.nvmlDeviceGetUtilizationRates.restype = ctypes.c_int
+            get_pci = (
+                getattr(lib, "nvmlDeviceGetPciInfo_v3", None)
+                or getattr(lib, "nvmlDeviceGetPciInfo_v2", None)
+                or getattr(lib, "nvmlDeviceGetPciInfo", None)
+            )
+            if get_pci is not None:
+                get_pci.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlPciInfo)]
+                get_pci.restype = ctypes.c_int
+            self._get_pci_fn = get_pci
 
             get_procs = getattr(lib, "nvmlDeviceGetComputeRunningProcesses_v3", None) or getattr(
                 lib, "nvmlDeviceGetComputeRunningProcesses_v2", None
@@ -216,6 +357,15 @@ class _NVMLQueryClient:
                     gpu_name = ""
                     if lib.nvmlDeviceGetName(handle, name_buf, 96) == 0:
                         gpu_name = name_buf.value.decode("utf-8", errors="replace").strip()
+                    pci_bus_id = ""
+                    if self._get_pci_fn is not None:
+                        pci_info = _NvmlPciInfo()
+                        if self._get_pci_fn(handle, ctypes.byref(pci_info)) == 0:
+                            pci_bus_id = pci_info.busId.decode("utf-8", errors="replace").strip()
+                            if not pci_bus_id:
+                                pci_bus_id = pci_info.busIdLegacy.decode("utf-8", errors="replace").strip()
+                    pci_bus_id = normalize_pci_bus_id(pci_bus_id)
+                    numa_node = resolve_numa_node(pci_bus_id, gpu_uuid=gpu_uuid) if pci_bus_id else None
                     mem_total = mem_used = mem_free = 0
                     mem_ok = False
                     if self._get_mem_v2_fn is not None:
@@ -241,6 +391,8 @@ class _NVMLQueryClient:
                             "index": idx,
                             "uuid": gpu_uuid,
                             "name": gpu_name,
+                            "pci_bus_id": pci_bus_id,
+                            "numa_node": numa_node,
                             "memory_used_mib": mem_used,
                             "memory_free_mib": mem_free,
                             "memory_total_mib": mem_total,
@@ -294,9 +446,47 @@ class _NVMLQueryClient:
 _NVML_CLIENT = _NVMLQueryClient()
 
 
+def _query_nvidia_smi_pci_bus_ids(timeout_sec: float = 2.5) -> dict[int, str]:
+    """Fallback query for PCI bus IDs: nvidia-smi --query-gpu=index,pci.bus_id."""
+    cmd = ["nvidia-smi", "--query-gpu=index,pci.bus_id", "--format=csv,noheader"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    out: dict[int, str] = {}
+    for row in csv.reader(io.StringIO(proc.stdout.strip())):
+        if len(row) < 2:
+            continue
+        idx = _safe_int(row[0], -1)
+        if idx < 0:
+            continue
+        pci = normalize_pci_bus_id(row[1])
+        if pci:
+            out[idx] = pci
+    return out
+
+
 def query_nvml_raw() -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], str]:
     """Query GPU memory, utilization, and compute apps directly via libnvidia-ml."""
-    return _NVML_CLIENT.query()
+    ok, gpus, apps, err = _NVML_CLIENT.query()
+    if ok and gpus and any(not gpu.get("pci_bus_id") for gpu in gpus):
+        fallback_pci = _query_nvidia_smi_pci_bus_ids()
+        for gpu in gpus:
+            if not gpu.get("pci_bus_id"):
+                pci = fallback_pci.get(int(gpu.get("index", -1)), "")
+                gpu["pci_bus_id"] = pci
+                gpu["numa_node"] = resolve_numa_node(
+                    pci, gpu_uuid=str(gpu.get("uuid") or "")
+                ) if pci else None
+    return ok, gpus, apps, err
 
 
 def _utc_now_iso() -> str:
@@ -467,11 +657,14 @@ def parse_nvidia_smi_gpus_csv(text: str) -> list[dict[str, Any]]:
         mem_free = max(0, _safe_int(row[4], 0))
         mem_total = max(0, _safe_int(row[5], 0))
         util_gpu = max(0, min(100, _safe_int(row[6], 0)))
+        pci_bus_id = normalize_pci_bus_id(row[7]) if len(row) >= 8 else ""
         gpus.append(
             {
                 "index": idx,
                 "uuid": gpu_uuid,
                 "name": name,
+                "pci_bus_id": pci_bus_id,
+                "numa_node": None,
                 "memory_used_mib": mem_used,
                 "memory_free_mib": mem_free,
                 "memory_total_mib": mem_total,
@@ -518,7 +711,7 @@ def query_nvidia_smi_raw(timeout_sec: float = 2.5) -> tuple[bool, list[dict[str,
     """Run nvidia-smi GPU and compute-apps queries safely with short timeouts."""
     gpu_cmd = [
         "nvidia-smi",
-        "--query-gpu=index,uuid,name,memory.used,memory.free,memory.total,utilization.gpu",
+        "--query-gpu=index,uuid,name,memory.used,memory.free,memory.total,utilization.gpu,pci.bus_id",
         "--format=csv,noheader,nounits",
     ]
     apps_cmd = [
@@ -545,7 +738,7 @@ def query_nvidia_smi_raw(timeout_sec: float = 2.5) -> tuple[bool, list[dict[str,
         err = (gpu_proc.stderr or gpu_proc.stdout or f"nvidia-smi exited {gpu_proc.returncode}").strip()
         return False, [], [], err
 
-    gpus = parse_nvidia_smi_gpus_csv(gpu_proc.stdout)
+    gpus = _attach_gpu_topology(parse_nvidia_smi_gpus_csv(gpu_proc.stdout))
 
     apps: list[dict[str, Any]] = []
     try:
@@ -614,11 +807,16 @@ class LocalGPUManager:
         self._on_state_change = on_state_change
 
         self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
         self._holders: dict[str, dict[str, Any]] = {}
         # Backward-compatible alias for holders map
         self._entries: dict[str, dict[str, Any]] = self._holders
         self._leases: dict[str, dict[str, Any]] = {}
         self._pending_reholds: dict[str, dict[str, Any]] = {}
+        self._waiters: dict[str, dict[str, Any]] = {}
+        self._waiter_enqueued_history: dict[str, tuple[float, float]] = {}
+        self._waiter_seq = 0
+        self._availability_gen = 0
         self._procs: dict[int, subprocess.Popen[Any]] = {}
         self._standby_procs: dict[int, subprocess.Popen[Any]] = {}
         self._cached_raw: tuple[float, bool, list[dict[str, Any]], list[dict[str, Any]], str] | None = None
@@ -658,6 +856,12 @@ class LocalGPUManager:
         raw_mib = raw_entry.get("hold_mib", raw_entry.get("mib"))
         hold_mib = max(64, _safe_int(raw_mib, self.default_hold_mib)) if can_rehold else 0
         acquired_at = str(raw_entry.get("acquired_at") or raw_entry.get("leased_at") or _utc_now_iso())
+        raw_workload = str(raw_entry.get("workload_class") or "default").strip() or "default"
+        if raw_workload not in VALID_WORKLOAD_CLASSES:
+            raw_workload = "default"
+        raw_policy = str(raw_entry.get("numa_policy") or "").strip()
+        if raw_policy not in VALID_NUMA_POLICIES:
+            raw_policy = ""
         return {
             "lease_id": lid,
             "gpu_index": idx,
@@ -673,6 +877,11 @@ class LocalGPUManager:
             "worktree": str(raw_entry.get("worktree") or "").strip(),
             "acquired_at": acquired_at,
             "started_at": str(raw_entry.get("started_at") or acquired_at),
+            "workload_class": raw_workload,
+            "numa_policy": raw_policy,
+            "pci_bus_id": normalize_pci_bus_id(raw_entry.get("pci_bus_id") or ""),
+            "numa_node": _parse_numa_node_value(raw_entry.get("numa_node")),
+            "draining": bool(raw_entry.get("draining", False)),
         }
 
     def _load_registry(self) -> None:
@@ -722,6 +931,8 @@ class LocalGPUManager:
                             "gpu_index": idx,
                             "pid": pid_int,
                             "uuid": str(v.get("uuid") or ""),
+                            "pci_bus_id": normalize_pci_bus_id(v.get("pci_bus_id") or ""),
+                            "numa_node": _parse_numa_node_value(v.get("numa_node")),
                             "mib": max(64, _safe_int(v.get("mib"), self.default_hold_mib)),
                             "started_at": str(v.get("started_at") or _utc_now_iso()),
                         }
@@ -807,6 +1018,8 @@ class LocalGPUManager:
                             "gpu_index": idx,
                             "pid": pid_int,
                             "uuid": str(v.get("uuid") or ""),
+                            "pci_bus_id": normalize_pci_bus_id(v.get("pci_bus_id") or ""),
+                            "numa_node": _parse_numa_node_value(v.get("numa_node")),
                             "mib": max(64, _safe_int(v.get("mib"), self.default_hold_mib)),
                             "started_at": str(v.get("started_at") or _utc_now_iso()),
                         }
@@ -1219,6 +1432,8 @@ class LocalGPUManager:
         if not force and cached is not None and (now - cached[0]) < self.cache_ttl_sec:
             return cached[1], cached[2], cached[3], cached[4]
         ok, gpus, apps, err = self._query_nvidia_smi()
+        if ok:
+            _attach_gpu_topology(gpus)
         self._cached_raw = (time.monotonic(), ok, gpus, apps, err)
         return ok, gpus, apps, err
 
@@ -1525,6 +1740,102 @@ class LocalGPUManager:
             "reason": str(entry.get("reason") or "draining_same_uid"),
         }
 
+    def _notify_availability_locked(self) -> None:
+        """Wake all long-poll waiters immediately after pool availability changes."""
+        self._availability_gen += 1
+        self._cond.notify_all()
+
+    def _sorted_waiters_locked(self) -> list[dict[str, Any]]:
+        return sorted(
+            self._waiters.values(),
+            key=lambda e: (float(e.get("enqueued_monotonic", 0.0)), int(e.get("seq", 0))),
+        )
+
+    @staticmethod
+    def _public_waiter(entry: dict[str, Any], *, now_mono: float) -> dict[str, Any]:
+        enqueued = float(entry.get("enqueued_monotonic", now_mono))
+        public = {
+            "waiter_id": str(entry.get("waiter_id") or ""),
+            "label": str(entry.get("label") or ""),
+            "workload_class": str(entry.get("workload_class") or "default"),
+            "numa_policy": str(entry.get("numa_policy") or ""),
+            "owner_pid": entry.get("owner_pid"),
+            "waiting_sec": round(max(0.0, now_mono - enqueued), 3),
+            "enqueued_at": str(entry.get("enqueued_at") or ""),
+        }
+        if entry.get("gpu_index") is not None:
+            public["gpu_index"] = int(entry["gpu_index"])
+        return public
+
+    def _register_waiter_locked(
+        self,
+        waiter_id: str,
+        *,
+        gpu_index: int | None,
+        owner_pid: int | None,
+        label: str,
+        worktree: str,
+        workload_class: str,
+        numa_policy: str,
+        last_attempt_gen: int,
+        timeout_sec: float,
+    ) -> dict[str, Any]:
+        now_mono = time.monotonic()
+        now_epoch = time.time()
+        existing = self._waiters.get(waiter_id)
+        if existing is not None:
+            # A retry with the same waiter_id supersedes a stale long-poll waiter while
+            # preserving its original FIFO enqueued_at position (stored in history).
+            self._waiters.pop(waiter_id, None)
+        history = self._waiter_enqueued_history.get(waiter_id)
+        if history is not None:
+            enqueued_mono, enqueued_epoch = history
+        else:
+            enqueued_mono, enqueued_epoch = now_mono, now_epoch
+            self._waiter_enqueued_history[waiter_id] = (enqueued_mono, enqueued_epoch)
+        self._waiter_seq += 1
+        entry = {
+            "waiter_id": waiter_id,
+            "label": label,
+            "workload_class": workload_class,
+            "numa_policy": numa_policy,
+            "owner_pid": owner_pid,
+            "gpu_index": gpu_index,
+            "worktree": worktree,
+            "timeout_sec": float(timeout_sec),
+            "enqueued_at": datetime.fromtimestamp(enqueued_epoch, tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+            "enqueued_micros": enqueued_mono,
+            "enqueued_monotonic": enqueued_mono,
+            "seq": self._waiter_seq,
+            "last_attempt_gen": int(last_attempt_gen),
+        }
+        self._waiters[waiter_id] = entry
+        return entry
+
+    def _remove_waiter_locked(self, waiter_id: str, *, keep_history: bool) -> bool:
+        existed = self._waiters.pop(waiter_id, None) is not None
+        if not keep_history:
+            self._waiter_enqueued_history.pop(waiter_id, None)
+        return existed
+
+    def _is_waiter_next_locked(self, waiter_id: str, gen: int) -> bool:
+        for entry in self._sorted_waiters_locked():
+            if int(entry.get("last_attempt_gen", -1)) != gen:
+                return str(entry.get("waiter_id") or "") == waiter_id
+        return False
+
+    def cancel_waiter(self, waiter_id: str) -> dict[str, Any]:
+        wid = str(waiter_id or "").strip()
+        if not wid:
+            return {"ok": False, "error": "Missing waiter_id", "state": self.get_state(force=True)}
+        with self._lock:
+            existed = self._remove_waiter_locked(wid, keep_history=True)
+            self._cond.notify_all()
+            state = self.get_state(force=True)
+        return {"ok": True, "waiter_id": wid, "removed": existed, "state": state}
+
     def _build_state_from_raw(
         self,
         ok: bool,
@@ -1537,8 +1848,10 @@ class LocalGPUManager:
             holders_snapshot = {k: dict(v) for k, v in self._holders.items()}
             leases_snapshot = {k: dict(v) for k, v in self._leases.items()}
             pending_snapshot = {k: dict(v) for k, v in self._pending_reholds.items()}
+            waiters_snapshot = [dict(w) for w in self._sorted_waiters_locked()]
 
         now_mono = time.monotonic()
+        waiters_public = [self._public_waiter(w, now_mono=now_mono) for w in waiters_snapshot]
         pending_public_list = [
             self._public_pending_rehold(p, now_mono=now_mono)
             for p in sorted(pending_snapshot.values(), key=lambda x: int(x["gpu_index"]))
@@ -1568,6 +1881,8 @@ class LocalGPUManager:
                 "gpus": [],
                 "leases": list(leases_snapshot.values()),
                 "pending_reholds": pending_public_list,
+                "waiters": waiters_public,
+                "waiter_count": len(waiters_public),
             }
 
         apps_by_uuid: dict[str, list[dict[str, Any]]] = {}
@@ -1665,6 +1980,10 @@ class LocalGPUManager:
                     "owner_pid": lease_entry.get("owner_pid"),
                     "label": lease_entry.get("label") or "",
                     "worktree": lease_entry.get("worktree") or "",
+                    "workload_class": lease_entry.get("workload_class") or "default",
+                    "draining": bool(lease_entry.get("draining", False)),
+                    "numa_node": lease_entry.get("numa_node"),
+                    "pci_bus_id": lease_entry.get("pci_bus_id") or "",
                 }
             elif is_pending_rehold and pending_entry is not None:
                 pending_rehold_info = self._public_pending_rehold(pending_entry, now_mono=now_mono)
@@ -1711,6 +2030,8 @@ class LocalGPUManager:
             "gpus": classified,
             "leases": list(leases_snapshot.values()),
             "pending_reholds": pending_public_list,
+            "waiters": waiters_public,
+            "waiter_count": len(waiters_public),
         }
 
     def get_state(self, force: bool = False) -> dict[str, Any]:
@@ -1796,12 +2117,15 @@ class LocalGPUManager:
                 "gpu_index": idx,
                 "pid": pid,
                 "uuid": target_gpu["uuid"],
+                "pci_bus_id": normalize_pci_bus_id(target_gpu.get("pci_bus_id") or ""),
+                "numa_node": _parse_numa_node_value(target_gpu.get("numa_node")),
                 "mib": actual_mib,
                 "started_at": _utc_now_iso(),
             }
             self._save_registry()
             self.invalidate_cache()
             state = self.get_state(force=True)
+            self._notify_availability_locked()
 
         if on_change:
             on_change()
@@ -1816,51 +2140,93 @@ class LocalGPUManager:
     def release_gpu(
         self,
         gpu_index: int,
+        force: bool = False,
         on_change: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         idx = int(gpu_index)
         cancelled_pending = False
+        draining_result: dict[str, Any] | None = None
         with self._lock:
             self._prune_dead_holders_locked()
-            entry = self._holders.pop(str(idx), None)
-            pid = None
-            if entry is None:
-                pending_entry = self._pending_reholds.pop(str(idx), None)
-                if pending_entry is not None:
-                    cancelled_pending = True
-                    if not self._leases and not self._pending_reholds:
-                        self._watchdog_wake.set()
-                else:
-                    lid, lease = self._find_lease_by_gpu_locked(idx)
-                    if lid is None or lease is None:
-                        return {
-                            "ok": False,
-                            "error": f"GPU {idx} is not held",
-                            "state": self.get_state(force=True),
-                        }
-                    self._leases.pop(lid, None)
-                    sentinel_pid = lease.get("handoff_sentinel_pid")
-                    if isinstance(sentinel_pid, int) and sentinel_pid > 0:
-                        self._terminate_holder(sentinel_pid)
-                    self._terminate_standby_holder_locked(idx)
-                    if not self._leases and not self._pending_reholds:
-                        self._watchdog_wake.set()
+            lid_lease, lease = self._find_lease_by_gpu_locked(idx)
+            if lease is not None and lid_lease is not None and not force:
+                # Graceful drain: keep the lease active for NUMA/UI tracking until the
+                # running job exits, but stop any re-hold or sentinel VRAM placeholder.
+                lease["rehold_on_release"] = False
+                lease["draining"] = True
+                sentinel_pid = lease.get("handoff_sentinel_pid")
+                if isinstance(sentinel_pid, int) and sentinel_pid > 1:
+                    self._terminate_holder(sentinel_pid)
+                    lease["handoff_sentinel_pid"] = None
+                    lease["handoff_sentinel_mib"] = 0
+                self._terminate_standby_holder_locked(idx)
+                stale_entry = self._holders.pop(str(idx), None)
+                if stale_entry is not None:
+                    stale_pid = stale_entry.get("pid")
+                    if isinstance(stale_pid, int) and stale_pid > 0:
+                        self._terminate_holder(stale_pid)
+                self._save_registry()
+                self.invalidate_cache()
+                state = self.get_state(force=True)
+                self._notify_availability_locked()
+                draining_result = {
+                    "ok": True,
+                    "gpu_index": idx,
+                    "draining": True,
+                    "lease_id": lid_lease,
+                    "state": state,
+                }
             else:
-                pid = entry.get("pid")
-                if isinstance(pid, int) and pid > 0:
-                    self._terminate_holder(pid)
-            self._terminate_standby_holder_locked(idx)
-            self._save_registry()
-            self.invalidate_cache()
-            state = self.get_state(force=True)
+                entry = self._holders.pop(str(idx), None)
+                pid = None
+                if entry is None:
+                    if lease is not None and lid_lease is not None:
+                        # force=True: immediate drop of the active lease.
+                        self._leases.pop(lid_lease, None)
+                        sentinel_pid = lease.get("handoff_sentinel_pid")
+                        if isinstance(sentinel_pid, int) and sentinel_pid > 0:
+                            self._terminate_holder(sentinel_pid)
+                        self._terminate_standby_holder_locked(idx)
+                        if not self._leases and not self._pending_reholds:
+                            self._watchdog_wake.set()
+                    else:
+                        pending_entry = self._pending_reholds.pop(str(idx), None)
+                        if pending_entry is not None:
+                            cancelled_pending = True
+                            if not self._leases and not self._pending_reholds:
+                                self._watchdog_wake.set()
+                        else:
+                            return {
+                                "ok": False,
+                                "error": f"GPU {idx} is not held",
+                                "state": self.get_state(force=True),
+                            }
+                else:
+                    pid = entry.get("pid")
+                    if isinstance(pid, int) and pid > 0:
+                        self._terminate_holder(pid)
+                    if lease is not None and lid_lease is not None:
+                        # Force path when a stale holder and active lease coexist.
+                        self._leases.pop(lid_lease, None)
+                        sentinel_pid = lease.get("handoff_sentinel_pid")
+                        if isinstance(sentinel_pid, int) and sentinel_pid > 0:
+                            self._terminate_holder(sentinel_pid)
+                self._terminate_standby_holder_locked(idx)
+                self._save_registry()
+                self.invalidate_cache()
+                state = self.get_state(force=True)
+                self._notify_availability_locked()
 
         if on_change:
             on_change()
+        if draining_result is not None:
+            return draining_result
         return {
             "ok": True,
             "gpu_index": idx,
             "released_pid": pid,
             "cancelled_pending_rehold": cancelled_pending,
+            "draining": False,
             "state": state,
         }
 
@@ -1920,6 +2286,7 @@ class LocalGPUManager:
             self._save_registry()
             self.invalidate_cache()
             state = self.get_state(force=True)
+            self._notify_availability_locked()
 
         if on_change:
             on_change()
@@ -1928,6 +2295,12 @@ class LocalGPUManager:
             "released": sorted(set(released)),
             "state": state,
         }
+
+    @staticmethod
+    def _is_waitable_failure(result: dict[str, Any]) -> bool:
+        if result.get("ok"):
+            return False
+        return str(result.get("reason") or "") in ("busy", "no_held_gpu", "numa_busy")
 
     def acquire_lease(
         self,
@@ -1940,6 +2313,10 @@ class LocalGPUManager:
         held_only: bool = True,
         claim_idle: bool = False,
         rehold_on_release: bool | None = None,
+        numa_policy: str | None = None,
+        workload_class: str = "default",
+        wait_sec: float = 0.0,
+        waiter_id: str | None = None,
         on_change: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         lid = (lease_id or "").strip() or f"lease-{uuid.uuid4().hex[:8]}"
@@ -1956,6 +2333,186 @@ class LocalGPUManager:
                     "state": self.get_state(force=True),
                 }
 
+        if numa_policy is None or str(numa_policy).strip() == "":
+            effective_policy = "any" if gpu_index is not None else "one-per-numa"
+        else:
+            effective_policy = str(numa_policy).strip()
+        if effective_policy not in VALID_NUMA_POLICIES:
+            return {
+                "ok": False,
+                "reason": "invalid_numa_policy",
+                "error": (
+                    f"Invalid numa_policy: {numa_policy!r}. "
+                    f"Valid policies: {', '.join(VALID_NUMA_POLICIES)}"
+                ),
+                "state": self.get_state(force=True),
+            }
+
+        clean_workload = str(workload_class or "default").strip() or "default"
+        if clean_workload not in VALID_WORKLOAD_CLASSES:
+            return {
+                "ok": False,
+                "reason": "invalid_workload_class",
+                "error": (
+                    f"Invalid workload_class: {workload_class!r}. "
+                    f"Valid classes: {', '.join(VALID_WORKLOAD_CLASSES)}"
+                ),
+                "state": self.get_state(force=True),
+            }
+
+        try:
+            wait_sec_f = float(wait_sec) if wait_sec is not None else 0.0
+        except (TypeError, ValueError):
+            return {
+                "ok": False,
+                "reason": "invalid_wait_sec",
+                "error": f"Invalid wait_sec: {wait_sec!r}",
+                "state": self.get_state(force=True),
+            }
+        if wait_sec_f < 0:
+            wait_sec_f = 0.0
+        wait_sec_f = min(wait_sec_f, MAX_HTTP_ACQUIRE_WAIT_SEC)
+        wait_enabled = wait_sec_f > 0.0
+        wid = (waiter_id or "").strip() or f"waiter-{uuid.uuid4().hex[:8]}"
+
+        did_change = False
+        result: dict[str, Any] = {}
+        with self._cond:
+            call_deadline = time.monotonic() + wait_sec_f if wait_enabled else 0.0
+            entry: dict[str, Any] | None = None
+            waiter_registered = False
+            need_attempt = True
+            if wait_enabled and self._waiters:
+                # Preserve strict FIFO with existing waiters: enqueue at the tail first
+                # and let earlier waiters have their turn before attempting ourselves.
+                entry = self._register_waiter_locked(
+                    wid,
+                    gpu_index=gpu_index,
+                    owner_pid=owner_pid_int,
+                    label=clean_label,
+                    worktree=clean_worktree,
+                    workload_class=clean_workload,
+                    numa_policy=effective_policy,
+                    last_attempt_gen=self._availability_gen - 1,
+                    timeout_sec=wait_sec_f,
+                )
+                waiter_registered = True
+                need_attempt = False
+                self._cond.notify_all()
+
+            while True:
+                if need_attempt:
+                    cur_gen = self._availability_gen
+                    if entry is not None:
+                        entry["last_attempt_gen"] = cur_gen
+                    result = self._acquire_lease_locked(
+                        lid=lid,
+                        gpu_index=gpu_index,
+                        owner_pid_int=owner_pid_int,
+                        clean_label=clean_label,
+                        clean_worktree=clean_worktree,
+                        held_only=held_only,
+                        claim_idle=claim_idle,
+                        rehold_on_release=rehold_on_release,
+                        numa_policy=effective_policy,
+                        workload_class=clean_workload,
+                    )
+                    if result.get("ok"):
+                        if waiter_registered:
+                            self._remove_waiter_locked(wid, keep_history=False)
+                        self._notify_availability_locked()
+                        did_change = True
+                        break
+                    if not wait_enabled:
+                        break
+                    if not self._is_waitable_failure(result):
+                        if waiter_registered:
+                            self._remove_waiter_locked(wid, keep_history=False)
+                            self._cond.notify_all()
+                        break
+                    if not waiter_registered:
+                        waiter_registered = True
+                        entry = self._register_waiter_locked(
+                            wid,
+                            gpu_index=gpu_index,
+                            owner_pid=owner_pid_int,
+                            label=clean_label,
+                            worktree=clean_worktree,
+                            workload_class=clean_workload,
+                            numa_policy=effective_policy,
+                            last_attempt_gen=cur_gen,
+                            timeout_sec=wait_sec_f,
+                        )
+                    else:
+                        assert entry is not None
+                        entry["last_attempt_gen"] = cur_gen
+                    # Let the next un-attempted waiter for this availability generation try.
+                    self._cond.notify_all()
+
+                assert entry is not None
+                timed_out = False
+                cancelled = False
+                while True:
+                    if self._waiters.get(wid) is not entry:
+                        cancelled = True
+                        break
+                    now_gen = self._availability_gen
+                    if now_gen != int(entry.get("last_attempt_gen", -1)) and self._is_waiter_next_locked(
+                        wid, now_gen
+                    ):
+                        entry["last_attempt_gen"] = now_gen
+                        need_attempt = True
+                        break
+                    remaining = call_deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    self._cond.wait(timeout=remaining)
+                if cancelled:
+                    result = {
+                        "ok": False,
+                        "reason": "cancelled",
+                        "error": f"Waiter {wid!r} was cancelled or removed",
+                        "waiter_id": wid,
+                        "state": self.get_state(force=True),
+                    }
+                    break
+                if timed_out:
+                    self._remove_waiter_locked(wid, keep_history=True)
+                    self._cond.notify_all()
+                    result = {
+                        "ok": False,
+                        "reason": "timeout",
+                        "error": f"Timed out waiting for a local GPU lease after {wait_sec_f:.1f}s",
+                        "waiter_id": wid,
+                        "waited_sec": wait_sec_f,
+                        "waiters": [
+                            self._public_waiter(w, now_mono=time.monotonic())
+                            for w in self._sorted_waiters_locked()
+                        ],
+                        "waiter_count": len(self._waiters),
+                        "state": self.get_state(force=True),
+                    }
+                    break
+
+        if did_change and on_change:
+            on_change()
+        return result
+
+    def _acquire_lease_locked(
+        self,
+        *,
+        lid: str,
+        gpu_index: int | None,
+        owner_pid_int: int | None,
+        clean_label: str,
+        clean_worktree: str,
+        held_only: bool,
+        claim_idle: bool,
+        rehold_on_release: bool | None,
+        numa_policy: str,
+        workload_class: str,
+    ) -> dict[str, Any]:
         with self._lock:
             self._prune_dead_holders_locked()
             if lid in self._leases:
@@ -1978,6 +2535,42 @@ class LocalGPUManager:
             state_before = self._build_state_from_raw(ok, raw_gpus, raw_apps, err)
             gpus_by_idx = {g["index"]: g for g in state_before["gpus"]}
 
+            # Active lease NUMA occupancy (including draining leases, which remain active
+            # until their running workload exits).
+            active_by_domain: dict[tuple[str, int], list[dict[str, Any]]] = {}
+            for lease in self._leases.values():
+                lease_idx = int(lease.get("gpu_index", -1))
+                nn = _parse_numa_node_value(lease.get("numa_node"))
+                if nn is None:
+                    g_lease = gpus_by_idx.get(lease_idx)
+                    if g_lease is not None:
+                        nn = _parse_numa_node_value(g_lease.get("numa_node"))
+                domain = ("numa", nn) if nn is not None else ("gpu", lease_idx)
+                active_by_domain.setdefault(domain, []).append(lease)
+
+            def _gpu_domain(gpu: dict[str, Any]) -> tuple[str, int]:
+                nn = _parse_numa_node_value(gpu.get("numa_node"))
+                if nn is not None:
+                    return ("numa", nn)
+                return ("gpu", int(gpu["index"]))
+
+            def _policy_eval(gpu: dict[str, Any]) -> tuple[bool, bool]:
+                """Return (allowed, domain_is_free) for this GPU under numa_policy."""
+                domain = _gpu_domain(gpu)
+                active = active_by_domain.get(domain, [])
+                if not active:
+                    return True, True
+                if numa_policy == "any":
+                    return True, False
+                if numa_policy == "one-per-numa":
+                    return False, False
+                # spread: sharing allowed only if no active lease on that NUMA is benchmark
+                has_benchmark = any(
+                    str(lease.get("workload_class") or "default") == "benchmark"
+                    for lease in active
+                )
+                return (not has_benchmark), False
+
             chosen_idx: int | None = None
             was_held = False
 
@@ -1992,7 +2585,6 @@ class LocalGPUManager:
                         "state": state_before,
                     }
                 if g["is_held"]:
-                    chosen_idx = idx
                     was_held = True
                 elif g["is_idle"]:
                     if held_only:
@@ -2002,7 +2594,6 @@ class LocalGPUManager:
                             "error": f"No self-held local GPU available (GPU {idx} is unheld idle)",
                             "state": state_before,
                         }
-                    chosen_idx = idx
                     was_held = False
                 else:
                     return {
@@ -2011,16 +2602,63 @@ class LocalGPUManager:
                         "error": f"GPU {idx} is not available for lease (status={g['status']})",
                         "state": state_before,
                     }
+                allowed, _domain_free = _policy_eval(g)
+                if not allowed:
+                    return {
+                        "ok": False,
+                        "reason": "numa_busy",
+                        "error": (
+                            f"GPU {idx} is blocked by NUMA policy {numa_policy!r}: "
+                            f"its NUMA domain already has an active lease"
+                        ),
+                        "state": state_before,
+                    }
+                chosen_idx = idx
             else:
                 held_gpus = [g for g in state_before["gpus"] if g["is_held"]]
-                idle_gpus = [g for g in state_before["gpus"] if g["is_idle"]]
-                if held_gpus:
-                    chosen_idx = held_gpus[0]["index"]
-                    was_held = True
-                elif not held_only and idle_gpus:
-                    chosen_idx = idle_gpus[0]["index"]
-                    was_held = False
+                idle_gpus = (
+                    [g for g in state_before["gpus"] if g["is_idle"]]
+                    if not held_only
+                    else []
+                )
+                if numa_policy == "spread":
+                    tiers: list[tuple[list[dict[str, Any]], bool | None]] = [
+                        (held_gpus, True),
+                        (held_gpus, False),
+                        (idle_gpus, True),
+                        (idle_gpus, False),
+                    ]
                 else:
+                    tiers = [(held_gpus, None), (idle_gpus, None)]
+                chosen_gpu: dict[str, Any] | None = None
+                for group, free_req in tiers:
+                    for gg in group:
+                        allowed, free_domain = _policy_eval(gg)
+                        if not allowed:
+                            continue
+                        if free_req is True and not free_domain:
+                            continue
+                        if free_req is False and free_domain:
+                            continue
+                        chosen_gpu = gg
+                        break
+                    if chosen_gpu is not None:
+                        break
+
+                if chosen_gpu is not None:
+                    chosen_idx = int(chosen_gpu["index"])
+                    was_held = bool(chosen_gpu["is_held"])
+                else:
+                    if (held_gpus or idle_gpus) and numa_policy != "any":
+                        return {
+                            "ok": False,
+                            "reason": "numa_busy",
+                            "error": (
+                                f"No local GPU satisfies NUMA policy {numa_policy!r} "
+                                f"(active NUMA/benchmark occupancy)"
+                            ),
+                            "state": state_before,
+                        }
                     if held_only:
                         has_leased_held = any(bool(l.get("was_held")) for l in self._leases.values())
                         has_pending_rehold = bool(self._pending_reholds)
@@ -2065,10 +2703,11 @@ class LocalGPUManager:
                 return {
                     "ok": False,
                     "reason": "max_hold_cards",
-                    "error": f"At max hold limit ({self.max_hold_cards}); cannot claim idle GPU {chosen_idx}",
+                    "error": f"At max hold limit ({self.max_hold_cards}); cannot acquire idle GPU {chosen_idx}",
                     "state": state_before,
                 }
 
+            assert chosen_idx is not None
             chosen_gpu = gpus_by_idx[chosen_idx]
             prev_entry = self._holders.get(str(chosen_idx))
             hold_mib = self.default_hold_mib if (not was_held and effective_rehold) else 0
@@ -2110,6 +2749,8 @@ class LocalGPUManager:
                 self._holders.pop(str(chosen_idx), None)
 
             acquired_at = _utc_now_iso()
+            chosen_numa = _parse_numa_node_value(chosen_gpu.get("numa_node"))
+            chosen_pci = normalize_pci_bus_id(chosen_gpu.get("pci_bus_id") or "")
             self._leases[lid] = {
                 "lease_id": lid,
                 "gpu_index": chosen_idx,
@@ -2125,6 +2766,11 @@ class LocalGPUManager:
                 "worktree": clean_worktree,
                 "acquired_at": acquired_at,
                 "started_at": started_at,
+                "workload_class": workload_class,
+                "numa_policy": numa_policy,
+                "pci_bus_id": chosen_pci,
+                "numa_node": chosen_numa,
+                "draining": False,
             }
             if effective_rehold and handoff_sentinel_pid is None:
                 self._ensure_standby_holder_locked(chosen_idx)
@@ -2133,8 +2779,6 @@ class LocalGPUManager:
             self._ensure_watchdog_locked()
             state = self.get_state(force=True)
 
-        if on_change:
-            on_change()
         return {
             "ok": True,
             "gpu_index": chosen_idx,
@@ -2150,6 +2794,10 @@ class LocalGPUManager:
             "label": clean_label,
             "worktree": clean_worktree,
             "acquired_at": acquired_at,
+            "workload_class": workload_class,
+            "numa_policy": numa_policy,
+            "pci_bus_id": chosen_pci,
+            "numa_node": chosen_numa,
             "state": state,
         }
 
@@ -2192,6 +2840,9 @@ class LocalGPUManager:
             self.invalidate_cache()
             if not self._leases and not self._pending_reholds:
                 self._watchdog_wake.set()
+            # Wake waiters immediately on lease release; a final notify after any re-hold
+            # handler completes will wake them again if the GPU becomes held.
+            self._notify_availability_locked()
 
         reheld = False
         pending_rehold = False
@@ -2247,6 +2898,8 @@ class LocalGPUManager:
                                 "gpu_index": idx,
                                 "pid": sentinel_pid,
                                 "uuid": uuid_q,
+                                "pci_bus_id": normalize_pci_bus_id(entry.get("pci_bus_id") or ""),
+                                "numa_node": _parse_numa_node_value(entry.get("numa_node")),
                                 "mib": actual_exp,
                                 "started_at": _utc_now_iso(),
                             }
@@ -2363,6 +3016,14 @@ class LocalGPUManager:
                                 "gpu_index": idx,
                                 "pid": pid,
                                 "uuid": uuid_key,
+                                "pci_bus_id": normalize_pci_bus_id(
+                                    target_gpu.get("pci_bus_id") or entry.get("pci_bus_id") or ""
+                                ),
+                                "numa_node": (
+                                    _parse_numa_node_value(target_gpu.get("numa_node"))
+                                    if target_gpu.get("numa_node") is not None
+                                    else _parse_numa_node_value(entry.get("numa_node"))
+                                ),
                                 "mib": actual_mib,
                                 "started_at": _utc_now_iso(),
                             }
@@ -2426,6 +3087,8 @@ class LocalGPUManager:
                 self._watchdog_stop.wait(timeout=min(self.drain_poll_sec, remaining))
 
         state = self.get_state(force=True)
+        with self._lock:
+            self._notify_availability_locked()
 
         if on_change:
             on_change()
@@ -2811,131 +3474,345 @@ def _make_linux_pdeathsig_preexec(parent_pid: int) -> Callable[[], None]:
     return _preexec
 
 
+class _RunInterrupted(Exception):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"interrupted by signal {signum}")
+        self.signum = int(signum)
+
+
+def _build_run_child_launch(
+    cmd: list[str],
+    *,
+    gpu_index: int,
+    lease_id: str,
+    workload_class: str = "default",
+    numa_node: int | None = None,
+    numa_bind: bool | None = None,
+    numactl_bin: str | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    """Construct the child environment and command for --run (including optional numactl wrap)."""
+    env = dict(os.environ)
+    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
+    env["LOCAL_GPU_INDEX"] = str(gpu_index)
+    env["LOCAL_GPU_LEASE_ID"] = str(lease_id)
+    env["LOCAL_GPU_WORKLOAD_CLASS"] = str(workload_class or "default")
+    node = _parse_numa_node_value(numa_node)
+    if node is not None:
+        env["LOCAL_GPU_NUMA_NODE"] = str(node)
+    else:
+        env.pop("LOCAL_GPU_NUMA_NODE", None)
+
+    if numactl_bin is None:
+        numactl_bin = shutil.which("numactl") or ""
+    if numa_bind is None:
+        want_bind = bool(numactl_bin) and node is not None
+    else:
+        want_bind = bool(numa_bind)
+    launch_cmd = list(cmd)
+    if want_bind and numactl_bin and node is not None:
+        launch_cmd = [
+            numactl_bin,
+            f"--cpunodebind={node}",
+            f"--membind={node}",
+            "--",
+            *cmd,
+        ]
+    return env, launch_cmd
+
+
 def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
     if not cmd:
         sys.stderr.write("[local-gpu] --run requires a command after '--'\n")
         return 2
 
+    wait_enabled = bool(getattr(args, "wait", False))
+    try:
+        raw_wait_timeout = float(getattr(args, "wait_timeout", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        raw_wait_timeout = 0.0
+    wait_timeout_sec = max(0.0, raw_wait_timeout)
+    wait_deadline = (
+        time.monotonic() + wait_timeout_sec
+        if (wait_enabled and wait_timeout_sec > 0.0)
+        else None
+    )
+    waiter_id = f"cli-{os.getpid()}-{uuid.uuid4().hex[:8]}" if wait_enabled else None
+
     base_url = _resolve_sidecar_url(args.url)
-    if not base_url:
+    token = _resolve_sidecar_token(args.token)
+    if not base_url and not wait_enabled:
         sys.stderr.write("[local-gpu] sidecar URL not found (set REVIEW_PANE_URL or sidecar_url.txt)\n")
         return 2
-    token = _resolve_sidecar_token(args.token)
 
     label = (args.label or "").strip() or " ".join(cmd[:4])
     claim_idle = bool(getattr(args, "claim_idle", False))
+    numa_policy_arg = getattr(args, "numa_policy", None)
+    if not numa_policy_arg:
+        numa_policy = "any" if getattr(args, "gpu", None) is not None else "one-per-numa"
+    else:
+        numa_policy = str(numa_policy_arg).strip()
+    workload_class_arg = str(getattr(args, "workload_class", None) or "default").strip() or "default"
     acquire_payload: dict[str, Any] = {
         "owner_pid": os.getpid(),
-        "held_only": not (bool(args.allow_idle) or claim_idle),
+        "held_only": not (bool(getattr(args, "allow_idle", False)) or claim_idle),
         "claim_idle": claim_idle,
         "label": label,
         "worktree": os.getcwd(),
+        "numa_policy": numa_policy,
+        "workload_class": workload_class_arg,
     }
-    if args.gpu is not None:
+    if getattr(args, "gpu", None) is not None:
         acquire_payload["gpu_index"] = int(args.gpu)
-    if args.lease_id:
+    if getattr(args, "lease_id", None):
         acquire_payload["lease_id"] = str(args.lease_id)
-    if args.no_rehold:
+    if getattr(args, "no_rehold", False):
         acquire_payload["rehold_on_release"] = False
-
-    try:
-        status, acq = _sidecar_post_json(
-            base_url,
-            "/api/gpu/local/acquire",
-            acquire_payload,
-            token=token,
-            timeout=20.0,
-        )
-    except Exception as exc:
-        sys.stderr.write(f"[local-gpu] failed to contact sidecar at {base_url}: {exc}\n")
-        return 2
-
-    if status != 200 or not acq.get("ok"):
-        err = acq.get("error") or f"HTTP {status}"
-        reason = acq.get("reason") or ""
-        suffix = f" (reason={reason})" if reason else ""
-        sys.stderr.write(f"[local-gpu] failed to acquire local GPU lease: {err}{suffix}\n")
-        return 2 if status == 409 else 1
-
-    gpu_index = acq["gpu_index"]
-    lease_id = acq["lease_id"]
-
-    child_env = dict(os.environ)
-    child_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    child_env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
 
     child: subprocess.Popen[Any] | None = None
     received_sig: list[int] = []
 
     def _on_signal(signum: int, _frame: Any) -> None:
+        if child is None:
+            if not received_sig:
+                received_sig.append(signum)
+            raise _RunInterrupted(signum)
         if not received_sig:
             received_sig.append(signum)
-            if child is not None and child.poll() is None:
-                try:
-                    os.killpg(child.pid, signal.SIGTERM)
-                except OSError:
-                    pass
+        if child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    def _deadline_remaining() -> float | None:
+        if wait_deadline is None:
+            return None
+        return max(0.0, wait_deadline - time.monotonic())
+
+    def _sleep_bounded(seconds: float) -> bool:
+        """Sleep up to seconds (bounded by wait deadline); return False if deadline exhausted."""
+        rem = _deadline_remaining()
+        if rem is not None and rem <= 0.0:
+            return False
+        dur = seconds if rem is None else min(seconds, rem)
+        if dur > 0:
+            time.sleep(dur)
+        return True
 
     old_sigint = signal.signal(signal.SIGINT, _on_signal)
     old_sigterm = signal.signal(signal.SIGTERM, _on_signal)
-    exit_code = 1
     try:
-        popen_kwargs: dict[str, Any] = {"env": child_env}
-        if sys.platform.startswith("linux"):
-            popen_kwargs["preexec_fn"] = _make_linux_pdeathsig_preexec(os.getpid())
-        else:
-            popen_kwargs["start_new_session"] = True
-        child = subprocess.Popen(cmd, **popen_kwargs)
-        while True:
-            if received_sig:
-                rc = _terminate_process_group(child, timeout_sec=DEFAULT_TERMINATE_TIMEOUT_SEC)
-                exit_code = (128 + received_sig[0]) if rc == 0 else (128 - rc if rc < 0 else rc)
+        acq: dict[str, Any] = {}
+        status = 0
+        try:
+            while True:
+                rem = _deadline_remaining()
+                if rem is not None and rem <= 0.0:
+                    sys.stderr.write(
+                        "[local-gpu] timed out waiting for a local GPU lease "
+                        f"({wait_timeout_sec:.1f}s)\n"
+                    )
+                    return 2
+                if not base_url:
+                    fresh_url = _resolve_sidecar_url(args.url)
+                    if fresh_url:
+                        base_url = fresh_url
+                        token = _resolve_sidecar_token(args.token)
+                        continue
+                    if not wait_enabled:
+                        sys.stderr.write(
+                            "[local-gpu] sidecar URL not found (set REVIEW_PANE_URL or sidecar_url.txt)\n"
+                        )
+                        return 2
+                    if not _sleep_bounded(0.5):
+                        sys.stderr.write(
+                            "[local-gpu] timed out waiting for sidecar URL "
+                            f"({wait_timeout_sec:.1f}s)\n"
+                        )
+                        return 2
+                    continue
+
+                call_payload = dict(acquire_payload)
+                if wait_enabled:
+                    call_payload["waiter_id"] = waiter_id
+                    if rem is None:
+                        call_wait = MAX_HTTP_ACQUIRE_WAIT_SEC
+                    else:
+                        call_wait = min(MAX_HTTP_ACQUIRE_WAIT_SEC, rem)
+                    if call_wait <= 0.0:
+                        sys.stderr.write(
+                            "[local-gpu] timed out waiting for a local GPU lease "
+                            f"({wait_timeout_sec:.1f}s)\n"
+                        )
+                        return 2
+                    call_payload["wait_sec"] = call_wait
+                    http_timeout = call_wait + 5.0
+                else:
+                    http_timeout = 20.0
+
+                try:
+                    status, acq = _sidecar_post_json(
+                        base_url,
+                        "/api/gpu/local/acquire",
+                        call_payload,
+                        token=token,
+                        timeout=http_timeout,
+                    )
+                except _RunInterrupted:
+                    raise
+                except Exception as exc:
+                    if not wait_enabled:
+                        sys.stderr.write(
+                            f"[local-gpu] failed to contact sidecar at {base_url}: {exc}\n"
+                        )
+                        return 2
+                    fresh_url = _resolve_sidecar_url(args.url)
+                    fresh_token = _resolve_sidecar_token(args.token)
+                    if fresh_url and (fresh_url != base_url or fresh_token != token):
+                        base_url, token = fresh_url, fresh_token
+                        continue
+                    # Sidecar may have restarted onto a new port; wait and re-resolve.
+                    if not _sleep_bounded(0.5):
+                        sys.stderr.write(
+                            "[local-gpu] timed out waiting for sidecar availability "
+                            f"({wait_timeout_sec:.1f}s): {exc}\n"
+                        )
+                        return 2
+                    fresh_url = _resolve_sidecar_url(args.url)
+                    if fresh_url:
+                        base_url = fresh_url
+                        token = _resolve_sidecar_token(args.token)
+                    continue
+
+                if status == 200 and acq.get("ok"):
+                    break
+                if status == 503 and wait_enabled:
+                    if not _sleep_bounded(0.5):
+                        err = acq.get("error") or f"HTTP {status}"
+                        sys.stderr.write(
+                            f"[local-gpu] timed out waiting for local GPU lease: {err}\n"
+                        )
+                        return 2
+                    continue
+                if status == 409 and wait_enabled:
+                    reason = str(acq.get("reason") or "")
+                    if reason in ("busy", "no_held_gpu", "numa_busy", "timeout"):
+                        rem = _deadline_remaining()
+                        if rem is not None and rem <= 0.0:
+                            err = acq.get("error") or f"HTTP {status}"
+                            sys.stderr.write(
+                                f"[local-gpu] timed out waiting for local GPU lease: {err}\n"
+                            )
+                            return 2
+                        continue
                 break
+
+            if status != 200 or not acq.get("ok"):
+                err = acq.get("error") or f"HTTP {status}"
+                reason = acq.get("reason") or ""
+                suffix = f" (reason={reason})" if reason else ""
+                sys.stderr.write(f"[local-gpu] failed to acquire local GPU lease: {err}{suffix}\n")
+                return 2 if status == 409 else 1
+        except _RunInterrupted as exc:
+            if wait_enabled and waiter_id and base_url:
+                try:
+                    _sidecar_post_json(
+                        base_url,
+                        "/api/gpu/local/cancel_waiter",
+                        {"waiter_id": waiter_id},
+                        token=token,
+                        timeout=2.0,
+                    )
+                except Exception:
+                    pass
+            return 128 + exc.signum
+
+        gpu_index = int(acq["gpu_index"])
+        lease_id = str(acq["lease_id"])
+        numa_node = _parse_numa_node_value(acq.get("numa_node"))
+        if numa_node is None and isinstance(acq.get("state"), dict):
+            for g in acq["state"].get("gpus") or []:
+                if int(g.get("index", -1)) == gpu_index:
+                    numa_node = _parse_numa_node_value(g.get("numa_node"))
+                    break
+        workload_class = str(acq.get("workload_class") or workload_class_arg or "default")
+        numa_bind_opt = getattr(args, "numa_bind", None)
+        if numa_bind_opt is True and (
+            numa_node is None or not (shutil.which("numactl") or "")
+        ):
+            sys.stderr.write(
+                "[local-gpu] warning: --numa-bind requested but numactl or NUMA node is unavailable; "
+                "running without numactl\n"
+            )
+        child_env, launch_cmd = _build_run_child_launch(
+            cmd,
+            gpu_index=gpu_index,
+            lease_id=lease_id,
+            workload_class=workload_class,
+            numa_node=numa_node,
+            numa_bind=numa_bind_opt,
+        )
+
+        exit_code = 1
+        try:
+            popen_kwargs: dict[str, Any] = {"env": child_env}
+            if sys.platform.startswith("linux"):
+                popen_kwargs["preexec_fn"] = _make_linux_pdeathsig_preexec(os.getpid())
+            else:
+                popen_kwargs["start_new_session"] = True
+            child = subprocess.Popen(launch_cmd, **popen_kwargs)
+            while True:
+                if received_sig:
+                    rc = _terminate_process_group(child, timeout_sec=DEFAULT_TERMINATE_TIMEOUT_SEC)
+                    exit_code = (128 + received_sig[0]) if rc == 0 else (128 - rc if rc < 0 else rc)
+                    break
+                try:
+                    rc = child.wait(timeout=0.02)
+                    exit_code = (128 - rc) if rc < 0 else int(rc)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except OSError as exc:
+            sys.stderr.write(f"[local-gpu] failed to launch command {cmd[0]!r}: {exc}\n")
+            exit_code = 127
+        finally:
+            if child is not None and child.poll() is None:
+                _terminate_process_group(child, timeout_sec=DEFAULT_TERMINATE_TIMEOUT_SEC)
             try:
-                rc = child.wait(timeout=0.02)
-                exit_code = (128 - rc) if rc < 0 else int(rc)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-    except OSError as exc:
-        sys.stderr.write(f"[local-gpu] failed to launch command {cmd[0]!r}: {exc}\n")
-        exit_code = 127
+                _sidecar_post_json(
+                    base_url,
+                    "/api/gpu/local/release_lease",
+                    {"lease_id": lease_id},
+                    token=token,
+                    timeout=20.0,
+                )
+            except Exception as exc:
+                # Sidecar may have restarted onto a new ephemeral port during a long job;
+                # re-read sidecar_url.txt / sidecar_token.txt once before giving up.
+                fresh_url = _resolve_sidecar_url(args.url)
+                fresh_token = _resolve_sidecar_token(args.token)
+                if fresh_url and (fresh_url != base_url or fresh_token != token):
+                    try:
+                        _sidecar_post_json(
+                            fresh_url,
+                            "/api/gpu/local/release_lease",
+                            {"lease_id": lease_id},
+                            token=fresh_token,
+                            timeout=15.0,
+                        )
+                    except Exception as exc2:
+                        sys.stderr.write(
+                            f"[local-gpu] warning: failed to release lease {lease_id} "
+                            f"(old={base_url}: {exc}; fresh={fresh_url}: {exc2})\n"
+                        )
+                else:
+                    sys.stderr.write(f"[local-gpu] warning: failed to release lease {lease_id}: {exc}\n")
+
+        return exit_code
     finally:
         signal.signal(signal.SIGINT, old_sigint)
         signal.signal(signal.SIGTERM, old_sigterm)
-        if child is not None and child.poll() is None:
-            _terminate_process_group(child, timeout_sec=DEFAULT_TERMINATE_TIMEOUT_SEC)
-        try:
-            _sidecar_post_json(
-                base_url,
-                "/api/gpu/local/release_lease",
-                {"lease_id": lease_id},
-                token=token,
-                timeout=20.0,
-            )
-        except Exception as exc:
-            # Sidecar may have restarted onto a new ephemeral port during a long job;
-            # re-read sidecar_url.txt / sidecar_token.txt once before giving up.
-            fresh_url = _resolve_sidecar_url(args.url)
-            fresh_token = _resolve_sidecar_token(args.token)
-            if fresh_url and (fresh_url != base_url or fresh_token != token):
-                try:
-                    _sidecar_post_json(
-                        fresh_url,
-                        "/api/gpu/local/release_lease",
-                        {"lease_id": lease_id},
-                        token=fresh_token,
-                        timeout=20.0,
-                    )
-                except Exception as exc2:
-                    sys.stderr.write(
-                        f"[local-gpu] warning: failed to release lease {lease_id} "
-                        f"(old={base_url}: {exc}; fresh={fresh_url}: {exc2})\n"
-                    )
-            else:
-                sys.stderr.write(f"[local-gpu] warning: failed to release lease {lease_id}: {exc}\n")
-
-    return exit_code
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -2961,6 +3838,31 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-idle", action="store_true", help="Allow borrowing unheld idle GPU (--run)")
     parser.add_argument("--claim-idle", action="store_true", help="Allow borrowing unheld idle GPU AND claim/re-hold it on release (--run)")
     parser.add_argument("--no-rehold", action="store_true", help="Do not re-hold GPU on release (--run)")
+    parser.add_argument(
+        "--numa-policy",
+        choices=VALID_NUMA_POLICIES,
+        default=None,
+        help="NUMA scheduling policy (default: one-per-numa without --gpu, any with explicit --gpu) (--run)",
+    )
+    parser.add_argument(
+        "--workload-class",
+        choices=VALID_WORKLOAD_CLASSES,
+        default="default",
+        help="Workload class recorded on the lease (--run)",
+    )
+    parser.add_argument(
+        "--numa-bind",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Wrap child with numactl --cpunodebind/--membind when numactl + NUMA node are available (--run)",
+    )
+    parser.add_argument("--wait", action="store_true", help="Wait in FIFO queue until a local GPU lease is available (--run)")
+    parser.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=0.0,
+        help="Maximum seconds to wait with --wait (0.0 = wait indefinitely) (--run)",
+    )
     parser.add_argument("--url", type=str, default=None, help="Override sidecar URL (--run)")
     parser.add_argument("--token", type=str, default=None, help="Override sidecar auth token (--run)")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute under --run")

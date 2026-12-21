@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 import server.conversations as conversations
+import server.local_gpu as lg
 from server.colab_info import (
     COLAB_KEEPALIVE,
     ColabKeepaliveManager,
@@ -29,11 +30,15 @@ from server.engine import _snapshot_fingerprint, build_local_snapshot
 from server.git_info import parse_github_slug
 from server.github_info import GITHUB_CACHE_SCHEMA_VERSION, get_github_data
 from server.local_gpu import (
+    MAX_HTTP_ACQUIRE_WAIT_SEC,
     LocalGPUManager,
+    _build_run_child_launch,
     _gpu_has_other_user_apps,
     _pid_uid,
+    normalize_pci_bus_id,
     parse_nvidia_smi_apps_csv,
     parse_nvidia_smi_gpus_csv,
+    resolve_numa_node,
 )
 from server.pr_signal import wait_for_pr_signal
 from server.pr_state import (
@@ -3998,7 +4003,17 @@ class TestLocalGPUManager(unittest.TestCase):
             return
         self.assertGreater(len(gpus), 0)
         for g in gpus:
-            for k in ("index", "uuid", "name", "memory_used_mib", "memory_free_mib", "memory_total_mib", "utilization_gpu"):
+            for k in (
+                "index",
+                "uuid",
+                "name",
+                "pci_bus_id",
+                "numa_node",
+                "memory_used_mib",
+                "memory_free_mib",
+                "memory_total_mib",
+                "utilization_gpu",
+            ):
                 self.assertIn(k, g)
         for a in apps:
             for k in ("gpu_uuid", "pid", "process_name", "used_memory_mib"):
@@ -4095,6 +4110,950 @@ class TestLocalGPUManager(unittest.TestCase):
                     ctx.exception.close()
                 self.assertEqual(body2["reason"], "max_hold_cards")
             finally:
+                mgr.stop_watchdog()
+                httpd.shutdown()
+                httpd.server_close()
+
+    @staticmethod
+    def _wait_for(predicate, timeout: float = 3.0, interval: float = 0.01) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(interval)
+        return bool(predicate())
+
+    @staticmethod
+    def _set_gpu_numa(mgr: _MockLocalGPUManager, mapping: dict[int, int | None]) -> None:
+        for idx, node in mapping.items():
+            g = next(g for g in mgr.mock_gpus if g["index"] == idx)
+            g["numa_node"] = node
+            if node is not None:
+                g["pci_bus_id"] = f"0000:{idx + 1:02x}:00.0"
+
+    def test_pci_numa_discovery_parsing_caching_and_persistence(self) -> None:
+        self.assertEqual(normalize_pci_bus_id("00000000:1A:00.0"), "0000:1a:00.0")
+        self.assertEqual(normalize_pci_bus_id("0000:1b:00.1"), "0000:1b:00.1")
+        self.assertEqual(normalize_pci_bus_id(""), "")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            sysfs = td_path / "sysfs"
+            (sysfs / "0000:1a:00.0").mkdir(parents=True)
+            (sysfs / "0000:1b:00.0").mkdir(parents=True)
+            (sysfs / "0000:1c:00.0").mkdir(parents=True)
+            (sysfs / "0000:1a:00.0" / "numa_node").write_text("0\n", encoding="utf-8")
+            (sysfs / "0000:1b:00.0" / "numa_node").write_text("1\n", encoding="utf-8")
+            (sysfs / "0000:1c:00.0" / "numa_node").write_text("-1\n", encoding="utf-8")
+            lg.clear_numa_cache()
+            with mock.patch.object(lg, "PCI_SYSFS_ROOT", sysfs):
+                self.assertEqual(resolve_numa_node("00000000:1a:00.0", gpu_uuid="gpu-a"), 0)
+                self.assertEqual(resolve_numa_node("0000:1b:00.0", gpu_uuid="gpu-b"), 1)
+                self.assertIsNone(resolve_numa_node("0000:1c:00.0", gpu_uuid="gpu-c"))
+                self.assertIsNone(resolve_numa_node("0000:99:00.0", gpu_uuid="gpu-missing"))
+                # Cached result is returned even if sysfs entry changes until cache is cleared
+                (sysfs / "0000:1a:00.0" / "numa_node").write_text("-1\n", encoding="utf-8")
+                self.assertEqual(resolve_numa_node("00000000:1a:00.0", gpu_uuid="gpu-a"), 0)
+                lg.clear_numa_cache()
+                self.assertIsNone(resolve_numa_node("00000000:1a:00.0", gpu_uuid="gpu-a"))
+            (sysfs / "0000:1a:00.0" / "numa_node").write_text("0\n", encoding="utf-8")
+
+            # Parsing: CSV with optional pci.bus_id column and sysfs NUMA resolution
+            gpus_csv = "\n".join(
+                [
+                    "0, GPU-0000, NVIDIA A800-SXM4-80GB, 74235, 6917, 81920, 100",
+                    "1, GPU-1111, NVIDIA A800-SXM4-80GB, 15167, 65985, 81920, 0",
+                    "2, GPU-2222, NVIDIA A800-SXM4-80GB, 0, 81152, 81920, 0, 00000000:1A:00.0",
+                    "3, GPU-3333, NVIDIA A800-SXM4-80GB, 0, 81152, 81920, 0, 00000000:1b:00.0",
+                    "4, GPU-4444, NVIDIA A800-SXM4-80GB, 800, 80352, 81920, 0",
+                    "5, GPU-5555, NVIDIA RTX 4090, 12, 24000, 81920, 0, 00000000:1c:00.0",
+                ]
+            )
+            parsed = parse_nvidia_smi_gpus_csv(gpus_csv)
+            self.assertEqual(parsed[2]["pci_bus_id"], "0000:1a:00.0")
+            self.assertEqual(parsed[3]["pci_bus_id"], "0000:1b:00.0")
+            self.assertEqual(parsed[5]["pci_bus_id"], "0000:1c:00.0")
+
+            reg = td_path / "holders.json"
+            lg.clear_numa_cache()
+            with mock.patch.object(lg, "PCI_SYSFS_ROOT", sysfs):
+                mgr = _MockLocalGPUManager(
+                    gpus_csv=gpus_csv,
+                    apps_csv=self.SAMPLE_APPS_CSV,
+                    registry_path=reg,
+                )
+                try:
+                    st = mgr.get_state(force=True)
+                    self.assertTrue(st["ok"])
+                    gpus_by_idx = {g["index"]: g for g in st["gpus"]}
+                    self.assertEqual(gpus_by_idx[2]["pci_bus_id"], "0000:1a:00.0")
+                    self.assertEqual(gpus_by_idx[2]["numa_node"], 0)
+                    self.assertEqual(gpus_by_idx[3]["pci_bus_id"], "0000:1b:00.0")
+                    self.assertEqual(gpus_by_idx[3]["numa_node"], 1)
+                    self.assertIsNone(gpus_by_idx[5]["numa_node"])
+
+                    # Hold GPU 3 (NUMA 1), then hold GPU 2 (NUMA 0) and lease GPU 2:
+                    # holder and lease must both persist numa_node in JSON.
+                    h3 = mgr.hold_gpu(3)
+                    self.assertTrue(h3["ok"])
+                    h2 = mgr.hold_gpu(2)
+                    self.assertTrue(h2["ok"])
+                    acq = mgr.acquire_lease(lease_id="numa-persist")
+                    self.assertTrue(acq["ok"])
+                    self.assertEqual(acq["gpu_index"], 2)
+                    self.assertEqual(acq["numa_node"], 0)
+                    self.assertEqual(acq["pci_bus_id"], "0000:1a:00.0")
+                    reg_data = json.loads(reg.read_text(encoding="utf-8"))
+                    self.assertEqual(reg_data["holders"]["3"]["numa_node"], 1)
+                    self.assertEqual(reg_data["holders"]["3"]["pci_bus_id"], "0000:1b:00.0")
+                    self.assertEqual(reg_data["leases"]["numa-persist"]["numa_node"], 0)
+                    self.assertEqual(reg_data["leases"]["numa-persist"]["pci_bus_id"], "0000:1a:00.0")
+
+                    # Reload registry in a fresh manager: persisted numa_node survives.
+                    reg_reload = td_path / "holders_reload.json"
+                    reg_reload.write_text(reg.read_text(encoding="utf-8"), encoding="utf-8")
+                    mgr2 = _MockLocalGPUManager(
+                        gpus_csv=gpus_csv,
+                        apps_csv=self.SAMPLE_APPS_CSV,
+                        registry_path=reg_reload,
+                        initial_alive_pids={h3["pid"]},
+                    )
+                    try:
+                        self.assertEqual(mgr2._leases["numa-persist"]["numa_node"], 0)
+                        self.assertEqual(mgr2._holders["3"]["numa_node"], 1)
+                    finally:
+                        mgr2.stop_watchdog()
+                finally:
+                    mgr.stop_watchdog()
+            lg.clear_numa_cache()
+
+    def test_one_per_numa_blocks_same_numa_allows_opposite(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                self._set_gpu_numa(mgr, {2: 0, 3: 1, 5: 0})
+                for idx in (2, 3, 5):
+                    h = mgr.hold_gpu(idx)
+                    self.assertTrue(h["ok"], msg=f"hold {idx}: {h}")
+
+                acq1 = mgr.acquire_lease(lease_id="one-numa-a", label="job-a")
+                self.assertTrue(acq1["ok"])
+                self.assertEqual(acq1["numa_policy"], "one-per-numa")
+                self.assertEqual(acq1["workload_class"], "default")
+                self.assertEqual(acq1["gpu_index"], 2)
+                self.assertEqual(acq1["numa_node"], 0)
+
+                # GPU 5 is also held on NUMA 0, but must NOT be granted while NUMA 0 has an active lease.
+                acq_block = mgr.acquire_lease(
+                    lease_id="one-numa-blocked",
+                    gpu_index=5,
+                    numa_policy="one-per-numa",
+                )
+                self.assertFalse(acq_block["ok"])
+                self.assertEqual(acq_block["reason"], "numa_busy")
+
+                # Auto selection should take GPU 3 on the opposite NUMA 1 instead of hot-standby GPU 5.
+                acq2 = mgr.acquire_lease(lease_id="one-numa-b", label="job-b")
+                self.assertTrue(acq2["ok"])
+                self.assertEqual(acq2["gpu_index"], 3)
+                self.assertEqual(acq2["numa_node"], 1)
+
+                # Both NUMA domains now occupied -> third one-per-numa lease must wait/fail.
+                acq3 = mgr.acquire_lease(lease_id="one-numa-c")
+                self.assertFalse(acq3["ok"])
+                self.assertEqual(acq3["reason"], "numa_busy")
+                self.assertFalse(mgr._leases.get("one-numa-c"))
+
+                # Explicit gpu_index defaults numa_policy to "any", so GPU 5 becomes available.
+                acq_any = mgr.acquire_lease(
+                    lease_id="one-numa-any",
+                    gpu_index=5,
+                    workload_class="verify",
+                )
+                self.assertTrue(acq_any["ok"])
+                self.assertEqual(acq_any["gpu_index"], 5)
+                self.assertEqual(acq_any["numa_policy"], "any")
+                self.assertEqual(acq_any["workload_class"], "verify")
+                stored_lease = next(
+                    l for l in acq_any["state"]["leases"] if l["lease_id"] == "one-numa-any"
+                )
+                self.assertEqual(stored_lease["workload_class"], "verify")
+                self.assertEqual(stored_lease["numa_policy"], "any")
+                g5_state = next(g for g in acq_any["state"]["visible_gpus"] if g["index"] == 5)
+                self.assertEqual(g5_state["lease"]["workload_class"], "verify")
+                # Invalid enum values are rejected cleanly.
+                bad_wc = mgr.acquire_lease(lease_id="bad-wc", workload_class="nope")
+                self.assertFalse(bad_wc["ok"])
+                self.assertEqual(bad_wc["reason"], "invalid_workload_class")
+                bad_pol = mgr.acquire_lease(lease_id="bad-pol", numa_policy="nope")
+                self.assertFalse(bad_pol["ok"])
+                self.assertEqual(bad_pol["reason"], "invalid_numa_policy")
+            finally:
+                mgr.stop_watchdog()
+
+    def test_spread_policy_and_benchmark_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                self._set_gpu_numa(mgr, {2: 0, 3: 0, 5: 1})
+                for idx in (2, 3, 5):
+                    self.assertTrue(mgr.hold_gpu(idx)["ok"])
+
+                # spread prefers a free NUMA domain first: GPU 2 (NUMA 0)
+                a1 = mgr.acquire_lease(lease_id="spread-1", numa_policy="spread")
+                self.assertTrue(a1["ok"])
+                self.assertEqual(a1["gpu_index"], 2)
+                # second spread prefers free NUMA 1 (GPU 5) over sharing NUMA 0 (GPU 3)
+                a2 = mgr.acquire_lease(lease_id="spread-2", numa_policy="spread")
+                self.assertTrue(a2["ok"])
+                self.assertEqual(a2["gpu_index"], 5)
+                # both domains have default leases (no benchmark) -> sharing allowed on GPU 3
+                a3 = mgr.acquire_lease(lease_id="spread-3", numa_policy="spread")
+                self.assertTrue(a3["ok"])
+                self.assertEqual(a3["gpu_index"], 3)
+            finally:
+                mgr.stop_watchdog()
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                self._set_gpu_numa(mgr, {2: 0, 3: 0, 5: 1})
+                for idx in (2, 3, 5):
+                    self.assertTrue(mgr.hold_gpu(idx)["ok"])
+
+                bench = mgr.acquire_lease(
+                    lease_id="bench-1",
+                    numa_policy="spread",
+                    workload_class="benchmark",
+                )
+                self.assertTrue(bench["ok"])
+                self.assertEqual(bench["gpu_index"], 2)
+                self.assertEqual(bench["workload_class"], "benchmark")
+                # benchmark lease on NUMA 0 protects GPU 3 from sharing; GPU 5 on free NUMA 1 gets chosen.
+                v2 = mgr.acquire_lease(
+                    lease_id="verify-2",
+                    numa_policy="spread",
+                    workload_class="verify",
+                )
+                self.assertTrue(v2["ok"])
+                self.assertEqual(v2["gpu_index"], 5)
+                # GPU 3 is held but on NUMA 0 with benchmark -> spread blocked.
+                blocked = mgr.acquire_lease(lease_id="spread-blocked", numa_policy="spread")
+                self.assertFalse(blocked["ok"])
+                self.assertEqual(blocked["reason"], "numa_busy")
+                # Explicit gpu_index under spread also refuses benchmark-shared NUMA.
+                blocked_explicit = mgr.acquire_lease(
+                    lease_id="spread-blocked-explicit",
+                    gpu_index=3,
+                    numa_policy="spread",
+                )
+                self.assertFalse(blocked_explicit["ok"])
+                self.assertEqual(blocked_explicit["reason"], "numa_busy")
+                # any ignores NUMA occupancy and can take GPU 3 despite benchmark protection.
+                any_acq = mgr.acquire_lease(
+                    lease_id="spread-any",
+                    gpu_index=3,
+                    numa_policy="any",
+                )
+                self.assertTrue(any_acq["ok"])
+                self.assertEqual(any_acq["gpu_index"], 3)
+                self.assertEqual(mgr._leases["spread-any"]["numa_policy"], "any")
+                reg_data = json.loads((Path(td) / "holders.json").read_text(encoding="utf-8"))
+                self.assertEqual(reg_data["leases"]["bench-1"]["workload_class"], "benchmark")
+                self.assertEqual(reg_data["leases"]["verify-2"]["workload_class"], "verify")
+            finally:
+                mgr.stop_watchdog()
+
+    def test_event_driven_fifo_wait_queue_release_and_hold_wake(self) -> None:
+        # Part 1: waiting acquire wakes immediately on release_lease() (which re-holds the GPU).
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                self.assertTrue(mgr.hold_gpu(3)["ok"])
+                busy = mgr.acquire_lease(lease_id="busy-job", gpu_index=3)
+                self.assertTrue(busy["ok"])
+                results: dict[str, dict] = {}
+
+                def _worker() -> None:
+                    results["w1"] = mgr.acquire_lease(
+                        lease_id="wait-lease-1",
+                        owner_pid=os.getpid(),
+                        label="waiter-one",
+                        workload_class="verify",
+                        numa_policy="one-per-numa",
+                        waiter_id="waiter-1",
+                        wait_sec=3.0,
+                    )
+
+                th = threading.Thread(target=_worker, daemon=True)
+                th.start()
+                self.assertTrue(
+                    self._wait_for(lambda: mgr.get_state(force=True)["waiter_count"] == 1),
+                    "waiter was not registered",
+                )
+                st = mgr.get_state(force=True)
+                self.assertEqual(st["waiter_count"], 1)
+                w = st["waiters"][0]
+                self.assertEqual(w["waiter_id"], "waiter-1")
+                self.assertEqual(w["label"], "waiter-one")
+                self.assertEqual(w["workload_class"], "verify")
+                self.assertEqual(w["numa_policy"], "one-per-numa")
+                self.assertEqual(w["owner_pid"], os.getpid())
+                self.assertGreaterEqual(w["waiting_sec"], 0.0)
+
+                t0 = time.monotonic()
+                rel = mgr.release_lease("busy-job")
+                self.assertTrue(rel["ok"])
+                th.join(timeout=2.0)
+                wake_elapsed = time.monotonic() - t0
+                self.assertFalse(th.is_alive(), "waiter did not wake on release_lease")
+                self.assertLess(wake_elapsed, 0.5)
+                acq1 = results["w1"]
+                self.assertTrue(acq1["ok"])
+                self.assertEqual(acq1["lease_id"], "wait-lease-1")
+                self.assertEqual(acq1["gpu_index"], 3)
+                self.assertEqual(acq1["workload_class"], "verify")
+                self.assertEqual(mgr.get_state(force=True)["waiter_count"], 0)
+            finally:
+                mgr.stop_watchdog()
+
+        # Part 2: strict FIFO w1 before w2; w2 only gets lease after w1 releases.
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                self.assertTrue(mgr.hold_gpu(3)["ok"])
+                self.assertTrue(mgr.acquire_lease(lease_id="fifo-lock", gpu_index=3)["ok"])
+                results = {}
+                errors = {}
+
+                def _spawn_waiter(key: str, lease_id: str, waiter_id: str, label: str) -> threading.Thread:
+                    def _run() -> None:
+                        try:
+                            results[key] = mgr.acquire_lease(
+                                lease_id=lease_id,
+                                label=label,
+                                waiter_id=waiter_id,
+                                wait_sec=5.0,
+                            )
+                        except Exception as exc:  # pragma: no cover
+                            errors[key] = str(exc)
+
+                    t = threading.Thread(target=_run, daemon=True)
+                    t.start()
+                    return t
+
+                t1 = _spawn_waiter("first", "fifo-lease-1", "fifo-w1", "first-waiter")
+                self.assertTrue(self._wait_for(lambda: mgr.get_state(force=True)["waiter_count"] == 1))
+                t2 = _spawn_waiter("second", "fifo-lease-2", "fifo-w2", "second-waiter")
+                self.assertTrue(self._wait_for(lambda: mgr.get_state(force=True)["waiter_count"] == 2))
+                st_w = mgr.get_state(force=True)
+                self.assertEqual([w["waiter_id"] for w in st_w["waiters"]], ["fifo-w1", "fifo-w2"])
+
+                mgr.release_lease("fifo-lock")
+                t1.join(timeout=2.0)
+                self.assertFalse(t1.is_alive())
+                self.assertNotIn("first", errors)
+                self.assertTrue(results["first"]["ok"])
+                self.assertEqual(results["first"]["gpu_index"], 3)
+                self.assertEqual(results["first"]["waiter_id"] if "waiter_id" in results["first"] else "ok", "ok")
+                time.sleep(0.08)
+                self.assertTrue(t2.is_alive(), "Second waiter jumped FIFO queue ahead of first waiter")
+                self.assertNotIn("second", results)
+
+                mgr.release_lease("fifo-lease-1")
+                t2.join(timeout=2.0)
+                self.assertFalse(t2.is_alive())
+                self.assertTrue(results["second"]["ok"])
+                self.assertEqual(results["second"]["lease_id"], "fifo-lease-2")
+            finally:
+                mgr.stop_watchdog()
+
+        # Part 3: clicking Hold on a brand new idle card wakes a waiter immediately.
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                results = {}
+
+                def _hold_waiter() -> None:
+                    results["hold_wait"] = mgr.acquire_lease(
+                        lease_id="hold-wait-lease",
+                        label="hold-click-job",
+                        waiter_id="hold-waiter-1",
+                        wait_sec=3.0,
+                    )
+
+                th = threading.Thread(target=_hold_waiter, daemon=True)
+                th.start()
+                self.assertTrue(
+                    self._wait_for(lambda: mgr.get_state(force=True)["waiter_count"] == 1),
+                    "waiter not queued while no held GPUs exist",
+                )
+                t0 = time.monotonic()
+                held = mgr.hold_gpu(2)
+                self.assertTrue(held["ok"])
+                th.join(timeout=2.0)
+                wake_elapsed = time.monotonic() - t0
+                self.assertFalse(th.is_alive(), "waiter did not wake after hold_gpu()")
+                self.assertLess(wake_elapsed, 0.5)
+                acq = results["hold_wait"]
+                self.assertTrue(acq["ok"])
+                self.assertEqual(acq["gpu_index"], 2)
+                self.assertEqual(acq["lease_id"], "hold-wait-lease")
+                self.assertTrue(acq["was_held"])
+                self.assertEqual(mgr.get_state(force=True)["waiter_count"], 0)
+            finally:
+                mgr.stop_watchdog()
+
+        # Part 4: retry with same waiter_id preserves FIFO position via stored enqueued_at.
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                self.assertTrue(mgr.hold_gpu(3)["ok"])
+                self.assertTrue(mgr.acquire_lease(lease_id="retry-lock", gpu_index=3)["ok"])
+                timeout_res = mgr.acquire_lease(
+                    lease_id="retry-first-attempt",
+                    waiter_id="retry-w1",
+                    wait_sec=0.06,
+                )
+                self.assertFalse(timeout_res["ok"])
+                self.assertEqual(timeout_res["reason"], "timeout")
+                self.assertEqual(mgr.get_state(force=True)["waiter_count"], 0)
+
+                results = {}
+                t2 = threading.Thread(
+                    target=lambda: results.__setitem__(
+                        "w2",
+                        mgr.acquire_lease(
+                            lease_id="retry-w2-lease",
+                            waiter_id="retry-w2",
+                            wait_sec=5.0,
+                        ),
+                    ),
+                    daemon=True,
+                )
+                t2.start()
+                self.assertTrue(self._wait_for(lambda: mgr.get_state(force=True)["waiter_count"] == 1))
+                t1 = threading.Thread(
+                    target=lambda: results.__setitem__(
+                        "w1",
+                        mgr.acquire_lease(
+                            lease_id="retry-w1-lease",
+                            waiter_id="retry-w1",
+                            wait_sec=5.0,
+                        ),
+                    ),
+                    daemon=True,
+                )
+                t1.start()
+                self.assertTrue(self._wait_for(lambda: mgr.get_state(force=True)["waiter_count"] == 2))
+                st_w = mgr.get_state(force=True)
+                self.assertEqual([w["waiter_id"] for w in st_w["waiters"]], ["retry-w1", "retry-w2"])
+
+                mgr.release_lease("retry-lock")
+                t1.join(timeout=2.0)
+                self.assertFalse(t1.is_alive())
+                self.assertTrue(results["w1"]["ok"])
+                self.assertEqual(results["w1"]["lease_id"], "retry-w1-lease")
+                time.sleep(0.05)
+                self.assertTrue(t2.is_alive(), "retried waiter lost its original FIFO position")
+                mgr.release_lease("retry-w1-lease")
+                t2.join(timeout=2.0)
+                self.assertFalse(t2.is_alive())
+                self.assertEqual(results["w2"]["lease_id"], "retry-w2-lease")
+            finally:
+                mgr.stop_watchdog()
+
+    def test_watchdog_dead_owner_wakes_waiter_and_http_wait_concurrency_cap(self) -> None:
+        # Watchdog dead-owner reap releases/re-holds and notifies waiters.
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+                watchdog_interval_sec=0.03,
+                drain_timeout_sec=0.05,
+                drain_poll_sec=0.01,
+            )
+            child = subprocess.Popen(["/usr/bin/python3", "-c", "import time; time.sleep(30)"])
+            try:
+                self.assertTrue(mgr.hold_gpu(3)["ok"])
+                self.assertTrue(
+                    mgr.acquire_lease(
+                        lease_id="watchdog-lock",
+                        owner_pid=child.pid,
+                        gpu_index=3,
+                    )["ok"]
+                )
+                results = {}
+                th = threading.Thread(
+                    target=lambda: results.__setitem__(
+                        "waiter",
+                        mgr.acquire_lease(
+                            lease_id="watchdog-waiter-lease",
+                            waiter_id="watchdog-waiter",
+                            wait_sec=3.0,
+                        ),
+                    ),
+                    daemon=True,
+                )
+                th.start()
+                self.assertTrue(self._wait_for(lambda: mgr.get_state(force=True)["waiter_count"] == 1))
+                t0 = time.monotonic()
+                child.kill()
+                child.wait(timeout=2.0)
+                th.join(timeout=2.0)
+                elapsed = time.monotonic() - t0
+                self.assertFalse(th.is_alive(), "waiter did not wake after watchdog dead-owner reap")
+                self.assertLess(elapsed, 1.0)
+                self.assertTrue(results["waiter"]["ok"])
+                self.assertEqual(results["waiter"]["gpu_index"], 3)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=2.0)
+                mgr.stop_watchdog()
+
+        # HTTP acquire long-poll waits without blocking other endpoints and caps wait_sec.
+        with tempfile.TemporaryDirectory() as td:
+            recorded_waits: list[float] = []
+
+            class _RecordingGPUManager(_MockLocalGPUManager):
+                def acquire_lease(self, **kwargs):
+                    recorded_waits.append(float(kwargs.get("wait_sec") or 0.0))
+                    return super().acquire_lease(**kwargs)
+
+            mgr = _RecordingGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            httpd = create_sidecar_server(port=0, ui_token="wait-tok", gpu_manager=mgr)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            opener = build_opener(ProxyHandler({}))
+            try:
+                self.assertTrue(mgr.hold_gpu(3)["ok"])
+                self.assertTrue(mgr.acquire_lease(lease_id="http-lock", gpu_index=3)["ok"])
+                acq_result: dict[str, dict] = {}
+                acq_thread = threading.Thread(
+                    target=lambda: acq_result.__setitem__(
+                        "res",
+                        self._http_post_json(
+                            opener,
+                            port,
+                            "/api/gpu/local/acquire",
+                            {
+                                "lease_id": "http-wait-lease",
+                                "waiter_id": "http-waiter-1",
+                                "label": "http-wait-job",
+                                "workload_class": "verify",
+                                "numa_policy": "one-per-numa",
+                                "wait_sec": 100.0,
+                            },
+                            "wait-tok",
+                            expect_status=200,
+                            timeout=15.0,
+                        ),
+                    ),
+                    daemon=True,
+                )
+                acq_thread.start()
+                self.assertTrue(
+                    self._wait_for(
+                        lambda: self._http_get_json(
+                            opener, port, "/api/gpu/local/state?refresh=1", timeout=3.0
+                        ).get("waiter_count")
+                        == 1
+                    ),
+                    "HTTP waiter was not visible in state",
+                )
+                # GET state and POST hold must be served while acquire long-poll is still blocked.
+                t0 = time.monotonic()
+                st = self._http_get_json(opener, port, "/api/gpu/local/state?refresh=1", timeout=2.0)
+                self.assertEqual(st["waiter_count"], 1)
+                w = st["waiters"][0]
+                self.assertEqual(w["waiter_id"], "http-waiter-1")
+                self.assertEqual(w["label"], "http-wait-job")
+                self.assertEqual(w["workload_class"], "verify")
+                self.assertEqual(w["numa_policy"], "one-per-numa")
+                hold = self._http_post_json(
+                    opener,
+                    port,
+                    "/api/gpu/local/hold",
+                    {"gpu_index": 2},
+                    "wait-tok",
+                    expect_status=200,
+                    timeout=2.0,
+                )
+                self.assertTrue(hold["ok"])
+                elapsed_nonblocking = time.monotonic() - t0
+                self.assertLess(elapsed_nonblocking, 1.0)
+                acq_thread.join(timeout=3.0)
+                self.assertFalse(acq_thread.is_alive(), "HTTP long-poll did not return on hold_gpu")
+                res = acq_result["res"]
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["gpu_index"], 2)
+                self.assertEqual(res["lease_id"], "http-wait-lease")
+                self.assertEqual(recorded_waits[-1], MAX_HTTP_ACQUIRE_WAIT_SEC)
+                self.assertEqual(
+                    self._http_get_json(opener, port, "/api/gpu/local/state?refresh=1", timeout=2.0)[
+                        "waiter_count"
+                    ],
+                    0,
+                )
+
+                # Release the blocker lease so GPU 2 is the only active lease during drain checks.
+                self.assertTrue(mgr.release_lease("http-lock")["ok"])
+                # HTTP graceful drain keeps lease pinned/draining until force=True drops it.
+                drain = self._http_post_json(
+                    opener,
+                    port,
+                    "/api/gpu/local/release",
+                    {"gpu_index": 2},
+                    "wait-tok",
+                    expect_status=200,
+                    timeout=3.0,
+                )
+                self.assertTrue(drain["ok"])
+                self.assertTrue(drain["draining"])
+                self.assertEqual(drain["lease_id"], "http-wait-lease")
+                self.assertEqual(drain["state"]["leased_count"], 1)
+                self.assertTrue(drain["state"]["leases"][0]["draining"])
+                force_drop = self._http_post_json(
+                    opener,
+                    port,
+                    "/api/gpu/local/release",
+                    {"gpu_index": 2, "force": True},
+                    "wait-tok",
+                    expect_status=200,
+                    timeout=3.0,
+                )
+                self.assertTrue(force_drop["ok"])
+                self.assertFalse(force_drop["draining"])
+                self.assertEqual(force_drop["state"]["leased_count"], 0)
+            finally:
+                mgr.stop_watchdog()
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_graceful_drain_release_gpu_keeps_lease_until_job_exits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            reg = Path(td) / "holders.json"
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=reg,
+            )
+            try:
+                self._set_gpu_numa(mgr, {2: 0, 3: 1})
+                h = mgr.hold_gpu(3)
+                self.assertTrue(h["ok"])
+                acq = mgr.acquire_lease(
+                    lease_id="drain-job",
+                    gpu_index=3,
+                    workload_class="benchmark",
+                )
+                self.assertTrue(acq["ok"])
+                # Simulate a live handoff sentinel holder that must be terminated on drain.
+                sentinel_pid = 990001
+                mgr.alive_pids.add(sentinel_pid)
+                mgr._leases["drain-job"]["handoff_sentinel_pid"] = sentinel_pid
+                mgr._leases["drain-job"]["handoff_sentinel_mib"] = 1024
+                spawns_before_drain = len(mgr.spawned_calls)
+
+                drain = mgr.release_gpu(3)
+                self.assertTrue(drain["ok"])
+                self.assertTrue(drain["draining"])
+                self.assertEqual(drain["lease_id"], "drain-job")
+                self.assertEqual(drain["gpu_index"], 3)
+                lease_kept = mgr._leases["drain-job"]
+                self.assertTrue(lease_kept["draining"])
+                self.assertFalse(lease_kept["rehold_on_release"])
+                self.assertIsNone(lease_kept["handoff_sentinel_pid"])
+                self.assertIn(sentinel_pid, mgr.terminated_pids)
+                self.assertEqual(drain["state"]["leased_count"], 1)
+                self.assertEqual(drain["state"]["held_count"], 0)
+                g3 = next(g for g in drain["state"]["visible_gpus"] if g["index"] == 3)
+                self.assertEqual(g3["status"], "leased")
+                self.assertTrue(g3["lease"]["draining"])
+                self.assertEqual(g3["lease"]["workload_class"], "benchmark")
+                self.assertFalse(g3["lease"]["rehold_on_release"])
+                reg_data = json.loads(reg.read_text(encoding="utf-8"))
+                self.assertTrue(reg_data["leases"]["drain-job"]["draining"])
+                self.assertFalse(reg_data["leases"]["drain-job"]["rehold_on_release"])
+
+                # Running job exits -> release_lease drops the draining lease and does NOT re-hold.
+                done = mgr.release_lease("drain-job")
+                self.assertTrue(done["ok"])
+                self.assertFalse(done["reheld"])
+                self.assertFalse(done["pending_rehold"])
+                self.assertEqual(done["state"]["leased_count"], 0)
+                self.assertEqual(done["state"]["held_count"], 0)
+                self.assertEqual(done["state"]["pending_rehold_count"], 0)
+                self.assertEqual(len(mgr.spawned_calls), spawns_before_drain)
+                g3_idle = next(g for g in done["state"]["visible_gpus"] if g["index"] == 3)
+                self.assertEqual(g3_idle["status"], "idle")
+
+                # force=True retains immediate drop behavior.
+                self.assertTrue(mgr.hold_gpu(3)["ok"])
+                self.assertTrue(mgr.acquire_lease(lease_id="force-job", gpu_index=3)["ok"])
+                spawns_before_force = len(mgr.spawned_calls)
+                forced = mgr.release_gpu(3, force=True)
+                self.assertTrue(forced["ok"])
+                self.assertFalse(forced["draining"])
+                self.assertEqual(forced["state"]["leased_count"], 0)
+                self.assertNotIn("force-job", mgr._leases)
+                self.assertEqual(len(mgr.spawned_calls), spawns_before_force)
+            finally:
+                mgr.stop_watchdog()
+
+    @staticmethod
+    def _http_get_json(opener, port: int, path: str, timeout: float = 5.0) -> dict:
+        req = Request(f"http://127.0.0.1:{port}{path}", method="GET")
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    @staticmethod
+    def _http_post_json(
+        opener,
+        port: int,
+        path: str,
+        payload: dict,
+        token: str,
+        *,
+        expect_status: int = 200,
+        timeout: float = 5.0,
+    ) -> dict:
+        req = Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Sidecar-Token": token},
+            method="POST",
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                if resp.status != expect_status:
+                    raise AssertionError(f"Expected HTTP {expect_status}, got {resp.status}")
+                return json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            try:
+                if exc.code != expect_status:
+                    raise AssertionError(f"Expected HTTP {expect_status}, got {exc.code}")
+                return json.loads(exc.read().decode("utf-8"))
+            finally:
+                exc.close()
+
+    def test_cli_run_wait_numa_bind_env_cmd_construction(self) -> None:
+        # Unit construction checks for env + numactl wrapping.
+        with mock.patch.dict(os.environ, {"LOCAL_GPU_NUMA_NODE": "9"}, clear=False):
+            env, launch_cmd = _build_run_child_launch(
+                ["/usr/bin/python3", "-c", "pass"],
+                gpu_index=3,
+                lease_id="lease-abc",
+                workload_class="benchmark",
+                numa_node=1,
+                numa_bind=None,
+                numactl_bin="/usr/bin/numactl",
+            )
+            self.assertEqual(env["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+            self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "3")
+            self.assertEqual(env["LOCAL_GPU_INDEX"], "3")
+            self.assertEqual(env["LOCAL_GPU_LEASE_ID"], "lease-abc")
+            self.assertEqual(env["LOCAL_GPU_WORKLOAD_CLASS"], "benchmark")
+            self.assertEqual(env["LOCAL_GPU_NUMA_NODE"], "1")
+            self.assertEqual(
+                launch_cmd,
+                [
+                    "/usr/bin/numactl",
+                    "--cpunodebind=1",
+                    "--membind=1",
+                    "--",
+                    "/usr/bin/python3",
+                    "-c",
+                    "pass",
+                ],
+            )
+
+            env_off, cmd_off = _build_run_child_launch(
+                ["cmd"],
+                gpu_index=2,
+                lease_id="lease-off",
+                workload_class="verify",
+                numa_node=0,
+                numa_bind=False,
+                numactl_bin="/usr/bin/numactl",
+            )
+            self.assertEqual(cmd_off, ["cmd"])
+            self.assertEqual(env_off["LOCAL_GPU_NUMA_NODE"], "0")
+
+            env_unknown, cmd_unknown = _build_run_child_launch(
+                ["cmd"],
+                gpu_index=2,
+                lease_id="lease-unknown",
+                workload_class="default",
+                numa_node=None,
+                numa_bind=None,
+                numactl_bin="/usr/bin/numactl",
+            )
+            self.assertEqual(cmd_unknown, ["cmd"])
+            self.assertNotIn("LOCAL_GPU_NUMA_NODE", env_unknown)
+
+            env_no_bin, cmd_no_bin = _build_run_child_launch(
+                ["cmd"],
+                gpu_index=2,
+                lease_id="lease-nobin",
+                workload_class="default",
+                numa_node=0,
+                numa_bind=None,
+                numactl_bin="",
+            )
+            self.assertEqual(cmd_no_bin, ["cmd"])
+            self.assertEqual(env_no_bin["LOCAL_GPU_NUMA_NODE"], "0")
+
+        # End-to-end CLI: --run --wait queues, wakes on release, and wraps with numactl --cpunodebind/--membind.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            mgr = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=td_path / "holders.json",
+            )
+            self._set_gpu_numa(mgr, {3: 0})
+            self.assertTrue(mgr.hold_gpu(3)["ok"])
+            self.assertTrue(mgr.acquire_lease(lease_id="cli-blocker", gpu_index=3)["ok"])
+
+            httpd = create_sidecar_server(port=0, ui_token="cli-wait-tok", gpu_manager=mgr)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            proc = None
+            try:
+                url_file = write_sidecar_url_file(
+                    f"http://127.0.0.1:{port}",
+                    path=td_path / "sidecar_url.txt",
+                )
+                tok_file = write_sidecar_token_file(
+                    "cli-wait-tok",
+                    path=td_path / "sidecar_token.txt",
+                )
+                fake_bin = td_path / "bin"
+                fake_bin.mkdir()
+                numactl_record = td_path / "numactl_record.txt"
+                fake_numactl = fake_bin / "numactl"
+                fake_numactl.write_text(
+                    "#!/bin/sh\n"
+                    'printf "%s\\n" "$@" > "$NUMACTL_RECORD"\n'
+                    'while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\n'
+                    'if [ "$#" -gt 0 ]; then shift; fi\n'
+                    'exec "$@"\n',
+                    encoding="utf-8",
+                )
+                fake_numactl.chmod(0o755)
+
+                repo_root = str(Path(__file__).resolve().parent.parent)
+                env = dict(os.environ)
+                env.pop("REVIEW_PANE_URL", None)
+                env.pop("REVIEW_PANE_SIDECAR_TOKEN", None)
+                env.pop("LOCAL_GPU_NUMA_NODE", None)
+                env["REVIEW_PANE_SIDECAR_URL_FILE"] = str(url_file)
+                env["REVIEW_PANE_SIDECAR_TOKEN_FILE"] = str(tok_file)
+                env["PYTHONPATH"] = repo_root
+                env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+                env["NUMACTL_RECORD"] = str(numactl_record)
+
+                proc = subprocess.Popen(
+                    [
+                        "/usr/bin/python3",
+                        "-S",
+                        "-B",
+                        "-m",
+                        "server.local_gpu",
+                        "--run",
+                        "--wait",
+                        "--wait-timeout",
+                        "10",
+                        "--workload-class",
+                        "benchmark",
+                        "--label",
+                        "cli-wait-job",
+                        "--",
+                        "/usr/bin/python3",
+                        "-S",
+                        "-B",
+                        "-c",
+                        "import os; print(os.environ.get('CUDA_DEVICE_ORDER'), os.environ.get('CUDA_VISIBLE_DEVICES'), os.environ.get('LOCAL_GPU_INDEX'), os.environ.get('LOCAL_GPU_NUMA_NODE'), os.environ.get('LOCAL_GPU_WORKLOAD_CLASS'), bool(os.environ.get('LOCAL_GPU_LEASE_ID')))",
+                    ],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                self.assertTrue(
+                    self._wait_for(
+                        lambda: any(
+                            w["label"] == "cli-wait-job"
+                            for w in mgr.get_state(force=True)["waiters"]
+                        ),
+                        timeout=4.0,
+                    ),
+                    "CLI --run --wait did not enqueue a waiter",
+                )
+                st_wait = mgr.get_state(force=True)
+                self.assertEqual(st_wait["waiter_count"], 1)
+                cli_waiter = st_wait["waiters"][0]
+                self.assertEqual(cli_waiter["label"], "cli-wait-job")
+                self.assertEqual(cli_waiter["workload_class"], "benchmark")
+                self.assertEqual(cli_waiter["owner_pid"], proc.pid)
+                self.assertEqual(cli_waiter["numa_policy"], "one-per-numa")
+
+                mgr.release_lease("cli-blocker")
+                out, err = proc.communicate(timeout=10.0)
+                self.assertEqual(proc.returncode, 0, msg=err)
+                self.assertEqual(
+                    out.strip(),
+                    "PCI_BUS_ID 3 3 0 benchmark True",
+                )
+                record_lines = numactl_record.read_text(encoding="utf-8").splitlines()
+                self.assertIn("--cpunodebind=0", record_lines)
+                self.assertIn("--membind=0", record_lines)
+                self.assertIn("--", record_lines)
+                st_after = mgr.get_state(force=True)
+                self.assertEqual(st_after["leased_count"], 0)
+                self.assertEqual(st_after["waiter_count"], 0)
+                self.assertEqual(st_after["held_count"], 1)
+            finally:
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
                 mgr.stop_watchdog()
                 httpd.shutdown()
                 httpd.server_close()

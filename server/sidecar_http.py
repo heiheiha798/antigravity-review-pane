@@ -15,7 +15,11 @@ from server.colab_info import invalidate_colab_cli_options_cache
 from server.colab_setup import COLAB_SETUP_MANAGER, ColabSetupManager
 from server.dsh_setup import DSH_SETUP_MANAGER, DshSetupManager
 from server.engine import ACTIONS, ENGINE, PR_STATE_TRACKER, ROOT_DIR, log_perf
-from server.local_gpu import LOCAL_GPU_MANAGER, LocalGPUManager
+from server.local_gpu import (
+    LOCAL_GPU_MANAGER,
+    MAX_HTTP_ACQUIRE_WAIT_SEC,
+    LocalGPUManager,
+)
 from server.pr_state import (
     DEFAULT_WAIT_TIMEOUT_SEC,
     MAX_WAIT_TIMEOUT_SEC,
@@ -149,6 +153,7 @@ def _parse_bool_param(val: str | None, default: bool) -> bool:
 
 class _SidecarHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 64
 
 _PRELOAD_BYTES: bytes | None = None
 _HTML_CACHE: tuple[int, bytes] | None = None
@@ -449,8 +454,10 @@ def create_sidecar_server(
                     except (ValueError, TypeError):
                         self._send_json(400, {"ok": False, "error": f"Invalid gpu_index: {raw_idx!r}"})
                         return
+                    force_release = bool(data.get("force", False))
                     result = local_gpu.release_gpu(
                         gpu_index=gpu_index,
+                        force=force_release,
                         on_change=ENGINE.trigger_refresh,
                     )
                     self._send_json(200, result)
@@ -498,6 +505,23 @@ def create_sidecar_server(
                         held_only = True
                     raw_rehold = data.get("rehold_on_release")
                     rehold_opt: bool | None = None if raw_rehold is None else bool(raw_rehold)
+                    raw_policy = data.get("numa_policy")
+                    numa_policy_opt: str | None = None
+                    if raw_policy is not None and str(raw_policy).strip() != "":
+                        numa_policy_opt = str(raw_policy).strip()
+                    workload_class = str(data.get("workload_class") or "default").strip() or "default"
+                    raw_wait = data.get("wait_sec")
+                    wait_sec = 0.0
+                    if raw_wait is not None and raw_wait != "":
+                        try:
+                            wait_sec = float(raw_wait)
+                        except (ValueError, TypeError):
+                            self._send_json(400, {"ok": False, "error": f"Invalid wait_sec: {raw_wait!r}"})
+                            return
+                        if wait_sec < 0:
+                            wait_sec = 0.0
+                        wait_sec = min(wait_sec, MAX_HTTP_ACQUIRE_WAIT_SEC)
+                    waiter_id = data.get("waiter_id")
                     result = local_gpu.acquire_lease(
                         lease_id=str(lease_id) if lease_id is not None else None,
                         gpu_index=gpu_index_opt,
@@ -507,11 +531,20 @@ def create_sidecar_server(
                         held_only=held_only,
                         claim_idle=claim_idle,
                         rehold_on_release=rehold_opt,
+                        numa_policy=numa_policy_opt,
+                        workload_class=workload_class,
+                        wait_sec=wait_sec,
+                        waiter_id=str(waiter_id) if waiter_id is not None and str(waiter_id).strip() else None,
                         on_change=ENGINE.trigger_refresh,
                     )
                     if result.get("ok"):
                         status_code = 200
-                    elif result.get("reason") == "invalid_pid":
+                    elif result.get("reason") in (
+                        "invalid_pid",
+                        "invalid_numa_policy",
+                        "invalid_workload_class",
+                        "invalid_wait_sec",
+                    ):
                         status_code = 400
                     elif result.get("reason") == "unavailable":
                         status_code = 503
@@ -519,6 +552,16 @@ def create_sidecar_server(
                         status_code = 409
                     self._send_json(status_code, result)
                     log_perf("api/gpu_local_acquire", (time.perf_counter() - t0) * 1000, f"status={status_code}")
+                    return
+
+                if parsed.path == "/api/gpu/local/cancel_waiter":
+                    waiter_id = str(data.get("waiter_id") or "").strip()
+                    if not waiter_id:
+                        self._send_json(400, {"ok": False, "error": "Missing waiter_id"})
+                        return
+                    result = local_gpu.cancel_waiter(waiter_id)
+                    self._send_json(200, result)
+                    log_perf("api/gpu_local_cancel_waiter", (time.perf_counter() - t0) * 1000)
                     return
 
                 if parsed.path == "/api/gpu/local/release_lease":
