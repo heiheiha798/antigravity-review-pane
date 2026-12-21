@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import json
 import os
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -5057,6 +5061,502 @@ class TestLocalGPUManager(unittest.TestCase):
                 mgr.stop_watchdog()
                 httpd.shutdown()
                 httpd.server_close()
+
+    @staticmethod
+    def _run_cli_args(**overrides) -> argparse.Namespace:
+        defaults = {
+            "run": True,
+            "hold_worker": False,
+            "control_stdin": False,
+            "standby": False,
+            "gpu": None,
+            "mib": 49152,
+            "ready_file": None,
+            "label": "review-job",
+            "lease_id": None,
+            "allow_idle": False,
+            "claim_idle": False,
+            "no_rehold": False,
+            "numa_policy": None,
+            "workload_class": "default",
+            "numa_bind": None,
+            "wait": False,
+            "wait_timeout": 0.0,
+            "url": None,
+            "token": None,
+            "command": [],
+        }
+        defaults.update(overrides)
+        return argparse.Namespace(**defaults)
+
+    def test_release_lease_does_not_wake_before_rehold_completes(self) -> None:
+        class _TrackingNotifyGPUManager(_MockLocalGPUManager):
+            def __init__(self, **kwargs) -> None:
+                self.notify_states: list[dict] = []
+                super().__init__(**kwargs)
+
+            def _notify_availability_locked(self) -> None:
+                with self._lock:
+                    self.notify_states.append(
+                        {
+                            "held3": "3" in self._holders,
+                            "lease_ids": list(self._leases.keys()),
+                            "pending": list(self._pending_reholds.keys()),
+                        }
+                    )
+                super()._notify_availability_locked()
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _TrackingNotifyGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                self.assertTrue(mgr.hold_gpu(3)["ok"])
+                self.assertTrue(mgr.acquire_lease(lease_id="race-lock", gpu_index=3)["ok"])
+                results: dict[str, dict] = {}
+                waiter = threading.Thread(
+                    target=lambda: results.__setitem__(
+                        "waiter",
+                        mgr.acquire_lease(
+                            lease_id="race-waiter-lease",
+                            waiter_id="race-waiter",
+                            gpu_index=3,
+                            held_only=False,
+                            numa_policy="one-per-numa",
+                            wait_sec=3.0,
+                            workload_class="verify",
+                        ),
+                    ),
+                    daemon=True,
+                )
+                waiter.start()
+                self.assertTrue(
+                    self._wait_for(lambda: mgr.get_state(force=True)["waiter_count"] == 1),
+                    "race waiter did not register",
+                )
+                # Clear setup notifications so only release_lease notifications remain.
+                mgr.notify_states.clear()
+
+                rel = mgr.release_lease("race-lock")
+                self.assertTrue(rel["ok"])
+                self.assertTrue(rel["reheld"])
+                waiter.join(timeout=2.0)
+                self.assertFalse(waiter.is_alive(), "race waiter did not wake after release_lease")
+                self.assertGreaterEqual(len(mgr.notify_states), 1)
+                first_notify = mgr.notify_states[0]
+                self.assertTrue(
+                    first_notify["held3"],
+                    "release_lease woke waiters before the self-held GPU was re-held",
+                )
+                self.assertNotIn("race-lock", first_notify["lease_ids"])
+                self.assertEqual(first_notify["pending"], [])
+
+                waiter_res = results["waiter"]
+                self.assertTrue(waiter_res["ok"])
+                self.assertEqual(waiter_res["gpu_index"], 3)
+                self.assertTrue(
+                    waiter_res["was_held"],
+                    "waiter stole released GPU as unheld idle instead of claiming re-held placeholder",
+                )
+                self.assertTrue(waiter_res["rehold_on_release"])
+                # Releasing the waiter's lease must still restore the self-held placeholder.
+                after_waiter = mgr.release_lease("race-waiter-lease")
+                self.assertTrue(after_waiter["reheld"])
+                self.assertEqual(after_waiter["state"]["held_count"], 1)
+            finally:
+                mgr.stop_watchdog()
+
+    def test_dead_holder_prune_notifies_waiters(self) -> None:
+        class _TrackingNotifyGPUManager(_MockLocalGPUManager):
+            def __init__(self, **kwargs) -> None:
+                self.notify_count = 0
+                super().__init__(**kwargs)
+
+            def _notify_availability_locked(self) -> None:
+                self.notify_count += 1
+                super()._notify_availability_locked()
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _TrackingNotifyGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                mgr._holders["2"] = {
+                    "gpu_index": 2,
+                    "pid": 777777,
+                    "uuid": "GPU-2222",
+                    "pci_bus_id": "",
+                    "numa_node": None,
+                    "mib": 1024,
+                    "started_at": "2026-12-21T00:00:00Z",
+                }
+                self.assertNotIn(777777, mgr.alive_pids)
+                gen_before = mgr._availability_gen
+                notify_before = mgr.notify_count
+                woke = threading.Event()
+                start_gen = mgr._availability_gen
+
+                def _cond_waiter() -> None:
+                    with mgr._cond:
+                        while mgr._availability_gen == start_gen:
+                            mgr._cond.wait(timeout=2.0)
+                    woke.set()
+
+                t = threading.Thread(target=_cond_waiter, daemon=True)
+                t.start()
+                time.sleep(0.02)
+                with mgr._lock:
+                    changed = mgr._prune_dead_holders_locked()
+                self.assertTrue(changed)
+                self.assertNotIn("2", mgr._holders)
+                self.assertGreater(mgr.notify_count, notify_before)
+                self.assertGreater(mgr._availability_gen, gen_before)
+                self.assertTrue(woke.wait(timeout=0.5), "dead-holder prune missed Condition wakeup")
+            finally:
+                mgr.stop_watchdog()
+
+    def test_pending_rehold_terminal_transitions_notify_waiters(self) -> None:
+        class _TrackingNotifyGPUManager(_MockLocalGPUManager):
+            def __init__(self, **kwargs) -> None:
+                self.notify_count = 0
+                super().__init__(**kwargs)
+
+            def _notify_availability_locked(self) -> None:
+                self.notify_count += 1
+                super()._notify_availability_locked()
+
+        def _pending_entry(idx: int, uuid: str, *, deadline: float | None = None) -> dict:
+            now_epoch = time.time()
+            now_mono = time.monotonic()
+            deadline_mono = (now_mono + 10.0) if deadline is None else deadline
+            return {
+                "gpu_index": idx,
+                "uuid": uuid,
+                "hold_mib": 1024,
+                "lease_id": "",
+                "label": "",
+                "created_at": "2026-12-21T00:00:00Z",
+                "deadline_at": "2026-12-21T00:01:00Z",
+                "deadline_epoch": now_epoch + max(0.0, deadline_mono - now_mono),
+                "deadline_monotonic": deadline_mono,
+                "reason": "draining_same_uid",
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _TrackingNotifyGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                gpu2 = next(g for g in mgr.mock_gpus if g["index"] == 2)
+
+                # Case 1: fail-closed abort on another user's process.
+                mgr._pending_reholds["2"] = _pending_entry(2, "GPU-2222")
+                other_pid = 888001
+                mgr.pid_uids[other_pid] = os.getuid() + 1000
+                raw_gpu2 = dict(gpu2)
+                raw_gpu2["memory_used_mib"] = 4096
+                raw_apps = [
+                    {
+                        "gpu_uuid": "GPU-2222",
+                        "pid": other_pid,
+                        "process_name": "other",
+                        "used_memory_mib": 4096,
+                    }
+                ]
+                before = mgr.notify_count
+                with mgr._lock:
+                    done = mgr._process_pending_rehold_locked(
+                        "2", True, [raw_gpu2], raw_apps, ""
+                    )
+                self.assertTrue(done)
+                self.assertNotIn("2", mgr._pending_reholds)
+                self.assertGreater(mgr.notify_count, before)
+
+                # Case 2: GPU not found abort.
+                mgr._pending_reholds["2"] = _pending_entry(2, "GPU-2222")
+                before = mgr.notify_count
+                with mgr._lock:
+                    done = mgr._process_pending_rehold_locked("2", True, [], [], "")
+                self.assertTrue(done)
+                self.assertNotIn("2", mgr._pending_reholds)
+                self.assertGreater(mgr.notify_count, before)
+
+                # Case 3: SMI unavailable deadline timeout abort.
+                mgr._pending_reholds["2"] = _pending_entry(
+                    2, "GPU-2222", deadline=time.monotonic() - 1.0
+                )
+                before = mgr.notify_count
+                with mgr._lock:
+                    done = mgr._process_pending_rehold_locked(
+                        "2", False, [], [], "smi unavailable"
+                    )
+                self.assertTrue(done)
+                self.assertNotIn("2", mgr._pending_reholds)
+                self.assertGreater(mgr.notify_count, before)
+
+                # Case 4: clean GPU but max-hold limit blocks re-hold -> notify.
+                mgr.max_hold_cards = 1
+                mgr._leases["other-lease"] = {
+                    "lease_id": "other-lease",
+                    "gpu_index": 5,
+                    "uuid": "GPU-5555",
+                    "was_held": True,
+                    "claim_idle": False,
+                    "hold_mib": 1024,
+                    "rehold_on_release": False,
+                    "owner_pid": None,
+                    "handoff_sentinel_pid": None,
+                    "handoff_sentinel_mib": 0,
+                    "label": "",
+                    "worktree": "",
+                    "acquired_at": "2026-12-21T00:00:00Z",
+                    "deadline": "",
+                }
+                mgr._pending_reholds["2"] = _pending_entry(2, "GPU-2222")
+                clean_gpu2 = dict(gpu2)
+                clean_gpu2["memory_used_mib"] = 0
+                before = mgr.notify_count
+                with mgr._lock:
+                    done = mgr._process_pending_rehold_locked(
+                        "2", True, [clean_gpu2], [], ""
+                    )
+                self.assertTrue(done)
+                self.assertNotIn("2", mgr._pending_reholds)
+                self.assertNotIn("2", mgr._holders)
+                self.assertGreater(mgr.notify_count, before)
+
+                # Case 5: already manually held / re-leased -> drop pending + notify.
+                mgr._leases.clear()
+                mgr.max_hold_cards = None
+                mgr._pending_reholds["2"] = _pending_entry(2, "GPU-2222")
+                mgr._holders["2"] = {
+                    "gpu_index": 2,
+                    "pid": mgr.alive_pids and next(iter(mgr.alive_pids)) or 123456,
+                    "uuid": "GPU-2222",
+                    "pci_bus_id": "",
+                    "numa_node": None,
+                    "mib": 1024,
+                    "started_at": "2026-12-21T00:00:00Z",
+                }
+                before = mgr.notify_count
+                with mgr._lock:
+                    done = mgr._process_pending_rehold_locked(
+                        "2", True, [clean_gpu2], [], ""
+                    )
+                self.assertTrue(done)
+                self.assertNotIn("2", mgr._pending_reholds)
+                self.assertGreater(mgr.notify_count, before)
+            finally:
+                mgr.stop_watchdog()
+
+    def test_cli_run_signal_after_acquire_releases_lease_without_escape(self) -> None:
+        args = self._run_cli_args()
+        post_calls: list[tuple[str, str, str]] = []
+
+        def fake_post(url, path, payload, *, token="", timeout=15.0):
+            post_calls.append((url, path, payload.get("lease_id"), token))
+            if path.endswith("/api/gpu/local/acquire"):
+                return 200, {
+                    "ok": True,
+                    "gpu_index": 3,
+                    "lease_id": "sig-acquired-lease",
+                    "workload_class": "default",
+                    "numa_node": None,
+                    "state": {},
+                }
+            if path.endswith("/api/gpu/local/release_lease"):
+                return 200, {"ok": True}
+            return 200, {"ok": True}
+
+        def fake_build(*_args, **_kwargs):
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.005)
+            return ({"CUDA_VISIBLE_DEVICES": "3"}, ["/usr/bin/python3", "-c", "pass"])
+
+        with mock.patch.object(lg, "_resolve_sidecar_url", return_value="http://fake-sidecar"),              mock.patch.object(lg, "_resolve_sidecar_token", return_value="tok"),              mock.patch.object(lg, "_sidecar_post_json", side_effect=fake_post),              mock.patch.object(lg, "_build_run_child_launch", side_effect=fake_build),              mock.patch.object(lg.subprocess, "Popen") as popen_mock:
+            rc = lg._run_with_lease(args, ["echo", "hi"])
+        self.assertEqual(rc, 130)
+        self.assertFalse(popen_mock.called, "child should not launch after pre-Popen signal")
+        release_calls = [c for c in post_calls if c[1].endswith("/api/gpu/local/release_lease")]
+        self.assertEqual(len(release_calls), 1)
+        self.assertEqual(release_calls[0][2], "sig-acquired-lease")
+        self.assertEqual(release_calls[0][0], "http://fake-sidecar")
+
+    def test_cli_run_forwarded_signal_exit_code_is_128_plus_signal(self) -> None:
+        args = self._run_cli_args()
+        post_calls: list[str] = []
+
+        def fake_post(url, path, payload, *, token="", timeout=15.0):
+            post_calls.append(path)
+            if path.endswith("/api/gpu/local/acquire"):
+                return 200, {
+                    "ok": True,
+                    "gpu_index": 3,
+                    "lease_id": "sig-child-lease",
+                    "workload_class": "default",
+                    "numa_node": None,
+                    "state": {},
+                }
+            if path.endswith("/api/gpu/local/release_lease"):
+                return 200, {"ok": True}
+            return 200, {"ok": True}
+
+        class _SignalChild:
+            def __init__(self) -> None:
+                self.pid = 999999
+                self.returncode: int | None = None
+                self.signaled = False
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                if not self.signaled:
+                    self.signaled = True
+                    os.kill(os.getpid(), signal.SIGINT)
+                    time.sleep(0.005)
+                    self.returncode = -15
+                    return -15
+                return -15 if self.returncode is None else self.returncode
+
+            def terminate(self) -> None:
+                pass
+
+            def kill(self) -> None:
+                pass
+
+        with mock.patch.object(lg, "_resolve_sidecar_url", return_value="http://fake-sidecar"),              mock.patch.object(lg, "_resolve_sidecar_token", return_value="tok"),              mock.patch.object(lg, "_sidecar_post_json", side_effect=fake_post),              mock.patch.object(lg.subprocess, "Popen", side_effect=lambda *_a, **_kw: _SignalChild()),              mock.patch.object(lg.os, "killpg", side_effect=OSError("no such process group")):
+            rc = lg._run_with_lease(args, ["sleep", "30"])
+        self.assertEqual(rc, 128 + signal.SIGINT)
+        self.assertEqual(post_calls.count("/api/gpu/local/release_lease"), 1)
+
+    def test_cli_run_release_checks_http_status_and_retries_with_fresh_credentials(self) -> None:
+        class _QuickChild:
+            def __init__(self) -> None:
+                self.pid = 424242
+                self.returncode = 0
+
+            def poll(self) -> int:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                return self.returncode
+
+            def terminate(self) -> None:
+                pass
+
+            def kill(self) -> None:
+                pass
+
+        def _run_release_case(
+            release_responses: list[tuple[int, dict] | Exception],
+            *,
+            url_responses: list[str] | None = None,
+            token_responses: list[str] | None = None,
+        ) -> tuple[int, list[tuple[str, str, str]], str]:
+            args = self._run_cli_args()
+            calls: list[tuple[str, str, str]] = []
+            release_idx = 0
+
+            def fake_post(url, path, payload, *, token="", timeout=15.0):
+                nonlocal release_idx
+                calls.append((url, path, token))
+                if path.endswith("/api/gpu/local/acquire"):
+                    return 200, {
+                        "ok": True,
+                        "gpu_index": 3,
+                        "lease_id": "rel-lease",
+                        "workload_class": "default",
+                        "numa_node": None,
+                        "state": {},
+                    }
+                if path.endswith("/api/gpu/local/release_lease"):
+                    resp = release_responses[min(release_idx, len(release_responses) - 1)]
+                    release_idx += 1
+                    if isinstance(resp, Exception):
+                        raise resp
+                    return resp
+                return 200, {"ok": True}
+
+            url_side = list(url_responses or ["http://old-sidecar"])
+            tok_side = list(token_responses or ["tok-old"])
+            url_calls = 0
+            tok_calls = 0
+
+            def fake_resolve_url(_override=None):
+                nonlocal url_calls
+                val = url_side[min(url_calls, len(url_side) - 1)]
+                url_calls += 1
+                return val
+
+            def fake_resolve_token(_override=None):
+                nonlocal tok_calls
+                val = tok_side[min(tok_calls, len(tok_side) - 1)]
+                tok_calls += 1
+                return val
+
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf),                  mock.patch.object(lg, "_resolve_sidecar_url", side_effect=fake_resolve_url),                  mock.patch.object(lg, "_resolve_sidecar_token", side_effect=fake_resolve_token),                  mock.patch.object(lg, "_sidecar_post_json", side_effect=fake_post),                  mock.patch.object(lg.subprocess, "Popen", side_effect=lambda *_a, **_kw: _QuickChild()):
+                rc = lg._run_with_lease(args, ["/usr/bin/python3", "-c", "pass"])
+            return rc, calls, stderr_buf.getvalue()
+
+        # Case A: HTTP 401 on rotated token -> fresh re-resolve retry succeeds.
+        rc, calls, stderr = _run_release_case(
+            [(401, {"ok": False, "error": "unauthorized"}), (200, {"ok": True})],
+            url_responses=["http://old-sidecar", "http://fresh-sidecar"],
+            token_responses=["tok-old", "tok-fresh"],
+        )
+        self.assertEqual(rc, 0)
+        releases = [c for c in calls if c[1].endswith("/api/gpu/local/release_lease")]
+        self.assertEqual(len(releases), 2)
+        self.assertEqual(releases[0], ("http://old-sidecar", "/api/gpu/local/release_lease", "tok-old"))
+        self.assertEqual(
+            releases[1], ("http://fresh-sidecar", "/api/gpu/local/release_lease", "tok-fresh")
+        )
+        self.assertNotIn("warning: failed to release lease", stderr)
+
+        # Case B: HTTP 500 then retry also fails -> retry once + warning, child status preserved.
+        rc, calls, stderr = _run_release_case(
+            [
+                (500, {"ok": False, "error": "internal server error"}),
+                (503, {"ok": False, "error": "restarting"}),
+            ],
+            url_responses=["http://old-sidecar", "http://fresh-sidecar"],
+            token_responses=["tok-old", "tok-fresh"],
+        )
+        self.assertEqual(rc, 0)
+        releases = [c for c in calls if c[1].endswith("/api/gpu/local/release_lease")]
+        self.assertEqual(len(releases), 2)
+        self.assertEqual(releases[1][0], "http://fresh-sidecar")
+        self.assertEqual(releases[1][2], "tok-fresh")
+        self.assertIn("warning: failed to release lease rel-lease", stderr)
+
+        # Case C: transport exception then fresh retry succeeds.
+        rc, calls, stderr = _run_release_case(
+            [RuntimeError("connection refused"), (200, {"ok": True})],
+            url_responses=["http://old-sidecar", "http://fresh-sidecar"],
+            token_responses=["tok-old", "tok-fresh"],
+        )
+        self.assertEqual(rc, 0)
+        releases = [c for c in calls if c[1].endswith("/api/gpu/local/release_lease")]
+        self.assertEqual(len(releases), 2)
+        self.assertEqual(releases[1][0], "http://fresh-sidecar")
+        self.assertEqual(releases[1][2], "tok-fresh")
+        self.assertNotIn("warning: failed to release lease", stderr)
+
+        # Case D: HTTP 200 with ok=False is never treated as silent success.
+        rc, calls, stderr = _run_release_case(
+            [(200, {"ok": False, "error": "Lease not found"})],
+        )
+        self.assertEqual(rc, 0)
+        releases = [c for c in calls if c[1].endswith("/api/gpu/local/release_lease")]
+        self.assertEqual(len(releases), 1)
+        self.assertIn("warning: failed to release lease rel-lease", stderr)
+        self.assertIn("Lease not found", stderr)
 
     def test_real_hold_worker_control_stdin_zero_gap_shrink_expand_and_standby_eof(self) -> None:
         """Exercise real _run_hold_worker subprocess with fake cudart verifying monotonic zero-gap SHRINK/EXPAND & standby EOF."""
