@@ -10,11 +10,13 @@ Designed to run cleanly on any Linux/macOS host using only Python 3 stdlib:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -144,6 +146,82 @@ def compute_retry_delay(
     raw = min(max_sec, base_sec * (2.0 ** max(0, attempt - 1)))
     jitter = random.uniform(0.8, 1.2)
     return max(0.0, min(max_sec, raw * jitter))
+
+
+_SAFE_SID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def resolve_prompt_input(prompt: Any, prompt_file: Any) -> str:
+    """Resolve mutually exclusive `prompt` or `prompt_file` (regular non-symlink UTF-8)."""
+    has_prompt = prompt is not None
+    has_file = prompt_file is not None
+    if has_prompt and has_file:
+        raise ValueError("Provide either 'prompt' or 'prompt_file', not both")
+    if not has_prompt and not has_file:
+        raise ValueError("Missing required 'prompt' or 'prompt_file'")
+    if has_file:
+        if not isinstance(prompt_file, str) or not prompt_file.strip():
+            raise ValueError("'prompt_file' must be a non-empty absolute file path")
+        raw_path = prompt_file.strip()
+        p = Path(raw_path)
+        if not p.is_absolute():
+            raise ValueError(f"'prompt_file' must be an absolute path: {raw_path}")
+        try:
+            lst = p.lstat()
+        except OSError as exc:
+            raise ValueError(f"'prompt_file' not found or unreadable: {raw_path}") from exc
+        if stat.S_ISLNK(lst.st_mode):
+            raise ValueError(f"'prompt_file' must not be a symlink: {raw_path}")
+        if not stat.S_ISREG(lst.st_mode):
+            raise ValueError(f"'prompt_file' must be a regular file: {raw_path}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(raw_path, flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise ValueError(f"'prompt_file' must be a regular file: {raw_path}")
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw = fh.read()
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            text = raw.decode("utf-8")
+        except ValueError:
+            raise
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValueError(f"Failed to read UTF-8 'prompt_file' {raw_path}: {exc}") from exc
+        if not text.strip():
+            raise ValueError(f"'prompt_file' is empty: {raw_path}")
+        return text
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("Missing non-empty string 'prompt'")
+    return prompt
+
+
+def write_telemetry_output(telemetry_dir: Path, session_id: str, text: str) -> tuple[str, str]:
+    """Atomically write untruncated UTF-8 output inside `telemetry_dir` and return (path, sha256)."""
+    base_dir = telemetry_dir.resolve()
+    base_dir.mkdir(parents=True, exist_ok=True)
+    safe_sid = _SAFE_SID_RE.sub("_", str(session_id or "session")).strip("._-") or "session"
+    safe_sid = safe_sid[:120]
+    out_path = (base_dir / f"output_{safe_sid}.txt").resolve()
+    if out_path.parent != base_dir:
+        raise ValueError(f"Refusing to write telemetry output outside telemetry dir: {out_path}")
+    raw = text.encode("utf-8")
+    sha = hashlib.sha256(raw).hexdigest()
+    tmp = out_path.with_name(f".{out_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_bytes(raw)
+        os.replace(str(tmp), str(out_path))
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    return str(out_path), sha
 
 
 def _utc_now_iso() -> str:
@@ -570,32 +648,35 @@ class DshSdkRuntime:
                         if t
                         else s["created_at"]
                     )
-                    sessions_out.append(
-                        {
-                            "session_id": s["session_id"],
-                            "role": s.get("role") or "DeepSeek Subagent",
-                            "prompt_preview": s.get("prompt_preview") or "",
-                            "cwd": s.get("cwd") or self._default_cwd,
-                            "status": s.get("status") or "idle",
-                            "provider": self._active_provider,
-                            "model": self._active_model,
-                            "reasoning_effort": self._active_reasoning_effort,
-                            "turn": (t.get("turn") if t and t.get("turn") is not None else s.get("turns", 0)),
-                            "steps": t.get("steps", 0) if t else 0,
-                            "active_tool": (t.get("active_tool", "") if (is_running and t) else ""),
-                            "active_tool_summary": (
-                                t.get("active_tool_summary", "") if (is_running and t) else ""
-                            ),
-                            "latest_output": str(latest_text)[-600:],
-                            "recent_events": list((t.get("recent_events") or [])[-16:]) if t else [],
-                            "tool_calls_count": len(t.get("tool_calls") or []) if t else 0,
-                            "subagents_count": len(t.get("subagents") or []) if t else 0,
-                            "usage": dict(t["usage"]) if t else None,
-                            "started_at": started_iso,
-                            "updated_at": s.get("updated_at") or now_iso,
-                            "elapsed_ms": max(0, now_ms - t["started_at_ms"]) if t else 0,
-                        }
-                    )
+                    entry_out: dict[str, Any] = {
+                        "session_id": s["session_id"],
+                        "role": s.get("role") or "DeepSeek Subagent",
+                        "prompt_preview": s.get("prompt_preview") or "",
+                        "cwd": s.get("cwd") or self._default_cwd,
+                        "status": s.get("status") or "idle",
+                        "provider": self._active_provider,
+                        "model": self._active_model,
+                        "reasoning_effort": self._active_reasoning_effort,
+                        "permission_mode": "workspace-write",
+                        "turn": (t.get("turn") if t and t.get("turn") is not None else s.get("turns", 0)),
+                        "steps": t.get("steps", 0) if t else 0,
+                        "active_tool": (t.get("active_tool", "") if (is_running and t) else ""),
+                        "active_tool_summary": (
+                            t.get("active_tool_summary", "") if (is_running and t) else ""
+                        ),
+                        "latest_output": str(latest_text)[-600:],
+                        "recent_events": list((t.get("recent_events") or [])[-16:]) if t else [],
+                        "tool_calls_count": len(t.get("tool_calls") or []) if t else 0,
+                        "subagents_count": len(t.get("subagents") or []) if t else 0,
+                        "usage": dict(t["usage"]) if t else None,
+                        "started_at": started_iso,
+                        "updated_at": s.get("updated_at") or now_iso,
+                        "elapsed_ms": max(0, now_ms - t["started_at_ms"]) if t else 0,
+                    }
+                    if last_res.get("output_path") and last_res.get("output_sha256"):
+                        entry_out["output_path"] = last_res["output_path"]
+                        entry_out["output_sha256"] = last_res["output_sha256"]
+                    sessions_out.append(entry_out)
                 payload = {
                     "pid": os.getpid(),
                     "updated_at": now_iso,
@@ -976,6 +1057,16 @@ class DshSdkRuntime:
                     self._send_prompt_with_retry(sid, resume_prompt, turn_collector)
                     continue
 
+                out_path = ""
+                out_sha = ""
+                with self._lock:
+                    sess = self._sessions.get(sid)
+                    preview_text = str(turn_collector.get("last_text") or "") if sess is not None else ""
+                try:
+                    out_path, out_sha = write_telemetry_output(self._telemetry_dir, sid, preview_text)
+                except Exception:
+                    out_path, out_sha = "", ""
+
                 with self._lock:
                     sess = self._sessions.get(sid)
                     if sess is not None and sess.get("turn_done_event") is done_event:
@@ -983,12 +1074,16 @@ class DshSdkRuntime:
                         sess["turn_result"] = result
                         sess["supervising"] = False
                         sess["status"] = "idle"
-                        sess["last_result"] = {
+                        last_res: dict[str, Any] = {
                             "status": result["status"],
                             "turn": result["turn"],
                             "elapsed_ms": result["elapsed_ms"],
                             "preview": result["text"][:200],
                         }
+                        if out_path and out_sha:
+                            last_res["output_path"] = out_path
+                            last_res["output_sha256"] = out_sha
+                        sess["last_result"] = last_res
                         sess["updated_at"] = _utc_now_iso()
                 self._flush_telemetry()
                 done_event.set()
@@ -1096,13 +1191,24 @@ class DshSdkRuntime:
         with self._lock:
             t = sess.get("current_turn")
             result = self._build_turn_result_locked(sess, t)
+        out_path = ""
+        out_sha = ""
+        try:
+            out_path, out_sha = write_telemetry_output(self._telemetry_dir, session_id, result["text"])
+        except Exception:
+            out_path, out_sha = "", ""
+        with self._lock:
             sess["status"] = "idle"
-            sess["last_result"] = {
+            last_res: dict[str, Any] = {
                 "status": result["status"],
                 "turn": result["turn"],
                 "elapsed_ms": result["elapsed_ms"],
                 "preview": result["text"][:200],
             }
+            if out_path and out_sha:
+                last_res["output_path"] = out_path
+                last_res["output_sha256"] = out_sha
+            sess["last_result"] = last_res
             sess["updated_at"] = _utc_now_iso()
 
         self._flush_telemetry()
@@ -1191,7 +1297,11 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "Task instruction or follow-up message for the DeepSeek subagent.",
+                    "description": "Task instruction or follow-up message for the DeepSeek subagent (mutually exclusive with prompt_file).",
+                },
+                "prompt_file": {
+                    "type": "string",
+                    "description": "Optional absolute path to a regular, non-symlink UTF-8 file containing the prompt (mutually exclusive with prompt).",
                 },
                 "role": {
                     "type": "string",
@@ -1210,7 +1320,6 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Optional timeout in milliseconds (default 300000).",
                 },
             },
-            "required": ["prompt"],
         },
     },
     {
@@ -1224,7 +1333,11 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "Task instruction or follow-up message for the DeepSeek subagent.",
+                    "description": "Task instruction or follow-up message for the DeepSeek subagent (mutually exclusive with prompt_file).",
+                },
+                "prompt_file": {
+                    "type": "string",
+                    "description": "Optional absolute path to a regular, non-symlink UTF-8 file containing the prompt (mutually exclusive with prompt).",
                 },
                 "role": {
                     "type": "string",
@@ -1239,7 +1352,6 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Optional working directory (absolute path) for this session.",
                 },
             },
-            "required": ["prompt"],
         },
     },
     {
@@ -1294,9 +1406,7 @@ def run_mcp_stdio(runtime: DshSdkRuntime | None = None) -> int:
             args = {}
         try:
             if name == "dsh_run":
-                prompt = args.get("prompt")
-                if not isinstance(prompt, str) or not prompt.strip():
-                    raise ValueError("dsh_run requires a non-empty string 'prompt'")
+                prompt = resolve_prompt_input(args.get("prompt"), args.get("prompt_file"))
                 payload = rt.run_turn(
                     prompt=prompt,
                     session_id=args.get("session_id"),
@@ -1305,9 +1415,7 @@ def run_mcp_stdio(runtime: DshSdkRuntime | None = None) -> int:
                     timeout_ms=args.get("timeout_ms"),
                 )
             elif name == "dsh_spawn":
-                prompt = args.get("prompt")
-                if not isinstance(prompt, str) or not prompt.strip():
-                    raise ValueError("dsh_spawn requires a non-empty string 'prompt'")
+                prompt = resolve_prompt_input(args.get("prompt"), args.get("prompt_file"))
                 payload = rt.spawn_turn(
                     prompt=prompt,
                     session_id=args.get("session_id"),

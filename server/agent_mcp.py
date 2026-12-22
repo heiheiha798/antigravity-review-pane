@@ -19,6 +19,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -29,6 +30,8 @@ from typing import Any
 from server.agent_registry import (
     AdapterSpec,
     build_oneshot_command,
+    extract_permission_mode,
+    extract_tools_from_argv,
     get_builtin_agents_config_path,
     get_user_agents_config_path,
     load_adapters,
@@ -44,7 +47,10 @@ from server.dsh_mcp import (
     DshSdkRuntime,
     compute_retry_delay,
     is_transient_api_error,
+    resolve_prompt_input,
+    write_telemetry_output,
 )
+from server.dsh_setup import detect_dsh_status
 
 
 MCP_SERVER_INFO = {"name": "review-pane-cli-agents", "version": "1.0.0"}
@@ -247,33 +253,40 @@ class AgentRuntime:
                             if is_running
                             else int(s.get("elapsed_ms") or 0)
                         )
-                        sessions_out.append(
-                            {
-                                "session_id": s["session_id"],
-                                "adapter": s["adapter"],
-                                "adapter_label": s["adapter_label"],
-                                "role": s["role"],
-                                "prompt_preview": s["prompt_preview"],
-                                "cwd": s["cwd"],
-                                "status": s["status"],
-                                "model": s["model"],
-                                "reasoning_effort": "",
-                                "steps": int(s.get("steps") or 0),
-                                "active_tool": s.get("active_tool", "") if is_running else "",
-                                "active_tool_summary": s.get("active_tool_summary", "") if is_running else "",
-                                "latest_output": str(s.get("latest_output") or "")[-600:],
-                                "recent_events": list((s.get("recent_events") or [])[-16:]),
-                                "tool_calls_count": len(s.get("tool_calls") or []),
-                                "usage": {
-                                    "inputTokens": 0,
-                                    "outputTokens": 0,
-                                    "cacheReadTokens": 0,
-                                },
-                                "started_at": s["created_at"],
-                                "updated_at": s["updated_at"],
-                                "elapsed_ms": elapsed_ms,
-                            }
-                        )
+                        raw_usage = s.get("usage") if isinstance(s.get("usage"), dict) else {}
+                        entry_out: dict[str, Any] = {
+                            "session_id": s["session_id"],
+                            "adapter": s["adapter"],
+                            "adapter_label": s["adapter_label"],
+                            "role": s["role"],
+                            "prompt_preview": s["prompt_preview"],
+                            "cwd": s["cwd"],
+                            "status": s["status"],
+                            "provider": s.get("provider") or "",
+                            "model": s["model"],
+                            "reasoning_effort": s.get("reasoning_effort") or "",
+                            "permission_mode": s.get("permission_mode") or "",
+                            "steps": int(s.get("steps") or 0),
+                            "active_tool": s.get("active_tool", "") if is_running else "",
+                            "active_tool_summary": s.get("active_tool_summary", "") if is_running else "",
+                            "latest_output": str(s.get("latest_output") or "")[-600:],
+                            "recent_events": list((s.get("recent_events") or [])[-16:]),
+                            "tool_calls_count": len(s.get("tool_calls") or []),
+                            "usage": {
+                                "inputTokens": int(raw_usage.get("inputTokens") or 0),
+                                "outputTokens": int(raw_usage.get("outputTokens") or 0),
+                                "cacheReadTokens": int(raw_usage.get("cacheReadTokens") or 0),
+                            },
+                            "started_at": s["created_at"],
+                            "updated_at": s["updated_at"],
+                            "elapsed_ms": elapsed_ms,
+                        }
+                        if s.get("tools"):
+                            entry_out["tools"] = list(s["tools"])
+                        if s.get("output_path") and s.get("output_sha256"):
+                            entry_out["output_path"] = s["output_path"]
+                            entry_out["output_sha256"] = s["output_sha256"]
+                        sessions_out.append(entry_out)
 
                     payload = {
                         "pid": os.getpid(),
@@ -294,7 +307,9 @@ class AgentRuntime:
         self,
         *,
         adapter: str,
-        prompt: str,
+        prompt: str | None = None,
+        prompt_file: str | None = None,
+        provider: str | None = None,
         model: str | None = None,
         cwd: str | None = None,
         role: str | None = None,
@@ -305,8 +320,7 @@ class AgentRuntime:
         adapter_id = str(adapter or "").strip()
         if not adapter_id:
             raise ValueError("Missing required 'adapter'")
-        if not isinstance(prompt, str) or not prompt.strip():
-            raise ValueError("Missing non-empty string 'prompt'")
+        resolved_prompt = resolve_prompt_input(prompt, prompt_file)
 
         specs = self._get_adapters()
         spec = specs.get(adapter_id)
@@ -314,6 +328,10 @@ class AgentRuntime:
             known = ", ".join(specs.keys())
             raise ValueError(f"Unknown adapter '{adapter_id}'. Available adapters: {known}")
 
+        if provider is not None and not isinstance(provider, str):
+            raise ValueError("'provider' must be a string")
+        if model is not None and not isinstance(model, str):
+            raise ValueError("'model' must be a string")
         if extra_args is not None:
             if not isinstance(extra_args, list):
                 raise ValueError("'extra_args' must be a list of strings")
@@ -322,9 +340,26 @@ class AgentRuntime:
         eff_timeout_ms = int(timeout_ms) if (timeout_ms is not None and int(timeout_ms) > 0) else spec.timeout_ms
 
         if spec.kind == "dsh_sdk":
+            has_overrides = bool(
+                (extra_args and len(extra_args) > 0)
+                or (provider and provider.strip())
+                or (model and model.strip())
+            )
+            if has_overrides:
+                return self._spawn_dsh_headless(
+                    spec=spec,
+                    prompt=resolved_prompt,
+                    provider=provider,
+                    model=model,
+                    cwd=cwd,
+                    role=role,
+                    extra_args=extra_args or [],
+                    timeout_ms=eff_timeout_ms,
+                    session_id=session_id,
+                )
             return self._spawn_dsh(
                 spec=spec,
-                prompt=prompt,
+                prompt=resolved_prompt,
                 cwd=cwd,
                 role=role,
                 session_id=session_id,
@@ -332,7 +367,8 @@ class AgentRuntime:
 
         return self._spawn_oneshot(
             spec=spec,
-            prompt=prompt,
+            prompt=resolved_prompt,
+            provider=provider,
             model=model,
             cwd=cwd,
             role=role,
@@ -365,11 +401,148 @@ class AgentRuntime:
             "status": "running",
         }
 
+    def _resolve_target_cwd(self, cwd: str | None) -> str:
+        if cwd and cwd.strip():
+            target_cwd = str(Path(cwd.strip()).expanduser().resolve())
+            if not os.path.isdir(target_cwd):
+                raise ValueError(f"Working directory does not exist: {target_cwd}")
+            return target_cwd
+        return self._default_cwd if os.path.isdir(self._default_cwd) else str(Path.home())
+
+    def _spawn_dsh_headless(
+        self,
+        *,
+        spec: AdapterSpec,
+        prompt: str,
+        provider: str | None,
+        model: str | None,
+        cwd: str | None,
+        role: str | None,
+        extra_args: list[str],
+        timeout_ms: int,
+        session_id: str | None,
+    ) -> dict[str, Any]:
+        status = detect_dsh_status(runtime_dir=self._dsh_runtime_dir, dsh_home=self._dsh_home)
+        dsh_bin = str(status.get("dsh_bin") or "").strip()
+        node_bin = str(status.get("node_bin") or "").strip()
+        node_ok = bool(status.get("node_ok"))
+
+        is_user_binary_override = bool(
+            spec.source == "user" and spec.binary and spec.binary.strip() != "dsh"
+        )
+        if is_user_binary_override:
+            resolved_override = resolve_adapter_binary(spec, runtime_dir=self._dsh_runtime_dir)
+            if resolved_override:
+                dsh_bin = resolved_override
+        elif not dsh_bin:
+            dsh_bin = resolve_adapter_binary(spec, runtime_dir=self._dsh_runtime_dir)
+
+        if not dsh_bin or (not is_user_binary_override and not node_ok):
+            raise RuntimeError(
+                "DeepSeek Harness (dsh) is not installed or Node.js >=24.22.3 is missing. "
+                "Click '一键安装 DSH' in Review Pane (活动 -> 运行中子 Agent) or run bin/setup-dsh."
+            )
+
+        target_cwd = self._resolve_target_cwd(cwd)
+        req_provider = (provider or "").strip()
+        req_model = (model or "").strip()
+        eff_provider = (
+            req_provider
+            or os.environ.get("DSH_PROVIDER", "").strip()
+            or str(status.get("configured_provider") or "").strip()
+        )
+        eff_model = (
+            req_model
+            or os.environ.get("DSH_MODEL", "").strip()
+            or str(status.get("configured_model") or "").strip()
+            or spec.default_model
+        )
+        eff_effort = (
+            os.environ.get("DSH_REASONING_EFFORT", "").strip()
+            or str(status.get("configured_reasoning_effort") or "").strip()
+        )
+
+        cmd: list[str] = [dsh_bin, "--profile", "headless"]
+        cleanup_paths: list[Path] = []
+        if req_provider or req_model:
+            patch_lines = ["- id: agent-default-model", "  config:"]
+            if eff_provider:
+                patch_lines.append(f"    provider: {json.dumps(eff_provider)}")
+            if eff_model:
+                patch_lines.append(f"    model: {json.dumps(eff_model)}")
+            if eff_effort:
+                patch_lines.append(f"    reasoningEffort: {json.dumps(eff_effort)}")
+            patch_text = "\n".join(patch_lines) + "\n"
+            fd, tmp_patch = tempfile.mkstemp(prefix="dsh_model_patch_", suffix=".yml")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(patch_text)
+            except Exception:
+                try:
+                    os.unlink(tmp_patch)
+                except OSError:
+                    pass
+                raise
+            cleanup_paths.append(Path(tmp_patch))
+            cmd.extend(["--patch", tmp_patch])
+
+        if "--json" not in extra_args:
+            cmd.append("--json")
+        cmd.extend(str(a) for a in extra_args)
+        if not extra_args or extra_args[-1] != "-":
+            cmd.append("-")
+
+        env = dict(os.environ)
+        path_parts: list[str] = []
+        if node_bin:
+            path_parts.append(str(Path(node_bin).parent))
+        path_parts.append(str(Path(dsh_bin).parent))
+        local_bin = str(Path.home() / ".local" / "bin")
+        if local_bin not in path_parts:
+            path_parts.append(local_bin)
+        existing_path = env.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+        env["PATH"] = ":".join([*path_parts, existing_path])
+        for k, v in spec.env.items():
+            env[k] = v
+
+        eff_permission_mode = extract_permission_mode(cmd)
+        if eff_permission_mode:
+            env["DSH_PERMISSION_MODE"] = eff_permission_mode
+        eff_tools = extract_tools_from_argv(cmd)
+
+        try:
+            return self._launch_oneshot_process(
+                spec=spec,
+                prompt=prompt,
+                cmd=cmd,
+                stdin_text=prompt,
+                env=env,
+                target_cwd=target_cwd,
+                provider=eff_provider,
+                model=eff_model,
+                reasoning_effort=eff_effort,
+                permission_mode=eff_permission_mode,
+                tools=eff_tools,
+                output_format="jsonl",
+                role=role,
+                timeout_ms=timeout_ms,
+                session_id=session_id,
+                cleanup_paths=cleanup_paths,
+            )
+        except Exception:
+            for cp in cleanup_paths:
+                try:
+                    cp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
     def _spawn_oneshot(
         self,
         *,
         spec: AdapterSpec,
         prompt: str,
+        provider: str | None,
         model: str | None,
         cwd: str | None,
         role: str | None,
@@ -384,13 +557,8 @@ class AgentRuntime:
                 f"Install it or configure its path in ~/.config/review-pane/agents.json."
             )
 
-        if cwd and cwd.strip():
-            target_cwd = str(Path(cwd.strip()).expanduser().resolve())
-            if not os.path.isdir(target_cwd):
-                raise ValueError(f"Working directory does not exist: {target_cwd}")
-        else:
-            target_cwd = self._default_cwd if os.path.isdir(self._default_cwd) else str(Path.home())
-
+        target_cwd = self._resolve_target_cwd(cwd)
+        eff_provider = (provider or "").strip()
         eff_model = (model or "").strip() or spec.default_model
         cmd, stdin_text = build_oneshot_command(
             spec,
@@ -401,6 +569,56 @@ class AgentRuntime:
             extra_args=extra_args,
         )
 
+        env = dict(os.environ)
+        local_bin = str(Path.home() / ".local" / "bin")
+        cur_path = env.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+        if local_bin not in cur_path.split(":"):
+            env["PATH"] = f"{local_bin}:{cur_path}"
+        for k, v in spec.env.items():
+            env[k] = v
+
+        eff_permission_mode = extract_permission_mode(cmd)
+        eff_tools = extract_tools_from_argv(cmd)
+
+        return self._launch_oneshot_process(
+            spec=spec,
+            prompt=prompt,
+            cmd=cmd,
+            stdin_text=stdin_text,
+            env=env,
+            target_cwd=target_cwd,
+            provider=eff_provider,
+            model=eff_model,
+            reasoning_effort="",
+            permission_mode=eff_permission_mode,
+            tools=eff_tools,
+            output_format=spec.output_format,
+            role=role,
+            timeout_ms=timeout_ms,
+            session_id=session_id,
+            cleanup_paths=[],
+        )
+
+    def _launch_oneshot_process(
+        self,
+        *,
+        spec: AdapterSpec,
+        prompt: str,
+        cmd: list[str],
+        stdin_text: str | None,
+        env: dict[str, str],
+        target_cwd: str,
+        provider: str,
+        model: str,
+        reasoning_effort: str,
+        permission_mode: str,
+        tools: list[str],
+        output_format: str,
+        role: str | None,
+        timeout_ms: int,
+        session_id: str | None,
+        cleanup_paths: list[Path],
+    ) -> dict[str, Any]:
         sid = (session_id or "").strip() or f"{spec.id}-{uuid.uuid4().hex[:12]}"
         with self._lock:
             existing = self._sessions.get(sid)
@@ -412,14 +630,6 @@ class AgentRuntime:
         derived_role = _derive_role(role, prompt, spec.label)
         prompt_preview = " ".join(prompt.strip().split())[:140]
 
-        env = dict(os.environ)
-        local_bin = str(Path.home() / ".local" / "bin")
-        cur_path = env.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
-        if local_bin not in cur_path.split(":"):
-            env["PATH"] = f"{local_bin}:{cur_path}"
-        for k, v in spec.env.items():
-            env[k] = v
-
         sess: dict[str, Any] = {
             "session_id": sid,
             "adapter": spec.id,
@@ -428,8 +638,12 @@ class AgentRuntime:
             "role": derived_role,
             "prompt_preview": prompt_preview,
             "cwd": target_cwd,
-            "model": eff_model,
-            "output_format": spec.output_format,
+            "provider": provider,
+            "model": model,
+            "reasoning_effort": reasoning_effort,
+            "permission_mode": permission_mode,
+            "tools": list(tools),
+            "output_format": output_format,
             "timeout_ms": timeout_ms,
             "status": "running",
             "exit_code": None,
@@ -442,6 +656,11 @@ class AgentRuntime:
             "active_tool_summary": "",
             "latest_output": "",
             "recent_events": [],
+            "usage": {
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "cacheReadTokens": 0,
+            },
             "started_at_ms": now_ms,
             "created_at": now_iso,
             "updated_at": now_iso,
@@ -487,190 +706,219 @@ class AgentRuntime:
 
         worker = threading.Thread(
             target=self._run_oneshot_worker,
-            args=(sess, proc, stdin_text),
+            args=(sess, proc, stdin_text, cleanup_paths),
             name=f"agent-worker-{sid[:16]}",
             daemon=True,
         )
         worker.start()
 
-        return {
+        out: dict[str, Any] = {
             "session_id": sid,
             "adapter": spec.id,
             "adapter_label": spec.label,
-            "model": eff_model,
+            "provider": provider,
+            "model": model,
             "role": derived_role,
             "cwd": target_cwd,
             "status": "running",
         }
+        if permission_mode:
+            out["permission_mode"] = permission_mode
+        if tools:
+            out["tools"] = list(tools)
+        return out
 
     def _run_oneshot_worker(
         self,
         sess: dict[str, Any],
         proc: subprocess.Popen[str],
         stdin_text: str | None,
+        cleanup_paths: list[Path] | None = None,
     ) -> None:
         output_format = sess["output_format"]
         deadline_mono = time.monotonic() + max(0.05, float(sess["timeout_ms"]) / 1000.0)
         retries = 0
         cur_proc = proc
+        final_text = ""
+        raw_stderr = ""
+        timed_out = False
+        exit_code: int | None = None
+        final_tools: list[dict[str, str]] = []
+        final_events: list[dict[str, Any]] = []
 
-        while True:
-            stdout_chunks: list[str] = []
-            stderr_chunks: list[str] = []
+        try:
+            while True:
+                stdout_chunks: list[str] = []
+                stderr_chunks: list[str] = []
 
-            def _feed_stdin(p: subprocess.Popen[str] = cur_proc) -> None:
-                if stdin_text is None or p.stdin is None:
-                    return
-                try:
-                    p.stdin.write(stdin_text)
-                    p.stdin.flush()
-                except Exception:
-                    pass
-                finally:
+                def _feed_stdin(p: subprocess.Popen[str] = cur_proc) -> None:
+                    if stdin_text is None or p.stdin is None:
+                        return
                     try:
-                        p.stdin.close()
+                        p.stdin.write(stdin_text)
+                        p.stdin.flush()
                     except Exception:
                         pass
-
-            def _read_stdout(p: subprocess.Popen[str] = cur_proc) -> None:
-                if p.stdout is None:
-                    return
-                try:
-                    for line in p.stdout:
-                        stdout_chunks.append(line)
-                        self._on_oneshot_stdout_line(sess, line, output_format)
-                except Exception:
-                    pass
-                finally:
-                    try:
-                        p.stdout.close()
-                    except Exception:
-                        pass
-
-            def _read_stderr(p: subprocess.Popen[str] = cur_proc) -> None:
-                if p.stderr is None:
-                    return
-                try:
-                    for line in p.stderr:
-                        stderr_chunks.append(line)
-                except Exception:
-                    pass
-                finally:
-                    try:
-                        p.stderr.close()
-                    except Exception:
-                        pass
-
-            t_stdin = threading.Thread(target=_feed_stdin, daemon=True)
-            t_out = threading.Thread(target=_read_stdout, daemon=True)
-            t_err = threading.Thread(target=_read_stderr, daemon=True)
-            t_stdin.start()
-            t_out.start()
-            t_err.start()
-
-            remaining_sec = max(0.05, deadline_mono - time.monotonic())
-            timed_out = False
-            exit_code: int | None = None
-            try:
-                exit_code = cur_proc.wait(timeout=remaining_sec)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _terminate_process_tree(cur_proc)
-                exit_code = cur_proc.poll()
-
-            t_out.join(timeout=2.0)
-            t_err.join(timeout=2.0)
-            t_stdin.join(timeout=0.5)
-
-            raw_stdout = "".join(stdout_chunks)
-            raw_stderr = "".join(stderr_chunks).strip()
-            if len(raw_stderr) > _STDERR_TAIL_LIMIT:
-                raw_stderr = raw_stderr[-_STDERR_TAIL_LIMIT:]
-
-            if output_format == "jsonl":
-                parsed = parse_jsonl_output(raw_stdout)
-                final_text = parsed["text"]
-                final_tools = parsed["tool_calls"]
-                final_events = parsed["events"]
-            else:
-                final_text = raw_stdout.strip()
-                final_tools = []
-                final_events = []
-
-            with self._lock:
-                if sess.get("timed_out"):
-                    timed_out = True
-                seen_tools = bool(final_tools or sess.get("tool_calls"))
-
-            # For stateless oneshot CLI runs, transparently auto-retry transient upstream API errors
-            # ONLY if no tool calls have executed yet (100% idempotent) and budget remains.
-            error_blob = f"{raw_stderr}\n{final_text}"
-            if (
-                not timed_out
-                and exit_code != 0
-                and not seen_tools
-                and retries < self._retry_max_attempts
-                and not self._shutdown_event.is_set()
-                and is_transient_api_error(error_blob)
-            ):
-                retries += 1
-                delay = compute_retry_delay(
-                    retries,
-                    base_sec=self._retry_base_sec,
-                    max_sec=self._retry_max_sec,
-                )
-                remaining_after = deadline_mono - time.monotonic()
-                if remaining_after > delay + 0.1:
-                    now_iso = _utc_now_iso()
-                    with self._lock:
-                        sess["retries"] = retries
-                        sess["proc"] = None
-                        sess["status"] = "running"
-                        sess["active_tool"] = "api_retry"
-                        sess["active_tool_summary"] = (
-                            f"Transient API error; auto-retry {retries}/{self._retry_max_attempts} in {delay:.1f}s"
-                        )
-                        sess["recent_events"].append(
-                            {
-                                "step": int(sess.get("steps") or 0),
-                                "time": now_iso,
-                                "kind": "tool",
-                                "tools": ["api_retry"],
-                                "text": sess["active_tool_summary"],
-                            }
-                        )
-                        del sess["recent_events"][:-24]
-                        sess["updated_at"] = now_iso
-                    self._flush_telemetry(force=True)
-                    _log(
-                        f"session {sess['session_id']}: transient CLI API error (rc={exit_code}); "
-                        f"auto-retrying {retries}/{self._retry_max_attempts} in {delay:.1f}s"
-                    )
-                    if not self._shutdown_event.wait(timeout=delay):
+                    finally:
                         try:
-                            cur_proc = subprocess.Popen(
-                                sess["_spawn_cmd"],
-                                cwd=sess["cwd"],
-                                env=sess["_spawn_env"],
-                                stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE,
-                                text=True,
-                                errors="replace",
-                                bufsize=1,
-                                start_new_session=True,
+                            p.stdin.close()
+                        except Exception:
+                            pass
+
+                def _read_stdout(p: subprocess.Popen[str] = cur_proc) -> None:
+                    if p.stdout is None:
+                        return
+                    try:
+                        for line in p.stdout:
+                            stdout_chunks.append(line)
+                            self._on_oneshot_stdout_line(sess, line, output_format)
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            p.stdout.close()
+                        except Exception:
+                            pass
+
+                def _read_stderr(p: subprocess.Popen[str] = cur_proc) -> None:
+                    if p.stderr is None:
+                        return
+                    try:
+                        for line in p.stderr:
+                            stderr_chunks.append(line)
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            p.stderr.close()
+                        except Exception:
+                            pass
+
+                t_stdin = threading.Thread(target=_feed_stdin, daemon=True)
+                t_out = threading.Thread(target=_read_stdout, daemon=True)
+                t_err = threading.Thread(target=_read_stderr, daemon=True)
+                t_stdin.start()
+                t_out.start()
+                t_err.start()
+
+                remaining_sec = max(0.05, deadline_mono - time.monotonic())
+                timed_out = False
+                exit_code = None
+                try:
+                    exit_code = cur_proc.wait(timeout=remaining_sec)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    _terminate_process_tree(cur_proc)
+                    exit_code = cur_proc.poll()
+
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+                t_stdin.join(timeout=0.5)
+
+                raw_stdout = "".join(stdout_chunks)
+                raw_stderr = "".join(stderr_chunks).strip()
+                if len(raw_stderr) > _STDERR_TAIL_LIMIT:
+                    raw_stderr = raw_stderr[-_STDERR_TAIL_LIMIT:]
+
+                parsed_error = ""
+                if output_format == "jsonl":
+                    parsed = parse_jsonl_output(raw_stdout)
+                    final_text = parsed["text"]
+                    final_tools = parsed["tool_calls"]
+                    final_events = parsed["events"]
+                    parsed_error = str(parsed.get("error") or "")
+                else:
+                    final_text = raw_stdout.strip()
+                    final_tools = []
+                    final_events = []
+
+                with self._lock:
+                    if sess.get("timed_out"):
+                        timed_out = True
+                    seen_tools = bool(final_tools or sess.get("tool_calls"))
+
+                # For stateless oneshot CLI runs, transparently auto-retry transient upstream API errors
+                # ONLY if no tool calls have executed yet (100% idempotent) and budget remains.
+                error_blob = f"{raw_stderr}\n{parsed_error}\n{final_text}"
+                if (
+                    not timed_out
+                    and exit_code != 0
+                    and not seen_tools
+                    and retries < self._retry_max_attempts
+                    and not self._shutdown_event.is_set()
+                    and is_transient_api_error(error_blob)
+                ):
+                    retries += 1
+                    delay = compute_retry_delay(
+                        retries,
+                        base_sec=self._retry_base_sec,
+                        max_sec=self._retry_max_sec,
+                    )
+                    remaining_after = deadline_mono - time.monotonic()
+                    if remaining_after > delay + 0.1:
+                        now_iso = _utc_now_iso()
+                        with self._lock:
+                            sess["retries"] = retries
+                            sess["proc"] = None
+                            sess["status"] = "running"
+                            sess["active_tool"] = "api_retry"
+                            sess["active_tool_summary"] = (
+                                f"Transient API error; auto-retry {retries}/{self._retry_max_attempts} in {delay:.1f}s"
                             )
-                        except Exception as exc:
-                            raw_stderr = f"{raw_stderr}\nRetry spawn failed: {exc}".strip()[-_STDERR_TAIL_LIMIT:]
-                        else:
-                            with self._lock:
-                                sess["proc"] = cur_proc
-                                sess["active_tool"] = ""
-                                sess["active_tool_summary"] = ""
-                                sess["updated_at"] = _utc_now_iso()
-                            self._flush_telemetry(force=True)
-                            continue
-            break
+                            sess["recent_events"].append(
+                                {
+                                    "step": int(sess.get("steps") or 0),
+                                    "time": now_iso,
+                                    "kind": "tool",
+                                    "tools": ["api_retry"],
+                                    "text": sess["active_tool_summary"],
+                                }
+                            )
+                            del sess["recent_events"][:-24]
+                            sess["updated_at"] = now_iso
+                        self._flush_telemetry(force=True)
+                        _log(
+                            f"session {sess['session_id']}: transient CLI API error (rc={exit_code}); "
+                            f"auto-retrying {retries}/{self._retry_max_attempts} in {delay:.1f}s"
+                        )
+                        if not self._shutdown_event.wait(timeout=delay):
+                            try:
+                                cur_proc = subprocess.Popen(
+                                    sess["_spawn_cmd"],
+                                    cwd=sess["cwd"],
+                                    env=sess["_spawn_env"],
+                                    stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    text=True,
+                                    errors="replace",
+                                    bufsize=1,
+                                    start_new_session=True,
+                                )
+                            except Exception as exc:
+                                raw_stderr = f"{raw_stderr}\nRetry spawn failed: {exc}".strip()[-_STDERR_TAIL_LIMIT:]
+                            else:
+                                with self._lock:
+                                    sess["proc"] = cur_proc
+                                    sess["active_tool"] = ""
+                                    sess["active_tool_summary"] = ""
+                                    sess["updated_at"] = _utc_now_iso()
+                                self._flush_telemetry(force=True)
+                                continue
+                break
+        finally:
+            for cp in cleanup_paths or ():
+                try:
+                    cp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        out_path = ""
+        out_sha = ""
+        try:
+            out_path, out_sha = write_telemetry_output(self._telemetry_dir, sess["session_id"], final_text)
+        except Exception:
+            out_path, out_sha = "", ""
 
         now_ms = int(time.time() * 1000)
         elapsed_ms = max(0, now_ms - int(sess["started_at_ms"]))
@@ -693,6 +941,9 @@ class AgentRuntime:
             sess["stderr_tail"] = raw_stderr
             sess["active_tool"] = ""
             sess["active_tool_summary"] = ""
+            if out_path and out_sha:
+                sess["output_path"] = out_path
+                sess["output_sha256"] = out_sha
             if final_text:
                 sess["latest_output"] = final_text[-600:]
             if final_tools:
@@ -723,7 +974,35 @@ class AgentRuntime:
                 parsed = parse_jsonl_line(line)
                 if parsed is None:
                     return
-                if parsed["type"] == "user" and not parsed["tools"] and not parsed["texts"]:
+                ev_type = parsed["type"]
+                raw_obj = parsed["raw"]
+                if ev_type == "thinking":
+                    return
+                if ev_type == "session":
+                    if isinstance(raw_obj.get("sessionId"), str) and raw_obj["sessionId"].strip():
+                        sess["dsh_session_id"] = raw_obj["sessionId"].strip()
+                    sess["updated_at"] = now_iso
+                    return
+                if ev_type == "status":
+                    phase = str(raw_obj.get("phase") or "").lower()
+                    if phase == "step_end" and isinstance(raw_obj.get("usage"), dict):
+                        u = raw_obj["usage"]
+                        sess_u = sess.setdefault(
+                            "usage",
+                            {"inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0},
+                        )
+                        sess_u["inputTokens"] += int(u.get("inputTokens") or 0)
+                        sess_u["outputTokens"] += int(u.get("outputTokens") or 0)
+                        sess_u["cacheReadTokens"] += int(u.get("cacheReadTokens") or 0)
+                    sess["updated_at"] = now_iso
+                    return
+                if ev_type == "tool_result":
+                    if sess.get("active_tool"):
+                        sess["active_tool"] = ""
+                        sess["active_tool_summary"] = ""
+                        force_flush = True
+                    sess["updated_at"] = now_iso
+                elif ev_type == "user" and not parsed["tools"] and not parsed["texts"]:
                     if sess.get("active_tool"):
                         sess["active_tool"] = ""
                         sess["active_tool_summary"] = ""
@@ -745,6 +1024,12 @@ class AgentRuntime:
                     del sess["recent_events"][:-24]
                     force_flush = True
                 for txt in parsed["texts"]:
+                    if ev_type == "final":
+                        sess["latest_output"] = txt[-600:]
+                        sess["active_tool"] = ""
+                        sess["active_tool_summary"] = ""
+                        force_flush = True
+                        continue
                     sess["steps"] = int(sess.get("steps") or 0) + 1
                     sess["active_tool"] = ""
                     sess["active_tool_summary"] = ""
@@ -849,7 +1134,9 @@ class AgentRuntime:
         self,
         *,
         adapter: str,
-        prompt: str,
+        prompt: str | None = None,
+        prompt_file: str | None = None,
+        provider: str | None = None,
         model: str | None = None,
         cwd: str | None = None,
         role: str | None = None,
@@ -860,6 +1147,8 @@ class AgentRuntime:
         spawned = self.spawn_session(
             adapter=adapter,
             prompt=prompt,
+            prompt_file=prompt_file,
+            provider=provider,
             model=model,
             cwd=cwd,
             role=role,
@@ -987,11 +1276,19 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "Task instruction or prompt for the CLI agent.",
+                    "description": "Task instruction or prompt for the CLI agent (mutually exclusive with prompt_file).",
+                },
+                "prompt_file": {
+                    "type": "string",
+                    "description": "Optional absolute path to a regular, non-symlink UTF-8 file containing the prompt (mutually exclusive with prompt).",
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Optional provider override (e.g. tokencake). For dsh, runs an isolated headless subprocess with a temporary model patch overlay.",
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional model override (overrides adapter default_model).",
+                    "description": "Optional model override (overrides adapter default_model). For dsh, runs an isolated headless subprocess.",
                 },
                 "cwd": {
                     "type": "string",
@@ -1004,7 +1301,7 @@ TOOLS: list[dict[str, Any]] = [
                 "extra_args": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional extra CLI arguments passed to the adapter binary.",
+                    "description": "Optional extra CLI arguments passed to the adapter binary (e.g. ['--permission-mode', 'read-only', '--approval-policy', 'never']). For dsh, triggers an isolated headless subprocess.",
                 },
                 "timeout_ms": {
                     "type": "number",
@@ -1012,10 +1309,10 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "session_id": {
                     "type": "string",
-                    "description": "Optional session ID (reuses session for dsh; tracks custom ID for oneshot_cli).",
+                    "description": "Optional session ID (reuses session for dsh sdk; tracks custom ID for oneshot_cli).",
                 },
             },
-            "required": ["adapter", "prompt"],
+            "required": ["adapter"],
         },
     },
     {
@@ -1034,11 +1331,19 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "Task instruction or prompt for the CLI agent.",
+                    "description": "Task instruction or prompt for the CLI agent (mutually exclusive with prompt_file).",
+                },
+                "prompt_file": {
+                    "type": "string",
+                    "description": "Optional absolute path to a regular, non-symlink UTF-8 file containing the prompt (mutually exclusive with prompt).",
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Optional provider override (e.g. tokencake). For dsh, runs an isolated headless subprocess.",
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional model override.",
+                    "description": "Optional model override. For dsh, runs an isolated headless subprocess.",
                 },
                 "cwd": {
                     "type": "string",
@@ -1051,7 +1356,7 @@ TOOLS: list[dict[str, Any]] = [
                 "extra_args": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional extra CLI arguments.",
+                    "description": "Optional extra CLI arguments (e.g. ['--permission-mode', 'read-only', '--approval-policy', 'never']). For dsh, triggers an isolated headless subprocess.",
                 },
                 "timeout_ms": {
                     "type": "number",
@@ -1062,7 +1367,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Optional explicit session ID.",
                 },
             },
-            "required": ["adapter", "prompt"],
+            "required": ["adapter"],
         },
     },
     {
@@ -1106,7 +1411,9 @@ def dispatch_tool_call(rt: AgentRuntime, name: str, arguments: dict[str, Any]) -
         elif name == "agent_run":
             payload = rt.run_session(
                 adapter=str(args.get("adapter") or ""),
-                prompt=args.get("prompt"),  # type: ignore[arg-type]
+                prompt=args.get("prompt"),
+                prompt_file=args.get("prompt_file"),
+                provider=args.get("provider"),
                 model=args.get("model"),
                 cwd=args.get("cwd"),
                 role=args.get("role"),
@@ -1117,7 +1424,9 @@ def dispatch_tool_call(rt: AgentRuntime, name: str, arguments: dict[str, Any]) -
         elif name == "agent_spawn":
             payload = rt.spawn_session(
                 adapter=str(args.get("adapter") or ""),
-                prompt=args.get("prompt"),  # type: ignore[arg-type]
+                prompt=args.get("prompt"),
+                prompt_file=args.get("prompt_file"),
+                provider=args.get("provider"),
                 model=args.get("model"),
                 cwd=args.get("cwd"),
                 role=args.get("role"),

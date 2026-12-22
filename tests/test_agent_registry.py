@@ -21,10 +21,13 @@ from server.agent_registry import (
     BUILTIN_AGENTS_CONFIG,
     AdapterSpec,
     build_oneshot_command,
+    extract_permission_mode,
+    extract_tools_from_argv,
     load_adapters,
     parse_jsonl_output,
     probe_adapter,
 )
+from server.dsh_mcp import DshSdkRuntime, resolve_prompt_input, write_telemetry_output
 
 
 def _write_exec_script(path: Path, body: str) -> Path:
@@ -816,6 +819,383 @@ class TestAgentRuntimeAndMCP(unittest.TestCase):
         self.assertNotIn("gemini", ids)
         fp = engine._snapshot_fingerprint(snap)
         self.assertEqual(len(fp), 16)
+
+    def test_extract_permission_mode_tools_and_override_strip(self) -> None:
+        self.assertEqual(extract_permission_mode(["dsh", "--profile", "headless", "--permission-mode", "read-only"]), "read-only")
+        self.assertEqual(extract_permission_mode(["qoderclicn", "--permission-mode=dont_ask"]), "dont_ask")
+        # Last flag wins; tokens after -- are ignored
+        self.assertEqual(
+            extract_permission_mode(
+                ["cli", "--permission-mode", "bypass_permissions", "--permission-mode", "read-only", "--", "--permission-mode", "danger"]
+            ),
+            "read-only",
+        )
+        # Missing value followed by another flag does not consume the flag
+        self.assertEqual(extract_permission_mode(["cli", "--permission-mode", "--json"]), "")
+
+        self.assertEqual(
+            extract_tools_from_argv(["qoderclicn", "--allowedTools", "Read,Grep,Glob", "--tools=Read,Glob"]),
+            ["Read", "Grep", "Glob"],
+        )
+        self.assertEqual(extract_tools_from_argv(["qoderclicn", "-p"]), [])
+
+        adapters = load_adapters(builtin_path=BUILTIN_AGENTS_CONFIG, user_path=Path("/nonexistent_user_cfg.json"))
+        qoder = adapters["qoderclicn"]
+        cmd, stdin_data = build_oneshot_command(
+            qoder,
+            resolved_binary="/usr/bin/qoderclicn",
+            prompt="review diff",
+            cwd="/tmp/repo",
+            extra_args=["--permission-mode", "dont_ask", "--allowedTools", "Read,Grep,Glob"],
+        )
+        self.assertEqual(stdin_data, "review diff")
+        self.assertNotIn("bypass_permissions", cmd)
+        self.assertEqual(cmd.count("--permission-mode"), 1)
+        self.assertEqual(extract_permission_mode(cmd), "dont_ask")
+        self.assertEqual(extract_tools_from_argv(cmd), ["Read", "Grep", "Glob"])
+
+    def test_parse_jsonl_output_dsh_headless_excludes_thinking_and_prefers_final(self) -> None:
+        raw = "\n".join(
+            [
+                json.dumps({"type": "session", "sessionId": "session-abc", "cwd": "/repo"}),
+                json.dumps({"type": "status", "phase": "turn_start", "turn": 1}),
+                json.dumps({"type": "status", "phase": "step_start", "turn": 1, "step": 1}),
+                json.dumps({"type": "thinking", "text": "internal secret chain of thought"}),
+                json.dumps({"type": "tool_call", "callId": "c1", "tool": "bash", "input": {"command": "git diff"}}),
+                json.dumps({"type": "tool_result", "callId": "c1", "status": "completed", "result": "diff output"}),
+                json.dumps({"type": "text", "text": "partial draft"}),
+                json.dumps({"type": "status", "phase": "step_end", "turn": 1, "step": 1, "usage": {"inputTokens": 100, "outputTokens": 20}}),
+                json.dumps({"type": "status", "phase": "turn_end", "turn": 1, "reason": {"kind": "completed"}}),
+                json.dumps({"type": "final", "sessionId": "session-abc", "reason": {"kind": "completed"}, "text": "FINAL ANSWER\n```json\n{\"ok\": true}\n```"}),
+            ]
+        )
+        parsed = parse_jsonl_output(raw)
+        self.assertEqual(parsed["text"], "FINAL ANSWER\n```json\n{\"ok\": true}\n```")
+        self.assertNotIn("internal secret", parsed["text"])
+        self.assertNotIn("partial draft", parsed["text"])
+        self.assertEqual(parsed["tool_calls"], [{"tool": "bash", "summary": "git diff"}])
+        self.assertEqual(parsed["error"], "")
+
+        # Empty final text must NOT fall back to raw JSONL dump
+        empty_final = "\n".join(
+            [
+                json.dumps({"type": "session", "sessionId": "session-e", "cwd": "/repo"}),
+                json.dumps({"type": "final", "sessionId": "session-e", "reason": {"kind": "completed"}, "text": ""}),
+            ]
+        )
+        self.assertEqual(parse_jsonl_output(empty_final)["text"], "")
+
+    def test_resolve_prompt_input_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            good = root / "prompt.txt"
+            good.write_text("Review this commit carefully.\n", encoding="utf-8")
+            empty = root / "empty.txt"
+            empty.write_text("   \n", encoding="utf-8")
+            bad_utf8 = root / "bad.bin"
+            bad_utf8.write_bytes(b"\xff\xfe\x00")
+            sym = root / "sym.txt"
+            sym.symlink_to(good)
+
+            self.assertEqual(resolve_prompt_input("inline prompt", None), "inline prompt")
+            self.assertEqual(resolve_prompt_input(None, str(good)), "Review this commit carefully.\n")
+
+            with self.assertRaises(ValueError):
+                resolve_prompt_input(None, None)
+            with self.assertRaises(ValueError):
+                resolve_prompt_input("inline", str(good))
+            with self.assertRaises(ValueError):
+                resolve_prompt_input("   ", None)
+            with self.assertRaises(ValueError):
+                resolve_prompt_input(None, "relative/prompt.txt")
+            with self.assertRaises(ValueError):
+                resolve_prompt_input(None, str(root / "missing.txt"))
+            with self.assertRaises(ValueError):
+                resolve_prompt_input(None, str(sym))
+            with self.assertRaises(ValueError):
+                resolve_prompt_input(None, str(root))
+            with self.assertRaises(ValueError):
+                resolve_prompt_input(None, str(empty))
+            with self.assertRaises(ValueError):
+                resolve_prompt_input(None, str(bad_utf8))
+
+    def test_dsh_headless_readonly_routing_telemetry_and_output_hash(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            telem_dir = root / "telemetry"
+            dsh_home = root / ".dsh"
+            dsh_home.mkdir()
+            runtime_dir = root / "dsh-runtime"
+            (runtime_dir / "node" / "bin").mkdir(parents=True)
+            (runtime_dir / "bin").mkdir(parents=True)
+
+            prompt_file = root / "review.prompt.txt"
+            prompt_file.write_text("Audit commit deadbeef in read-only mode.", encoding="utf-8")
+
+            capture_file = root / "capture.json"
+            gate_file = root / "gate.go"
+            stub_node = _write_exec_script(
+                runtime_dir / "node" / "bin" / "node",
+                "#!/usr/bin/env bash\necho v24.24.0\n",
+            )
+            stub_dsh = _write_exec_script(
+                runtime_dir / "bin" / "dsh",
+                f"#!{sys.executable}\n"
+                "import json, os, sys, time\n"
+                "from pathlib import Path\n"
+                "argv = sys.argv[1:]\n"
+                "patch_content = ''\n"
+                "if '--patch' in argv:\n"
+                "    p = Path(argv[argv.index('--patch') + 1])\n"
+                "    patch_content = p.read_text(encoding='utf-8')\n"
+                "stdin_text = sys.stdin.read()\n"
+                f"Path({str(capture_file)!r}).write_text(json.dumps({{'argv': argv, 'stdin': stdin_text, 'patch': patch_content, 'perm_env': os.environ.get('DSH_PERMISSION_MODE', ''), 'patch_path': argv[argv.index('--patch') + 1] if '--patch' in argv else ''}}), encoding='utf-8')\n"
+                "print(json.dumps({'type': 'session', 'sessionId': 'dsh-inner-1', 'cwd': os.getcwd()}), flush=True)\n"
+                "print(json.dumps({'type': 'status', 'phase': 'step_start', 'turn': 1, 'step': 1}), flush=True)\n"
+                "print(json.dumps({'type': 'thinking', 'text': 'secret reasoning must not leak'}), flush=True)\n"
+                "print(json.dumps({'type': 'tool_call', 'callId': 'tc1', 'tool': 'read_file', 'input': {'path': 'src/a.py'}}), flush=True)\n"
+                f"deadline = time.time() + 5.0\n"
+                f"while not Path({str(gate_file)!r}).exists() and time.time() < deadline:\n"
+                "    time.sleep(0.02)\n"
+                "print(json.dumps({'type': 'tool_result', 'callId': 'tc1', 'status': 'completed', 'result': 'ok'}), flush=True)\n"
+                "print(json.dumps({'type': 'status', 'phase': 'step_end', 'turn': 1, 'step': 1, 'usage': {'inputTokens': 123, 'outputTokens': 45, 'cacheReadTokens': 10}}), flush=True)\n"
+                "final_msg = 'A' * 900 + '\\n```json\\n{\"schema\": \"test\", \"p0\": [], \"p1\": [], \"delivery_mode_ok\": true}\\n```'\n"
+                "print(json.dumps({'type': 'final', 'sessionId': 'dsh-inner-1', 'reason': {'kind': 'completed'}, 'text': final_msg}), flush=True)\n",
+            )
+
+            old_env = {k: os.environ.get(k) for k in ("DSH_BIN", "DSH_NODE_BIN", "DSH_PROVIDER", "DSH_MODEL")}
+            try:
+                os.environ["DSH_BIN"] = str(stub_dsh)
+                os.environ["DSH_NODE_BIN"] = str(stub_node)
+                os.environ.pop("DSH_PROVIDER", None)
+                os.environ.pop("DSH_MODEL", None)
+
+                rt = AgentRuntime(
+                    builtin_config_path=BUILTIN_AGENTS_CONFIG,
+                    user_config_path=root / "no_user.json",
+                    telemetry_dir=telem_dir,
+                    default_cwd=str(repo),
+                    dsh_runtime_dir=runtime_dir,
+                    dsh_home=dsh_home,
+                )
+                try:
+                    spawned = rt.spawn_session(
+                        adapter="dsh",
+                        prompt_file=str(prompt_file),
+                        provider="tokencake",
+                        model="deepseek/deepseek-v4.1-flash",
+                        cwd=str(repo),
+                        extra_args=["--permission-mode", "read-only", "--approval-policy", "never"],
+                        session_id="dsh-ro-test-1",
+                    )
+                    self.assertEqual(spawned["permission_mode"], "read-only")
+                    self.assertEqual(spawned["provider"], "tokencake")
+                    self.assertEqual(spawned["model"], "deepseek/deepseek-v4.1-flash")
+
+                    # Poll live telemetry while blocked on tool_call
+                    live_seen = False
+                    deadline = time.time() + 5.0
+                    while time.time() < deadline:
+                        if rt.telemetry_file.is_file():
+                            data = json.loads(rt.telemetry_file.read_text(encoding="utf-8"))
+                            if data["sessions"]:
+                                s = data["sessions"][0]
+                                if s.get("active_tool") == "read_file" and s.get("tool_calls_count") == 1:
+                                    live_seen = True
+                                    self.assertEqual(s["permission_mode"], "read-only")
+                                    self.assertEqual(s["provider"], "tokencake")
+                                    self.assertEqual(s["model"], "deepseek/deepseek-v4.1-flash")
+                                    self.assertNotIn("secret reasoning", s.get("latest_output", ""))
+                                    break
+                        time.sleep(0.02)
+                    self.assertTrue(live_seen, "expected live telemetry showing active_tool=read_file")
+
+                    gate_file.write_text("go", encoding="utf-8")
+                    res = rt.wait_session(session_id="dsh-ro-test-1", timeout_ms=5000)
+                    self.assertEqual(res["status"], "completed")
+                    self.assertEqual(res["exit_code"], 0)
+                    self.assertNotIn("secret reasoning", res["text"])
+                    self.assertTrue(res["text"].startswith("A" * 900))
+
+                    cap = json.loads(capture_file.read_text(encoding="utf-8"))
+                    self.assertEqual(cap["stdin"], "Audit commit deadbeef in read-only mode.")
+                    self.assertEqual(cap["perm_env"], "read-only")
+                    self.assertIn("--profile", cap["argv"])
+                    self.assertIn("headless", cap["argv"])
+                    self.assertIn("--json", cap["argv"])
+                    self.assertIn("--permission-mode", cap["argv"])
+                    self.assertIn("read-only", cap["argv"])
+                    self.assertIn("--approval-policy", cap["argv"])
+                    self.assertIn("never", cap["argv"])
+                    self.assertEqual(cap["argv"][-1], "-")
+                    self.assertIn('provider: "tokencake"', cap["patch"])
+                    self.assertIn('model: "deepseek/deepseek-v4.1-flash"', cap["patch"])
+                    self.assertFalse(Path(cap["patch_path"]).exists(), "temp patch file must be cleaned up")
+
+                    final_telem = json.loads(rt.telemetry_file.read_text(encoding="utf-8"))
+                    entry = final_telem["sessions"][0]
+                    self.assertEqual(entry["status"], "completed")
+                    self.assertEqual(entry["permission_mode"], "read-only")
+                    self.assertEqual(entry["provider"], "tokencake")
+                    self.assertEqual(entry["model"], "deepseek/deepseek-v4.1-flash")
+                    self.assertEqual(entry["usage"]["inputTokens"], 123)
+                    self.assertEqual(entry["usage"]["outputTokens"], 45)
+                    self.assertEqual(entry["usage"]["cacheReadTokens"], 10)
+                    out_path = Path(entry["output_path"])
+                    self.assertTrue(out_path.is_file())
+                    self.assertFalse(out_path.is_symlink())
+                    self.assertEqual(out_path.resolve().parent, telem_dir.resolve())
+                    out_text = out_path.read_text(encoding="utf-8")
+                    self.assertEqual(out_text, res["text"])
+                    self.assertEqual(entry["output_sha256"], hashlib.sha256(out_text.encode("utf-8")).hexdigest())
+                    self.assertEqual(entry["latest_output"], out_text[-600:])
+                finally:
+                    rt.shutdown()
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_qoderclicn_extra_args_override_emits_permission_mode_and_tools(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            telem_dir = root / "telemetry"
+            cap_file = root / "qoder_argv.json"
+            stub_qoder = _write_exec_script(
+                root / "qoderclicn",
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"Path({str(cap_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+                "print(json.dumps({'type': 'result', 'result': 'qoder ro ok'}), flush=True)\n",
+            )
+            user_cfg = root / "user_agents.json"
+            user_cfg.write_text(
+                json.dumps(
+                    {
+                        "adapters": [
+                            {
+                                "id": "qoderclicn",
+                                "binary": str(stub_qoder),
+                                "binary_candidates": [],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rt = AgentRuntime(
+                builtin_config_path=BUILTIN_AGENTS_CONFIG,
+                user_config_path=user_cfg,
+                telemetry_dir=telem_dir,
+                default_cwd=str(root),
+            )
+            try:
+                res = rt.run_session(
+                    adapter="qoderclicn",
+                    prompt="check diff",
+                    cwd=str(root),
+                    extra_args=["--permission-mode", "dont_ask", "--allowedTools", "Read,Grep,Glob"],
+                    session_id="qoder-ro-1",
+                )
+                self.assertEqual(res["status"], "completed")
+                self.assertEqual(res["text"], "qoder ro ok")
+                argv = json.loads(cap_file.read_text(encoding="utf-8"))
+                self.assertEqual(argv.count("--permission-mode"), 1)
+                self.assertNotIn("bypass_permissions", argv)
+                self.assertEqual(extract_permission_mode(argv), "dont_ask")
+
+                telem = json.loads(rt.telemetry_file.read_text(encoding="utf-8"))
+                entry = telem["sessions"][0]
+                self.assertEqual(entry["permission_mode"], "dont_ask")
+                self.assertEqual(entry["tools"], ["Read", "Grep", "Glob"])
+                self.assertEqual(entry["output_sha256"], hashlib.sha256(b"qoder ro ok").hexdigest())
+            finally:
+                rt.shutdown()
+
+    def test_dsh_sdk_telemetry_emits_workspace_write_and_output_hash(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime_dir = root / "dsh-runtime"
+            dsh_home = root / ".dsh"
+            telem_dir = root / "telemetry"
+            dsh_home.mkdir(parents=True)
+            (dsh_home / "cordis.patch.yml").write_text(
+                "- id: agent-default-model\n"
+                "  config:\n"
+                "    provider: test-prov\n"
+                "    model: deepseek/test-flash\n",
+                encoding="utf-8",
+            )
+            (runtime_dir / "node" / "bin").mkdir(parents=True)
+            (runtime_dir / "bin").mkdir(parents=True)
+            stub_node = _write_exec_script(runtime_dir / "node" / "bin" / "node", "#!/usr/bin/env bash\necho v24.24.0\n")
+            stub_dsh = _write_exec_script(
+                runtime_dir / "bin" / "dsh",
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    line = line.strip()\n"
+                "    if not line:\n"
+                "        continue\n"
+                "    msg = json.loads(line)\n"
+                "    if 'method' not in msg:\n"
+                "        continue\n"
+                "    mid, m, p = msg.get('id'), msg['method'], msg.get('params') or {}\n"
+                "    if m == 'initialize':\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'serverInfo': {}}}), flush=True)\n"
+                "    elif m == 'session/working-directory/set':\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'cwd': p.get('path')}}), flush=True)\n"
+                "    elif m == 'session/prompt':\n"
+                "        sid = p['sessionId']\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'messageId': 'm1'}}), flush=True)\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'assistant/message', 'data': {'message': {'content': [{'type': 'text', 'text': 'sdk full answer'}]}} }}}), flush=True)\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'turn/end', 'data': {'reason': {'kind': 'completed'}}}}}), flush=True)\n"
+                "    elif m == 'session/wait':\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}), flush=True)\n"
+                "    elif m == 'shutdown':\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}), flush=True)\n"
+                "        break\n",
+            )
+            old_env = {k: os.environ.get(k) for k in ("DSH_BIN", "DSH_NODE_BIN")}
+            try:
+                os.environ["DSH_BIN"] = str(stub_dsh)
+                os.environ["DSH_NODE_BIN"] = str(stub_node)
+                rt = DshSdkRuntime(
+                    telemetry_dir=telem_dir,
+                    dsh_home=dsh_home,
+                    runtime_dir=runtime_dir,
+                    default_cwd=str(root),
+                )
+                try:
+                    res = rt.run_turn(prompt="hello sdk", cwd=str(root), session_id="sdk-t1")
+                    self.assertEqual(res["text"], "sdk full answer")
+                    telem_files = list(telem_dir.glob("dsh_subagents_*.json"))
+                    self.assertEqual(len(telem_files), 1)
+                    data = json.loads(telem_files[0].read_text(encoding="utf-8"))
+                    entry = data["sessions"][0]
+                    self.assertEqual(entry["permission_mode"], "workspace-write")
+                    out_path = Path(entry["output_path"])
+                    self.assertEqual(out_path.read_text(encoding="utf-8"), "sdk full answer")
+                    self.assertEqual(entry["output_sha256"], hashlib.sha256(b"sdk full answer").hexdigest())
+                finally:
+                    rt.shutdown()
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

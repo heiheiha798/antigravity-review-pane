@@ -3,6 +3,24 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.13] - 2026-12-22
+
+### New Features
+- **MCP PR-Review Read-Only Contract & `prompt_file` Support (`server/agent_mcp.py`, `server/dsh_mcp.py`, `server/agent_registry.py`)**:
+  - Added mutually exclusive `prompt` / `prompt_file` support to `agent_spawn`, `agent_run`, `dsh_spawn`, and `dsh_run` (rejects missing, empty, both-provided, relative paths, symlinks, non-regular files, and invalid UTF-8 with `O_NOFOLLOW`).
+  - Added optional `provider` parameter to `agent_spawn` and `agent_run`.
+  - Fixed `dsh` routing in `AgentRuntime.spawn_session()`: when `provider`, `model`, or non-empty `extra_args` are passed (e.g. `--permission-mode read-only`), spawns an isolated `dsh --profile headless --json ... -` subprocess with a temporary `--patch` overlay for `agent-default-model` (cleaned up in `finally`) and `DSH_PERMISSION_MODE` env propagation instead of routing into the shared `workspace-write` `dsh sdk` daemon. Bare `adapter="dsh"` calls continue using `dsh_sdk`.
+  - Added deterministic `extract_permission_mode()` and `extract_tools_from_argv()` parsing from the final effective argv (last flag wins) and stripped conflicting default `--permission-mode` flags (e.g. `qoderclicn` `bypass_permissions`) when overridden by `extra_args`.
+  - Persisted full untruncated assistant output atomically to `output_<safe_sid>.txt` directly inside `telemetry_dir` on completion and emitted `output_path`, `output_sha256`, `permission_mode`, `provider`, `model`, and optional `tools` in `agent_subagents_<pid>.json` (and `permission_mode: "workspace-write"`, `output_path`, `output_sha256` in `dsh_subagents_<pid>.json`).
+
+### Major Infrastructure Changes
+- **Headless `dsh --json` Event Parsing & Cross-Repo Verification (`server/agent_registry.py`, `server/agent_mcp.py`, `tests/test_agent_registry.py`)**:
+  - Excluded `thinking`, `status`, `tool_result`, `session`, and `error` events from assistant output text so reasoning tokens never leak into `latest_output` or final text.
+  - Prioritized lossless terminal `final` event text (including empty string `""`), cleared `active_tool` on `tool_result`, accumulated step `usage` tokens from `step_end`, and included JSON `error` messages in transient API auto-retry detection.
+
+### Verification
+- Verified `pytest -q tests/` (`92 passed`), `dsh --profile headless --patch <tmp> --dump-config` (`rc=0`), and cross-repo verification with BridgeMoE's `verify_mcp_review_session` (`dsh` headless read-only PASS, `qoderclicn` `dont_ask` + RO tools PASS, `dsh sdk` `workspace-write` rejected fail-closed).
+
 ## [0.1.12] - 2026-12-21
 
 ### New Features

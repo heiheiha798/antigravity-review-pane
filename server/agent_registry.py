@@ -11,7 +11,7 @@ import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from server.dsh_setup import (
     find_dsh_binary,
@@ -337,6 +337,100 @@ def probe_adapter(
     }
 
 
+def _strip_conflicting_flag(args: Sequence[str], flag_name: str) -> list[str]:
+    """Remove occurrences of `--flag <val>` or `--flag=<val>` from a base arg list."""
+    out: list[str] = []
+    i = 0
+    items = [str(a) for a in args]
+    prefix = f"{flag_name}="
+    while i < len(items):
+        tok = items[i]
+        if tok == flag_name:
+            i += 1
+            if i < len(items) and not items[i].startswith("-"):
+                i += 1
+            continue
+        if tok.startswith(prefix):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _has_flag(args: Sequence[str], flag_name: str) -> bool:
+    prefix = f"{flag_name}="
+    for raw in args:
+        tok = str(raw)
+        if tok == "--":
+            break
+        if tok == flag_name or tok.startswith(prefix):
+            return True
+    return False
+
+
+def extract_permission_mode(argv: Sequence[str]) -> str:
+    """Deterministically extract the effective `--permission-mode` value from argv (last wins)."""
+    mode = ""
+    i = 0
+    items = [str(a) for a in argv]
+    while i < len(items):
+        tok = items[i]
+        if tok == "--":
+            break
+        if tok == "--permission-mode":
+            if i + 1 < len(items) and not items[i + 1].startswith("-"):
+                mode = items[i + 1].strip()
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok.startswith("--permission-mode="):
+            mode = tok.split("=", 1)[1].strip()
+        i += 1
+    return mode
+
+
+def extract_tools_from_argv(argv: Sequence[str]) -> list[str]:
+    """Extract effective tool allowlist from `--allowedTools`/`--allowed-tools`/`--tools` flags."""
+    tool_flags = ("--allowedTools", "--allowed-tools", "--tools")
+    found: list[str] = []
+    seen: set[str] = set()
+    i = 0
+    items = [str(a) for a in argv]
+
+    def _add_raw(raw_val: str) -> None:
+        for part in raw_val.split(","):
+            name = part.strip()
+            if name and name not in seen:
+                seen.add(name)
+                found.append(name)
+
+    while i < len(items):
+        tok = items[i]
+        if tok == "--":
+            break
+        if tok in tool_flags:
+            if i + 1 < len(items) and not items[i + 1].startswith("-"):
+                _add_raw(items[i + 1])
+                i += 2
+                continue
+            i += 1
+            continue
+        matched_eq = False
+        for flag in tool_flags:
+            prefix = f"{flag}="
+            if tok.startswith(prefix):
+                _add_raw(tok[len(prefix):])
+                matched_eq = True
+                break
+        if matched_eq:
+            i += 1
+            continue
+        i += 1
+    return found
+
+
 def build_oneshot_command(
     spec: AdapterSpec,
     *,
@@ -353,7 +447,11 @@ def build_oneshot_command(
             f"or in binary_candidates={spec.binary_candidates}."
         )
 
-    cmd: list[str] = [resolved_binary, *spec.default_args]
+    base_args = list(spec.default_args)
+    if extra_args and _has_flag(extra_args, "--permission-mode"):
+        base_args = _strip_conflicting_flag(base_args, "--permission-mode")
+
+    cmd: list[str] = [resolved_binary, *base_args]
 
     eff_model = (model or "").strip() or spec.default_model
     if eff_model and spec.model_flag:
@@ -438,6 +536,33 @@ def parse_jsonl_line(line: str) -> dict[str, Any] | None:
     tools: list[dict[str, str]] = []
     ev_type = str(obj.get("type") or obj.get("event") or "").lower()
 
+    # dsh --profile headless --json emits reasoning/lifecycle/tool_result/session/error separately;
+    # never mix those into assistant output text.
+    if ev_type in ("thinking", "status", "tool_result", "session"):
+        return {
+            "type": ev_type,
+            "texts": [],
+            "tools": [],
+            "raw": obj,
+        }
+
+    if ev_type == "error":
+        return {
+            "type": ev_type,
+            "texts": [],
+            "tools": [],
+            "raw": obj,
+        }
+
+    if ev_type == "final" and isinstance(obj.get("text"), str):
+        texts.append(obj["text"])
+        return {
+            "type": ev_type,
+            "texts": [obj["text"]] if obj["text"] else [],
+            "tools": [],
+            "raw": obj,
+        }
+
     if ev_type == "result" and isinstance(obj.get("result"), str):
         texts.append(obj["result"])
 
@@ -485,8 +610,11 @@ def parse_jsonl_line(line: str) -> dict[str, Any] | None:
 
 def parse_jsonl_output(raw_stdout: str) -> dict[str, Any]:
     """Parse JSONL stdout into final assistant text, tool calls, and normalized events."""
+    final_event_texts: list[str] = []
+    has_final_event = False
     result_texts: list[str] = []
     assistant_texts: list[str] = []
+    error_texts: list[str] = []
     tool_calls: list[dict[str, str]] = []
     events: list[dict[str, Any]] = []
     parsed_any = False
@@ -498,7 +626,30 @@ def parse_jsonl_output(raw_stdout: str) -> dict[str, Any]:
             continue
         parsed_any = True
         ev_type = parsed["type"]
+        raw_obj = parsed["raw"]
         now_iso = _utc_now_iso()
+
+        if ev_type == "error":
+            err_msg = raw_obj.get("message")
+            if isinstance(err_msg, str) and err_msg.strip():
+                error_texts.append(err_msg.strip())
+            continue
+
+        if ev_type == "final" and isinstance(raw_obj.get("text"), str):
+            has_final_event = True
+            final_event_texts.append(raw_obj["text"])
+            if raw_obj["text"]:
+                step += 1
+                events.append(
+                    {
+                        "step": step,
+                        "time": now_iso,
+                        "kind": "agent",
+                        "tools": [],
+                        "text": raw_obj["text"][:600],
+                    }
+                )
+            continue
 
         for tc in parsed["tools"]:
             step += 1
@@ -533,15 +684,18 @@ def parse_jsonl_output(raw_stdout: str) -> dict[str, Any]:
 
     if not parsed_any:
         final_text = (raw_stdout or "").strip()
+    elif has_final_event:
+        final_text = final_event_texts[-1].strip()
     elif result_texts:
         final_text = result_texts[-1].strip()
     elif assistant_texts:
         final_text = "\n".join(assistant_texts).strip()
     else:
-        final_text = (raw_stdout or "").strip()
+        final_text = ""
 
     return {
         "text": final_text,
         "tool_calls": tool_calls,
         "events": events[-24:],
+        "error": error_texts[-1] if error_texts else "",
     }
