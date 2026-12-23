@@ -11,7 +11,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from server import __version__
-from server.colab_info import invalidate_colab_cli_options_cache
+from server.colab_auth import COLAB_AUTH_MANAGER, ColabAuthManager
+from server.colab_info import COLAB_POLLER, invalidate_colab_cli_options_cache
 from server.colab_setup import COLAB_SETUP_MANAGER, ColabSetupManager
 from server.dsh_setup import DSH_SETUP_MANAGER, DshSetupManager
 from server.engine import ACTIONS, ENGINE, PR_STATE_TRACKER, ROOT_DIR, log_perf
@@ -213,11 +214,13 @@ def create_sidecar_server(
     gpu_manager: LocalGPUManager | None = None,
     dsh_manager: DshSetupManager | None = None,
     colab_manager: ColabSetupManager | None = None,
+    colab_auth_manager: ColabAuthManager | None = None,
 ) -> ThreadingHTTPServer:
     tracker = pr_tracker if pr_tracker is not None else PR_STATE_TRACKER
     local_gpu = gpu_manager if gpu_manager is not None else LOCAL_GPU_MANAGER
     dsh_mgr = dsh_manager if dsh_manager is not None else DSH_SETUP_MANAGER
     colab_mgr = colab_manager if colab_manager is not None else COLAB_SETUP_MANAGER
+    colab_auth_mgr = colab_auth_manager if colab_auth_manager is not None else COLAB_AUTH_MANAGER
 
     class SidecarHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -360,10 +363,21 @@ def create_sidecar_server(
                 try:
                     if force:
                         invalidate_colab_cli_options_cache()
+                        colab_auth_mgr.invalidate_cache()
                     result = colab_mgr.get_state(force=force)
                     self._send_json(200, {"ok": True, "state": result})
                 except Exception as exc:
                     sys.stderr.write(f"[review-pane-sidecar] GET /api/colab/status error: {exc}\n")
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+            if parsed.path == "/api/colab/auth/status":
+                qs = parse_qs(parsed.query)
+                force = _parse_truthy(qs.get("refresh", [""])[0]) or _parse_truthy(qs.get("force", [""])[0])
+                try:
+                    result = colab_auth_mgr.get_state(force=force, blocking=force)
+                    self._send_json(200, {"ok": True, "state": result})
+                except Exception as exc:
+                    sys.stderr.write(f"[review-pane-sidecar] GET /api/colab/auth/status error: {exc}\n")
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return
             if parsed.path in ("/", "/index.html"):
@@ -596,6 +610,35 @@ def create_sidecar_server(
                     )
                     self._send_json(200, result)
                     log_perf("api/colab_install", (time.perf_counter() - t0) * 1000)
+                    return
+
+                if parsed.path == "/api/colab/auth/start":
+                    result = colab_auth_mgr.start_auth(on_change=ENGINE.trigger_refresh)
+                    self._send_json(200, result)
+                    log_perf("api/colab_auth_start", (time.perf_counter() - t0) * 1000)
+                    return
+
+                if parsed.path == "/api/colab/auth/submit":
+                    result = colab_auth_mgr.submit_code(
+                        str(data.get("code") or ""),
+                        on_change=ENGINE.trigger_refresh,
+                    )
+                    if result.get("ok") and (result.get("state") or {}).get("authenticated"):
+                        COLAB_POLLER.clear_auth_error(on_change=ENGINE.trigger_refresh)
+                    self._send_json(200, result)
+                    log_perf("api/colab_auth_submit", (time.perf_counter() - t0) * 1000)
+                    return
+
+                if parsed.path == "/api/colab/auth/cancel":
+                    result = colab_auth_mgr.cancel_auth(on_change=ENGINE.trigger_refresh)
+                    self._send_json(200, result)
+                    log_perf("api/colab_auth_cancel", (time.perf_counter() - t0) * 1000)
+                    return
+
+                if parsed.path == "/api/colab/auth/logout":
+                    result = colab_auth_mgr.logout(on_change=ENGINE.trigger_refresh)
+                    self._send_json(200, result)
+                    log_perf("api/colab_auth_logout", (time.perf_counter() - t0) * 1000)
                     return
 
                 if parsed.path == "/_sidecar/send-message":

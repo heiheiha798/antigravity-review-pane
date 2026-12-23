@@ -999,6 +999,53 @@ select:disabled {
   margin-top: 2px;
 }
 
+.colab-step-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.colab-auth-url-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.colab-auth-url {
+  background: var(--bg-1);
+  border: 1px solid var(--bd-1);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--fg-1);
+  word-break: break-all;
+  user-select: all;
+  max-height: 88px;
+  overflow-y: auto;
+}
+
+.colab-auth-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.banner-err {
+  background: color-mix(in srgb, var(--err-fg, #e05252) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--err-fg, #e05252) 40%, transparent);
+  color: var(--err-fg, #e05252);
+  border-radius: 6px;
+  padding: 7px 9px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
 .colab-keepalive-card {
   padding: 7px 10px;
 }

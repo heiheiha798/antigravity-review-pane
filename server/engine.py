@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from server.agent_registry import load_adapters, probe_adapter
+from server.colab_auth import COLAB_AUTH_MANAGER
 from server.colab_info import (
     COLAB_KEEPALIVE,
     COLAB_POLLER,
@@ -67,7 +68,12 @@ _DATA_DIR = os.environ.get(
 STORE = ReviewStateStore(_DATA_DIR)
 TAILER = TranscriptTailer()
 PR_STATE_TRACKER = PRStateTracker(store=STORE)
-COLAB_SETUP_MANAGER.set_on_installed(invalidate_colab_cli_options_cache)
+def _on_colab_installed() -> None:
+    invalidate_colab_cli_options_cache()
+    COLAB_AUTH_MANAGER.invalidate_cache()
+
+
+COLAB_SETUP_MANAGER.set_on_installed(_on_colab_installed)
 SELF_UPDATE_MANAGER = SelfUpdateManager(ROOT_DIR, STORE.data_dir)
 _LAST_INGESTED_GH_TS: dict[str, str] = {}
 _PERF_LOCK = threading.Lock()
@@ -197,6 +203,10 @@ def build_local_snapshot(
     local_gpu = LOCAL_GPU_MANAGER.get_state()
     dsh_setup = DSH_SETUP_MANAGER.get_state()
     colab_setup = COLAB_SETUP_MANAGER.get_state()
+    colab_auth = COLAB_AUTH_MANAGER.get_state(
+        blocking=False,
+        on_ready=lambda: ENGINE.trigger_refresh(),
+    )
     try:
         cli_adapters = [probe_adapter(spec) for spec in load_adapters().values()]
     except Exception:
@@ -237,6 +247,7 @@ def build_local_snapshot(
         "local_gpu": local_gpu,
         "dsh_setup": dsh_setup,
         "colab_setup": colab_setup,
+        "colab_auth": colab_auth,
         "cli_adapters": cli_adapters,
         "plugin_update": SELF_UPDATE_MANAGER.get_state(on_change=lambda: ENGINE.trigger_refresh()),
         "colab_live": live_colab,
@@ -338,6 +349,7 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
             ],
             ((snap.get("colab_live") or {}).get("cli_options") or {}).get("gpu_candidates"),
             (snap.get("colab_poller") or {}).get("status"),
+            (snap.get("colab_poller") or {}).get("error_kind"),
             (snap.get("colab_poller") or {}).get("attempt"),
             (snap.get("colab_poller") or {}).get("updated_at"),
             (snap.get("colab_keepalive") or {}).get("enabled"),
@@ -412,6 +424,20 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
             (snap.get("colab_setup") or {}).get("install_error"),
             len((snap.get("colab_setup") or {}).get("install_log") or []),
             (snap.get("colab_setup") or {}).get("updated_at"),
+        ),
+        "colab_auth": (
+            (snap.get("colab_auth") or {}).get("installed"),
+            (snap.get("colab_auth") or {}).get("authenticated"),
+            (snap.get("colab_auth") or {}).get("storage"),
+            (snap.get("colab_auth") or {}).get("keyring_locked"),
+            (snap.get("colab_auth") or {}).get("auth_state"),
+            (snap.get("colab_auth") or {}).get("auth_url"),
+            (snap.get("colab_auth") or {}).get("auth_message"),
+            (snap.get("colab_auth") or {}).get("auth_error"),
+            (snap.get("colab_auth") or {}).get("auth_warning"),
+            (snap.get("colab_auth") or {}).get("account"),
+            (snap.get("colab_auth") or {}).get("usage_summary"),
+            (snap.get("colab_auth") or {}).get("updated_at"),
         ),
         "cli_adapters": [
             (
@@ -912,6 +938,7 @@ def _action_colab_setup_status(args: dict[str, Any]) -> dict[str, Any]:
     force = bool(args.get("force", True))
     if force:
         invalidate_colab_cli_options_cache()
+        COLAB_AUTH_MANAGER.invalidate_cache()
     st = COLAB_SETUP_MANAGER.get_state(force=force)
     if force:
         ENGINE.trigger_refresh()
@@ -928,6 +955,36 @@ def _action_colab_setup_install(args: dict[str, Any]) -> dict[str, Any]:
 def _action_colab_setup_dismiss(args: dict[str, Any]) -> dict[str, Any]:
     st = COLAB_SETUP_MANAGER.dismiss_banner(on_change=ENGINE.trigger_refresh)
     return {"ok": True, "state": st}
+
+
+def _action_colab_auth_status(args: dict[str, Any]) -> dict[str, Any]:
+    force = bool(args.get("force", True))
+    st = COLAB_AUTH_MANAGER.get_state(force=force, blocking=force)
+    if force:
+        ENGINE.trigger_refresh()
+    return {"ok": True, "state": st}
+
+
+def _action_colab_auth_start(args: dict[str, Any]) -> dict[str, Any]:
+    return COLAB_AUTH_MANAGER.start_auth(on_change=ENGINE.trigger_refresh)
+
+
+def _action_colab_auth_submit(args: dict[str, Any]) -> dict[str, Any]:
+    res = COLAB_AUTH_MANAGER.submit_code(
+        str(args.get("code") or ""),
+        on_change=ENGINE.trigger_refresh,
+    )
+    if res.get("ok") and (res.get("state") or {}).get("authenticated"):
+        COLAB_POLLER.clear_auth_error(on_change=ENGINE.trigger_refresh)
+    return res
+
+
+def _action_colab_auth_cancel(args: dict[str, Any]) -> dict[str, Any]:
+    return COLAB_AUTH_MANAGER.cancel_auth(on_change=ENGINE.trigger_refresh)
+
+
+def _action_colab_auth_logout(args: dict[str, Any]) -> dict[str, Any]:
+    return COLAB_AUTH_MANAGER.logout(on_change=ENGINE.trigger_refresh)
 
 
 def _action_plugin_apply_update(args: dict[str, Any]) -> dict[str, Any]:
@@ -961,6 +1018,11 @@ ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
     "colab_setup_status": _action_colab_setup_status,
     "colab_setup_install": _action_colab_setup_install,
     "colab_setup_dismiss": _action_colab_setup_dismiss,
+    "colab_auth_status": _action_colab_auth_status,
+    "colab_auth_start": _action_colab_auth_start,
+    "colab_auth_submit": _action_colab_auth_submit,
+    "colab_auth_cancel": _action_colab_auth_cancel,
+    "colab_auth_logout": _action_colab_auth_logout,
     "plugin_apply_update": _action_plugin_apply_update,
     "mark_reviewed": _action_mark_reviewed,
     "clear_watermark": _action_clear_watermark,

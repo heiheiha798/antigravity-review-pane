@@ -14,6 +14,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+from server.colab_auth import (
+    COLAB_AUTH_MANAGER,
+    build_colab_subprocess_env,
+    classify_colab_error,
+)
 from server.colab_setup import get_colab_runtime_dir
 
 COLAB_CONFIG_DIR = Path(
@@ -733,11 +738,11 @@ def stop_colab_session(session_name: str) -> dict[str, Any]:
     if not colab_bin:
         return {"ok": False, "error": "未找到 colab CLI"}
 
-    env = dict(os.environ)
-    env["NO_COLOR"] = "1"
+    env = build_colab_subprocess_env()
     try:
         proc = subprocess.run(
             [colab_bin, "stop", "-s", name],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             env=env,
@@ -746,10 +751,14 @@ def stop_colab_session(session_name: str) -> dict[str, Any]:
         )
         out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
         if proc.returncode != 0:
+            classified = classify_colab_error(proc.stdout or "", proc.stderr or "", proc.returncode)
+            if classified["kind"] == "auth":
+                COLAB_AUTH_MANAGER.mark_auth_error(classified["summary"])
             return {
                 "ok": False,
                 "session_name": name,
-                "error": out or f"colab stop 退出码 {proc.returncode}",
+                "error_kind": classified["kind"],
+                "error": classified["summary"] or out or f"colab stop 退出码 {proc.returncode}",
             }
         return {
             "ok": True,
@@ -774,6 +783,7 @@ class ColabPollerManager:
         self._thread: threading.Thread | None = None
         self._state: dict[str, Any] = {
             "status": "idle",  # idle | running | acquired | cancelled | error
+            "error_kind": "",  # "" | auth | capacity
             "gpu": "",
             "session_name": "",
             "high_mem": False,
@@ -797,12 +807,21 @@ class ColabPollerManager:
                 snap["next_in_sec"] = 0
             return snap
 
-    def _append_log(self, msg: str, *, status: str | None = None, on_change: Callable[[], None] | None = None) -> None:
+    def _append_log(
+        self,
+        msg: str,
+        *,
+        status: str | None = None,
+        error_kind: str | None = None,
+        on_change: Callable[[], None] | None = None,
+    ) -> None:
         now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
         line = f"[{_ts()}] {msg}"
         with self._lock:
             if status is not None:
                 self._state["status"] = status
+            if error_kind is not None:
+                self._state["error_kind"] = error_kind
             self._state["last_message"] = msg
             self._state["updated_at"] = now_iso
             logs = self._state["logs"]
@@ -810,6 +829,18 @@ class ColabPollerManager:
             if len(logs) > 25:
                 del logs[:-25]
         if on_change:
+            on_change()
+
+    def clear_auth_error(self, on_change: Callable[[], None] | None = None) -> None:
+        changed = False
+        with self._lock:
+            if self._state.get("status") == "error" and self._state.get("error_kind") == "auth":
+                self._state["status"] = "idle"
+                self._state["error_kind"] = ""
+                self._state["last_message"] = "Colab 授权已更新，可重新启动 GPU 轮询申请"
+                self._state["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+                changed = True
+        if changed and on_change:
             on_change()
 
     def start(
@@ -844,10 +875,12 @@ class ColabPollerManager:
         with self._lock:
             if self._state["status"] == "running":
                 return {"ok": False, "error": "已有 Colab GPU 轮询任务正在运行中"}
-            self._stop_event.clear()
+            stop_event = threading.Event()
+            self._stop_event = stop_event
             now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
             self._state = {
                 "status": "running",
+                "error_kind": "",
                 "gpu": gpu_clean,
                 "session_name": sess_clean,
                 "high_mem": use_high_mem,
@@ -862,7 +895,7 @@ class ColabPollerManager:
             }
             t = threading.Thread(
                 target=self._run_loop,
-                args=(opts["colab_bin"], gpu_clean, sess_clean, use_high_mem, safe_interval, on_change),
+                args=(stop_event, opts["colab_bin"], gpu_clean, sess_clean, use_high_mem, safe_interval, on_change),
                 name="review-pane-colab-poller",
                 daemon=True,
             )
@@ -889,6 +922,14 @@ class ColabPollerManager:
         if proc_to_kill is not None:
             try:
                 proc_to_kill.terminate()
+                try:
+                    proc_to_kill.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc_to_kill.kill()
+                    try:
+                        proc_to_kill.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
             except OSError:
                 pass
         if on_change:
@@ -897,6 +938,7 @@ class ColabPollerManager:
 
     def _run_loop(
         self,
+        stop_event: threading.Event,
         colab_bin: str,
         gpu: str,
         session_name: str,
@@ -904,20 +946,20 @@ class ColabPollerManager:
         interval_sec: float,
         on_change: Callable[[], None] | None,
     ) -> None:
-        env = dict(os.environ)
-        # Strictly 1 assign POST per poll tick to avoid burst retries
-        env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
-        env["NO_COLOR"] = "1"
-
         cmd = [colab_bin, "new", "-s", session_name, "--gpu", gpu]
         if high_mem:
             cmd.append("--high-mem")
 
         attempt = 0
-        while not self._stop_event.is_set():
+        while not stop_event.is_set():
             attempt += 1
             t0 = time.monotonic()
+            env = build_colab_subprocess_env()
+            # Strictly 1 assign POST per poll tick to avoid burst retries
+            env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
             with self._lock:
+                if self._stop_event is not stop_event or stop_event.is_set():
+                    return
                 self._state["attempt"] = attempt
                 self._state["next_attempt_at"] = 0.0
             self._append_log(f"第 {attempt} 次尝试：申请 {gpu}（会话 {session_name}）...", on_change=on_change)
@@ -925,16 +967,33 @@ class ColabPollerManager:
             rc = -1
             stdout = ""
             stderr = ""
+            proc: subprocess.Popen[str] | None = None
             try:
                 proc = subprocess.Popen(
                     cmd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
                     env=env,
                 )
+                aborted_early = False
                 with self._lock:
-                    self._proc = proc
+                    if self._stop_event is not stop_event or stop_event.is_set():
+                        aborted_early = True
+                    else:
+                        self._proc = proc
+                if aborted_early:
+                    try:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                    except OSError:
+                        pass
+                    return
                 try:
                     stdout, stderr = proc.communicate(timeout=75.0)
                     rc = proc.returncode
@@ -948,16 +1007,21 @@ class ColabPollerManager:
                 rc = 1
             finally:
                 with self._lock:
-                    self._proc = None
+                    if proc is not None and self._proc is proc:
+                        self._proc = None
 
-            if self._stop_event.is_set():
+            if stop_event.is_set():
                 return
+            with self._lock:
+                if self._stop_event is not stop_event:
+                    return
 
             if rc == 0:
                 probe_lines: list[str] = []
                 try:
                     usage = subprocess.run(
                         [colab_bin, "usage"],
+                        stdin=subprocess.DEVNULL,
                         capture_output=True,
                         text=True,
                         env=env,
@@ -984,27 +1048,47 @@ class ColabPollerManager:
                     pass
 
                 with self._lock:
+                    if self._stop_event is not stop_event or stop_event.is_set():
+                        return
                     self._state["probe_output"] = "\n".join(probe_lines)[:1000]
                     self._state["next_attempt_at"] = 0.0
                 self._append_log(
                     f"成功申请到 {gpu} 实例（会话 {session_name}）！",
                     status="acquired",
+                    error_kind="",
                     on_change=on_change,
                 )
                 return
 
-            lines = [ln.strip() for ln in ((stderr or "") + "\n" + (stdout or "")).splitlines() if ln.strip()]
-            summary = _ANSI_RE.sub("", lines[-1])[:200] if lines else f"exit={rc}"
+            classified = classify_colab_error(stdout, stderr, rc)
+            if classified["kind"] == "auth":
+                with self._lock:
+                    if self._stop_event is not stop_event or stop_event.is_set():
+                        return
+                    self._state["next_attempt_at"] = 0.0
+                COLAB_AUTH_MANAGER.mark_auth_error(classified["summary"], on_change=on_change)
+                self._append_log(
+                    f"鉴权失败（已停止轮询）：{classified['summary']}",
+                    status="error",
+                    error_kind="auth",
+                    on_change=on_change,
+                )
+                return
+
+            summary = classified["summary"] or f"exit={rc}"
             elapsed = time.monotonic() - t0
             sleep_s = max(0.0, interval_sec - elapsed)
             with self._lock:
+                if self._stop_event is not stop_event or stop_event.is_set():
+                    return
                 self._state["next_attempt_at"] = time.time() + sleep_s
+                self._state["error_kind"] = "capacity"
             self._append_log(
                 f"第 {attempt} 次未分配到：{summary}（{int(round(sleep_s))}s 后重试）",
                 on_change=on_change,
             )
 
-            if sleep_s > 0 and self._stop_event.wait(timeout=sleep_s):
+            if sleep_s > 0 and stop_event.wait(timeout=sleep_s):
                 return
 
 
@@ -1256,8 +1340,7 @@ class ColabKeepaliveManager:
                     changed = True
                 continue
 
-            env = dict(os.environ)
-            env["NO_COLOR"] = "1"
+            env = build_colab_subprocess_env(config_dir=self._config_dir)
             try:
                 proc = subprocess.run(
                     [colab_bin, "exec", "-s", name, "--timeout", "30"],
@@ -1286,12 +1369,10 @@ class ColabKeepaliveManager:
                         self._append_log_locked(f"保活成功：{name}（第 {new_count} 次）")
                         changed = True
                 else:
-                    lines = [
-                        ln.strip()
-                        for ln in ((proc.stderr or "") + "\n" + (proc.stdout or "")).splitlines()
-                        if ln.strip()
-                    ]
-                    err_msg = _ANSI_RE.sub("", lines[-1])[:200] if lines else f"colab exec 退出码 {proc.returncode}"
+                    classified = classify_colab_error(proc.stdout or "", proc.stderr or "", proc.returncode)
+                    err_msg = classified["summary"] or f"colab exec 退出码 {proc.returncode}"
+                    if classified["kind"] == "auth":
+                        COLAB_AUTH_MANAGER.mark_auth_error(err_msg)
                     with self._lock:
                         self._state["sessions"][name] = {
                             "last_ping_at": prev_ping_at,

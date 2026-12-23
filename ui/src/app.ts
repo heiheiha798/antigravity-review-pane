@@ -54,6 +54,9 @@ interface AppState {
   dshInfoExpanded: boolean;
   colabInstallSubmitting: boolean;
   colabInfoExpanded: boolean;
+  colabAuthCode: string;
+  colabAuthSubmitting: boolean;
+  colabAuthPanelExpanded: boolean;
   cliAdaptersExpanded: boolean;
   pluginUpdating: boolean;
   pollInFlight: boolean;
@@ -96,6 +99,9 @@ const state: AppState = {
   dshInfoExpanded: false,
   colabInstallSubmitting: false,
   colabInfoExpanded: false,
+  colabAuthCode: '',
+  colabAuthSubmitting: false,
+  colabAuthPanelExpanded: false,
   cliAdaptersExpanded: false,
   pluginUpdating: false,
   pollInFlight: false,
@@ -630,6 +636,33 @@ async function openExternalUrl(url: string): Promise<void> {
   window.open(url, '_blank', 'noopener,noreferrer');
 }
 
+async function copyToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 // --- Rendering ---
 function renderSelectors(): void {
   const snap = state.snapshot;
@@ -847,8 +880,9 @@ function renderMain(): void {
 
   const activeEl = document.activeElement as HTMLInputElement | null;
   const activeId = activeEl?.id || '';
-  const selStart = activeId === 'colab-session-input' ? activeEl?.selectionStart : null;
-  const selEnd = activeId === 'colab-session-input' ? activeEl?.selectionEnd : null;
+  const shouldRestoreInput = activeId === 'colab-session-input' || activeId === 'colab-auth-code-input';
+  const selStart = shouldRestoreInput ? activeEl?.selectionStart : null;
+  const selEnd = shouldRestoreInput ? activeEl?.selectionEnd : null;
 
   let html = '';
   switch (state.activeTab) {
@@ -870,8 +904,8 @@ function renderMain(): void {
   }
   container.innerHTML = html;
 
-  if (activeId === 'colab-session-input') {
-    const restored = document.getElementById('colab-session-input') as HTMLInputElement | null;
+  if (shouldRestoreInput) {
+    const restored = document.getElementById(activeId) as HTMLInputElement | null;
     if (restored) {
       restored.focus();
       if (selStart !== null && selEnd !== null) {
@@ -2441,19 +2475,49 @@ function renderColabTab(): string {
   const poller = snap.colab_poller || { status: 'idle', logs: [] };
   const isPolling = poller.status === 'running';
   const colabSetup: any = snap.colab_setup || null;
+  const colabAuth: any = snap.colab_auth || null;
+  const colabInstalled = Boolean(colabSetup ? colabSetup.installed : cliOpts.available);
   const colabInstalling =
     state.colabInstallSubmitting || colabSetup?.install_state === 'running';
+  const colabAuthState: string = colabAuth?.auth_state || 'idle';
+  const colabAuthenticated = Boolean(colabAuth?.authenticated);
+  const colabAuthFlowActive =
+    colabAuthState === 'starting' || colabAuthState === 'waiting_code' || colabAuthState === 'exchanging';
 
-  let colabHeaderBtn = '';
+  const colabHeaderBtns: string[] = [];
   if (colabSetup) {
     if (colabInstalling) {
-      colabHeaderBtn = `<button class="btn btn-sm btn-primary-soft" disabled>安装 Colab CLI 中...</button>`;
-    } else if (!colabSetup.installed) {
-      colabHeaderBtn = `<button class="btn btn-sm btn-primary-soft" data-action="colab-install" title="一键安装 google-colab-cli（隔离虚拟环境 + 软链至 ~/.local/bin/colab）">一键安装 Colab CLI</button>`;
+      colabHeaderBtns.push(`<button class="btn btn-sm btn-primary-soft" disabled>1. 安装中...</button>`);
+    } else if (!colabInstalled) {
+      colabHeaderBtns.push(
+        `<button class="btn btn-sm btn-primary-soft" data-action="colab-install" title="第 1 步：一键安装 google-colab-cli（隔离虚拟环境 + 软链至 ~/.local/bin/colab）">1. 安装 Colab CLI</button>`,
+      );
     } else {
-      colabHeaderBtn = `<button class="btn btn-sm" data-action="colab-toggle-info" title="查看 Google Colab CLI 运行时状态与重装入口">${state.colabInfoExpanded ? '收起 CLI' : 'Colab CLI 已就绪'}</button>`;
+      colabHeaderBtns.push(
+        `<button class="btn btn-sm" data-action="colab-toggle-info" title="第 1 步：查看 Google Colab CLI 运行时状态与重装入口">${state.colabInfoExpanded ? '收起 CLI' : '1. CLI 已安装'}</button>`,
+      );
     }
   }
+  if (colabAuth || colabSetup) {
+    if (colabAuthFlowActive) {
+      colabHeaderBtns.push(
+        `<button class="btn btn-sm btn-primary-soft" data-action="colab-auth-toggle" title="查看进行中的 Colab OAuth2 授权链接与授权码输入框">2. 授权中...</button>`,
+      );
+    } else if (!colabInstalled) {
+      colabHeaderBtns.push(
+        `<button class="btn btn-sm" disabled title="请先完成第 1 步：安装 Colab CLI">2. Colab 授权</button>`,
+      );
+    } else if (!colabAuthenticated) {
+      colabHeaderBtns.push(
+        `<button class="btn btn-sm btn-primary-soft" data-action="colab-auth-start" ${state.colabAuthSubmitting ? 'disabled' : ''} title="第 2 步：生成 Google OAuth2 授权链接并在面板中粘贴授权码完成登录">2. Colab 授权登录</button>`,
+      );
+    } else {
+      colabHeaderBtns.push(
+        `<button class="btn btn-sm" data-action="colab-auth-toggle" title="第 2 步：查看 Colab 授权状态、重新授权或退出登录">${state.colabAuthPanelExpanded ? '收起 Auth' : '2. 已授权'}</button>`,
+      );
+    }
+  }
+  const colabHeaderBtn = colabHeaderBtns.join('');
 
   let colabSetupPanelHtml = '';
   if (colabSetup) {
@@ -2492,7 +2556,7 @@ function renderColabTab(): string {
               <button class="btn btn-sm" data-action="colab-dismiss">关闭</button>
             </div>
           </div>
-          <div class="card-meta">已完成 <code>google-colab-cli</code> 安装。首次使用请在终端运行 <code>colab usage</code>（或 <code>colab sessions</code>）完成 Google OAuth2 登录，或使用 <code>--auth adc</code>。</div>
+          <div class="card-meta">已完成第 1 步 <code>google-colab-cli</code> 安装。接下来请点击下方「第 2 步：Colab 授权登录」获取浏览器授权链接并粘贴授权码完成登录。</div>
           ${colabSetup.colab_bin ? `<div class="card-meta">路径：<code>${esc(colabSetup.colab_bin)}</code></div>` : ''}
           ${logBlock}
         </div>
@@ -2521,9 +2585,9 @@ function renderColabTab(): string {
         <div class="card card-info">
           <div class="card-top">
             <div class="card-title-wrap">
-              <div class="card-title">Google Colab CLI 运行时</div>
+              <div class="card-title">第 1 步：Google Colab CLI 运行时</div>
               <div class="card-meta">
-                <span class="pill pill-ok">已就绪</span>
+                <span class="pill pill-ok">已安装</span>
                 ${colabSetup.colab_version ? `<span class="pill pill-muted">colab ${esc(colabSetup.colab_version)}</span>` : ''}
               </div>
             </div>
@@ -2533,7 +2597,142 @@ function renderColabTab(): string {
             </div>
           </div>
           ${colabSetup.colab_bin ? `<div class="card-meta">路径：<code>${esc(colabSetup.colab_bin)}</code></div>` : ''}
-          <div class="card-meta">首次使用可在终端执行 <code>colab usage</code> 完成 Google OAuth2 登录；重装将更新独立虚拟环境中的 <code>google-colab-cli</code>。</div>
+          <div class="card-meta">重装将更新独立虚拟环境中的 <code>google-colab-cli</code>；认证请使用「2. Colab 授权登录」。</div>
+        </div>
+      `;
+    }
+  }
+
+  let colabAuthPanelHtml = '';
+  if (colabAuth && colabInstalled) {
+    const authUrl: string = colabAuth.auth_url || '';
+    const storageLabel =
+      colabAuth.storage === 'token_file'
+        ? '本地 0600 凭据文件'
+        : colabAuth.storage === 'keyring'
+          ? '系统 Keyring'
+          : '';
+    if (colabAuthState === 'starting') {
+      colabAuthPanelHtml = `
+        <div class="card card-warn">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">第 2 步：Google Colab 授权登录</div>
+              <div class="card-meta">
+                <span class="pill pill-warn">生成链接中</span>
+                <span>${esc(colabAuth.auth_message || '正在生成 Google OAuth2 授权链接...')}</span>
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm" data-action="colab-auth-cancel">取消</button>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (colabAuthState === 'waiting_code' && authUrl) {
+      colabAuthPanelHtml = `
+        <div class="card card-info">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">第 2 步：Google Colab 授权登录</div>
+              <div class="card-meta">
+                <span class="pill pill-warn">等待浏览器授权</span>
+                <span>复制链接到浏览器授权后，将页面显示的授权码粘贴到下方</span>
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm" data-action="colab-auth-cancel" ${state.colabAuthSubmitting ? 'disabled' : ''}>取消</button>
+            </div>
+          </div>
+          <div class="colab-auth-url-wrap">
+            <div class="colab-auth-url" title="可直接全选复制或点击右侧按钮复制">${esc(authUrl)}</div>
+            <div class="card-actions">
+              <button class="btn btn-sm btn-primary-soft" data-action="colab-auth-copy-url" data-url="${esc(authUrl)}">复制链接</button>
+              <button class="btn btn-sm" data-action="open-url" data-url="${esc(authUrl)}">浏览器打开</button>
+            </div>
+          </div>
+          <div class="colab-auth-code-row">
+            <label class="input-wrap grow" title="粘贴 Google 授权页面显示的 authorization code">
+              <span class="select-label">授权码</span>
+              <input id="colab-auth-code-input" class="input-text" type="text" value="${esc(state.colabAuthCode)}" placeholder="粘贴浏览器显示的授权码 (4/0A...)" autocomplete="off" ${state.colabAuthSubmitting ? 'disabled' : ''} />
+            </label>
+            <button class="btn btn-sm btn-primary-soft" data-action="colab-auth-submit" ${state.colabAuthSubmitting ? 'disabled' : ''}>${state.colabAuthSubmitting ? '验证中...' : '提交授权码'}</button>
+          </div>
+        </div>
+      `;
+    } else if (colabAuthState === 'exchanging') {
+      colabAuthPanelHtml = `
+        <div class="card card-warn">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">第 2 步：正在验证授权码</div>
+              <div class="card-meta">
+                <span class="pill pill-warn">验证中</span>
+                <span>${esc(colabAuth.auth_message || '正在向 Google 交换 OAuth2 凭据并保存...')}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (colabAuthState === 'error') {
+      colabAuthPanelHtml = `
+        <div class="card card-err">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">第 2 步：Colab 授权失败</div>
+              <div class="card-meta">
+                <span class="pill pill-err">鉴权失败</span>
+                <span>${esc(colabAuth.auth_error || colabAuth.auth_message || '授权失败')}</span>
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm btn-primary-soft" data-action="colab-auth-start" ${state.colabAuthSubmitting ? 'disabled' : ''}>重新获取授权链接</button>
+              <button class="btn btn-sm" data-action="colab-auth-cancel">关闭</button>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (!colabAuthenticated) {
+      colabAuthPanelHtml = `
+        <div class="card card-warn">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">第 2 步：Google Colab 授权登录（未授权）</div>
+              <div class="card-meta">
+                <span class="pill pill-warn">待授权</span>
+                ${colabAuth.keyring_locked ? '<span class="pill pill-muted">系统 Keyring 已锁定 · 将自动存本地 0600 文件</span>' : ''}
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm btn-primary-soft" data-action="colab-auth-start" ${state.colabAuthSubmitting ? 'disabled' : ''}>获取授权链接</button>
+              <button class="btn btn-sm" data-action="colab-auth-refresh">检测</button>
+            </div>
+          </div>
+          <div class="card-meta">点击「获取授权链接」后会在面板内直接展示 Google 登录链接，复制到浏览器授权并粘贴授权码即可完成。</div>
+          ${colabAuth.auth_warning ? `<div class="card-meta" style="color:var(--warn-fg, #d99b26)">${esc(colabAuth.auth_warning)}</div>` : ''}
+        </div>
+      `;
+    } else if (colabAuthState === 'authenticated' || state.colabAuthPanelExpanded) {
+      colabAuthPanelHtml = `
+        <div class="card ${colabAuthState === 'authenticated' ? 'card-ok' : 'card-info'}">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">第 2 步：Google Colab 授权状态</div>
+              <div class="card-meta">
+                <span class="pill pill-ok">已授权</span>
+                ${colabAuth.account ? `<span class="pill pill-info">${esc(colabAuth.account)}</span>` : ''}
+                ${storageLabel ? `<span class="pill pill-muted">${esc(storageLabel)}</span>` : ''}
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm" data-action="colab-auth-refresh">检测</button>
+              <button class="btn btn-sm" data-action="colab-auth-start" ${state.colabAuthSubmitting ? 'disabled' : ''}>重新授权</button>
+              <button class="btn btn-sm btn-danger-soft" data-action="colab-auth-logout" ${state.colabAuthSubmitting ? 'disabled' : ''}>退出登录</button>
+            </div>
+          </div>
+          ${colabAuth.usage_summary ? `<div class="card-meta">额度状态：<code>${esc(colabAuth.usage_summary)}</code></div>` : ''}
+          ${colabAuth.auth_warning ? `<div class="card-meta">${esc(colabAuth.auth_warning)}</div>` : ''}
+          ${colabAuth.token_path ? `<div class="card-meta">凭据路径：<code>${esc(colabAuth.token_path)}</code></div>` : ''}
         </div>
       `;
     }
@@ -2672,16 +2871,19 @@ function renderColabTab(): string {
           })
           .join('')}</div>`;
 
+  const isPollerAuthError = poller.status === 'error' && poller.error_kind === 'auth';
   const pollerStatusPill =
     poller.status === 'running'
-      ? `<span class="pill pill-warn">轮询中 · 第 ${poller.attempt || 0} 次</span>`
+      ? `<span class="pill pill-warn">轮询中 · 第 ${poller.attempt || 0} 次（等待算力）</span>`
       : poller.status === 'acquired'
         ? '<span class="pill pill-ok">已申请成功</span>'
         : poller.status === 'cancelled'
           ? '<span class="pill pill-muted">已停止</span>'
-          : poller.status === 'error'
-            ? '<span class="pill pill-err">异常</span>'
-            : '<span class="pill pill-muted">空闲</span>';
+          : isPollerAuthError
+            ? '<span class="pill pill-err">鉴权失败（已停止）</span>'
+            : poller.status === 'error'
+              ? '<span class="pill pill-err">异常</span>'
+              : '<span class="pill pill-muted">空闲</span>';
 
   const gpuOptionsHtml =
     gpuCandidates.length > 0
@@ -2697,7 +2899,7 @@ function renderColabTab(): string {
 
   const pollerLogs: string[] = poller.logs || [];
   const pollerHtml = `
-    <div class="card ${isPolling ? 'card-warn' : poller.status === 'acquired' ? 'card-ok' : ''}">
+    <div class="card ${isPollerAuthError ? 'card-err' : isPolling ? 'card-warn' : poller.status === 'acquired' ? 'card-ok' : ''}">
       <div class="card-top">
         <div class="card-title-wrap">
           <div class="card-title">自动轮询申请 Colab GPU</div>
@@ -2719,11 +2921,29 @@ function renderColabTab(): string {
               <span>${esc(cliOpts.error)}</span>
               ${
                 colabSetup && !colabSetup.installed && !colabInstalling
-                  ? `<button class="btn btn-sm btn-primary-soft" data-action="colab-install">一键安装 Colab CLI</button>`
+                  ? `<button class="btn btn-sm btn-primary-soft" data-action="colab-install">1. 安装 Colab CLI</button>`
                   : ''
               }
             </div>`
           : ''
+      }
+
+      ${
+        isPollerAuthError
+          ? `<div class="banner-err banner-warn-row">
+              <span><strong>鉴权失败（非无卡可申请）：</strong>${esc(poller.last_message || 'Colab 未完成授权，请先授权登录')}</span>
+              ${
+                colabInstalled && !colabAuthFlowActive
+                  ? `<button class="btn btn-sm btn-primary-soft" data-action="colab-auth-start" ${state.colabAuthSubmitting ? 'disabled' : ''}>立即授权登录</button>`
+                  : ''
+              }
+            </div>`
+          : colabInstalled && colabAuth && !colabAuthenticated && !colabAuthFlowActive
+            ? `<div class="banner-warn banner-warn-row">
+                <span>尚未完成第 2 步 Colab 授权，建议先完成授权再申请 GPU</span>
+                <button class="btn btn-sm btn-primary-soft" data-action="colab-auth-start" ${state.colabAuthSubmitting ? 'disabled' : ''}>2. Colab 授权登录</button>
+              </div>`
+            : ''
       }
 
       <div class="colab-form-grid">
@@ -2768,9 +2988,10 @@ function renderColabTab(): string {
     <hr class="gpu-section-divider" />
     <div class="section-head">
       <span class="section-title">Colab</span>
-      ${colabHeaderBtn ? `<div class="section-actions">${colabHeaderBtn}</div>` : ''}
+      ${colabHeaderBtn ? `<div class="section-actions colab-step-actions">${colabHeaderBtn}</div>` : ''}
     </div>
     ${colabSetupPanelHtml}
+    ${colabAuthPanelHtml}
     ${keepaliveHtml}
     <div class="section-head"><span class="section-title">Colab 实例（${liveSessions.length}）</span></div>
     ${colabSummaryHtml}
@@ -2963,6 +3184,17 @@ function setupListeners(): void {
     if (target.id === 'colab-session-input') {
       state.colabSessionName = (target as HTMLInputElement).value;
       state.colabSessionDirty = true;
+    } else if (target.id === 'colab-auth-code-input') {
+      state.colabAuthCode = (target as HTMLInputElement).value;
+    }
+  });
+
+  document.getElementById('content')?.addEventListener('keydown', (ev) => {
+    const target = ev.target as HTMLElement;
+    if (target.id === 'colab-auth-code-input' && (ev as KeyboardEvent).key === 'Enter') {
+      ev.preventDefault();
+      const btn = document.querySelector<HTMLButtonElement>('[data-action="colab-auth-submit"]');
+      btn?.click();
     }
   });
 
@@ -3332,6 +3564,95 @@ function setupListeners(): void {
         await callTool('colab_setup_status', { force: true });
         showToast('已重新检测 Google Colab CLI 状态');
       } finally {
+        await pollLocal(true);
+      }
+    } else if (action === 'colab-auth-toggle') {
+      state.colabAuthPanelExpanded = !state.colabAuthPanelExpanded;
+      renderMain();
+    } else if (action === 'colab-auth-refresh') {
+      try {
+        await callTool('colab_auth_status', { force: true });
+        showToast('已重新检测 Colab 授权状态');
+      } finally {
+        await pollLocal(true);
+      }
+    } else if (action === 'colab-auth-start') {
+      if (state.colabAuthSubmitting) return;
+      state.colabAuthSubmitting = true;
+      state.colabAuthCode = '';
+      state.colabAuthPanelExpanded = true;
+      renderMain();
+      showToast('正在生成 Google OAuth2 授权链接...');
+      try {
+        const res = await callTool('colab_auth_start', {});
+        if (!res?.ok) {
+          showToast(`获取授权链接失败：${res?.error || '未知错误'}`, true);
+        } else if (res?.pending || !res?.state?.auth_url) {
+          showToast('正在生成 Google OAuth2 授权链接，请稍候...');
+        } else {
+          showToast('授权链接已生成，请复制到浏览器完成登录并粘贴授权码');
+        }
+      } catch (err: any) {
+        showToast(`获取授权链接失败：${err?.message || err}`, true);
+      } finally {
+        state.colabAuthSubmitting = false;
+        await pollLocal(true);
+      }
+    } else if (action === 'colab-auth-copy-url') {
+      const url = el.dataset.url || state.snapshot?.colab_auth?.auth_url || '';
+      const ok = await copyToClipboard(url);
+      showToast(ok ? '已复制 Google 授权链接，请粘贴到浏览器打开' : '复制失败，请手动选中链接复制', !ok);
+    } else if (action === 'colab-auth-submit') {
+      if (state.colabAuthSubmitting) return;
+      const inp = document.getElementById('colab-auth-code-input') as HTMLInputElement | null;
+      const code = (inp?.value ?? state.colabAuthCode ?? '').trim();
+      if (!code) {
+        showToast('请先粘贴浏览器返回的授权码', true);
+        inp?.focus();
+        return;
+      }
+      state.colabAuthSubmitting = true;
+      renderMain();
+      showToast('正在验证授权码并保存凭据...');
+      try {
+        const res = await callTool('colab_auth_submit', { code });
+        if (!res?.ok) {
+          showToast(`授权失败：${res?.error || '未知错误'}`, true);
+        } else if (res?.pending) {
+          showToast('仍在验证授权码，请稍候...');
+        } else {
+          state.colabAuthCode = '';
+          showToast('Colab 授权登录成功！');
+        }
+      } catch (err: any) {
+        showToast(`授权失败：${err?.message || err}`, true);
+      } finally {
+        state.colabAuthSubmitting = false;
+        await pollLocal(true);
+      }
+    } else if (action === 'colab-auth-cancel') {
+      state.colabAuthCode = '';
+      try {
+        await callTool('colab_auth_cancel', {});
+      } finally {
+        await pollLocal(true);
+      }
+    } else if (action === 'colab-auth-logout') {
+      if (state.colabAuthSubmitting) return;
+      state.colabAuthSubmitting = true;
+      renderMain();
+      try {
+        const res = await callTool('colab_auth_logout', {});
+        state.colabAuthCode = '';
+        if (res?.warning) {
+          showToast(`已清除本地凭据：${res.warning}`, false);
+        } else {
+          showToast('已清除 Colab 授权凭据');
+        }
+      } catch (err: any) {
+        showToast(`退出登录失败：${err?.message || err}`, true);
+      } finally {
+        state.colabAuthSubmitting = false;
         await pollLocal(true);
       }
     } else if (action === 'inspect-subagent' && el.dataset.id) {
