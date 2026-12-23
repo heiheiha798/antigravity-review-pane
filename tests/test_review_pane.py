@@ -6382,6 +6382,391 @@ class TestColabSetup(unittest.TestCase):
         self.assertEqual(gpus[0]["memory_used_mib"], 0)
         self.assertEqual(gpus[0]["memory_free_mib"], 81151)
 
+    def test_colab_error_classification_and_subprocess_env(self) -> None:
+        from server.colab_auth import build_colab_subprocess_env, classify_colab_error
+
+        # 1. Locked keyring + interactive OAuth prompt must classify as auth, not capacity
+        auth_res = classify_colab_error(
+            "[colab] Creating session 'colab-a100'...\nEnter the authorization code: ",
+            (
+                "Warning: Keyring 'Login' is locked; waiting on unlock prompt for 30s.\n"
+                "Warning: Could not read the OAuth token from the OS keyring (Failed to unlock the collection!).\n"
+                "\nTo authorize colab-cli, visit this URL in any browser:\n"
+                "  https://accounts.google.com/o/oauth2/auth?foo=bar\n\nAborted.\n"
+            ),
+            1,
+        )
+        self.assertEqual(auth_res["kind"], "auth")
+        self.assertEqual(auth_res["keyring_locked"], "1")
+        self.assertNotIn("Enter the authorization code", auth_res["summary"])
+
+        # 1b. Standalone keyring-locked failure without OAuth prompt or capacity signal must also classify as auth
+        kr_only_res = classify_colab_error("", "Failed to unlock the collection!\n", 1)
+        self.assertEqual(kr_only_res["kind"], "auth")
+        self.assertEqual(kr_only_res["keyring_locked"], "1")
+
+        # 2. Expired / revoked OAuth token classifies as auth
+        expired_res = classify_colab_error(
+            "",
+            "google.auth.exceptions.RefreshError: ('invalid_grant: Token has been expired or revoked.')",
+            1,
+        )
+        self.assertEqual(expired_res["kind"], "auth")
+
+        # 3. Capacity / allocation failure with keyring warning noise skips noise and classifies as capacity
+        cap_res = classify_colab_error(
+            "[colab] Creating session 'colab-a100'...\n",
+            (
+                "Warning: Keyring 'Login' is locked; waiting on unlock prompt for 30s.\n"
+                "Warning: Could not read the OAuth token from the OS keyring (Failed to unlock the collection!).\n"
+                "[colab] Allocation refused (precondition failed). Wait and retry.\n"
+            ),
+            1,
+        )
+        self.assertEqual(cap_res["kind"], "capacity")
+        self.assertIn("Allocation refused", cap_res["summary"])
+        self.assertNotIn("Keyring", cap_res["summary"])
+
+        # 4. build_colab_subprocess_env pins fail.Keyring only when valid token.json exists
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            env_empty = build_colab_subprocess_env({"PATH": "/usr/bin"}, config_dir=cfg)
+            self.assertNotIn("PYTHON_KEYRING_BACKEND", env_empty)
+
+            # Even a partial/corrupt token.json pins fail.Keyring to avoid 30s D-Bus stalls
+            (cfg / "token.json").write_text("{broken", encoding="utf-8")
+            env_corrupt = build_colab_subprocess_env({"PATH": "/usr/bin"}, config_dir=cfg)
+            self.assertEqual(env_corrupt.get("PYTHON_KEYRING_BACKEND"), "keyring.backends.fail.Keyring")
+
+            (cfg / "token.json").write_text(
+                json.dumps({"refresh_token": "1//fake-refresh", "token": "ya29.fake"}),
+                encoding="utf-8",
+            )
+            env_with_tok = build_colab_subprocess_env({"PATH": "/usr/bin"}, config_dir=cfg)
+            self.assertEqual(env_with_tok.get("PYTHON_KEYRING_BACKEND"), "keyring.backends.fail.Keyring")
+
+    def test_colab_poller_fails_fast_on_auth_error_vs_retries_on_capacity(self) -> None:
+        from unittest import mock
+        from server import colab_info
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_auth_colab = root / "colab-auth-fail"
+            fake_auth_colab.write_text(
+                "#!/usr/bin/env bash\n"
+                "if [ \"${1:-}\" = \"new\" ] && [ \"${2:-}\" = \"--help\" ]; then\n"
+                "  echo '--gpu <str> Supported: T4, A100.'\n"
+                "  exit 0\n"
+                "fi\n"
+                "echo \"[colab] Creating session 'colab-a100'...\"\n"
+                "echo \"Warning: Keyring 'Login' is locked; waiting on unlock prompt for 30s.\" >&2\n"
+                "echo \"To authorize colab-cli, visit this URL in any browser:\" >&2\n"
+                "printf 'Enter the authorization code: '\n"
+                "echo \"Aborted.\" >&2\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_auth_colab, 0o755)
+
+            poller = colab_info.ColabPollerManager()
+            with mock.patch.object(
+                colab_info,
+                "get_colab_cli_options",
+                return_value={
+                    "available": True,
+                    "colab_bin": str(fake_auth_colab),
+                    "gpu_candidates": ["T4", "A100"],
+                    "gpu_sm_map": {"T4": "sm75", "A100": "sm80"},
+                    "tpu_candidates": [],
+                    "supports_high_mem": False,
+                    "error": "",
+                },
+            ), mock.patch.object(colab_info.COLAB_AUTH_MANAGER, "mark_auth_error") as mock_mark:
+                res = poller.start(gpu="A100", session_name="colab-a100", interval_sec=60.0)
+                self.assertTrue(res["ok"])
+                deadline = time.monotonic() + 5.0
+                snap = poller.get_state()
+                while time.monotonic() < deadline and snap["status"] == "running":
+                    time.sleep(0.05)
+                    snap = poller.get_state()
+                self.assertEqual(snap["status"], "error", snap)
+                self.assertEqual(snap["error_kind"], "auth", snap)
+                self.assertEqual(snap["attempt"], 1, snap)
+                self.assertEqual(snap["next_attempt_at"], 0.0, snap)
+                mock_mark.assert_called_once()
+
+                poller.clear_auth_error()
+                cleared = poller.get_state()
+                self.assertEqual(cleared["status"], "idle")
+                self.assertEqual(cleared["error_kind"], "")
+
+            # Capacity failure must stay running and schedule retry instead of failing fast
+            fake_cap_colab = root / "colab-cap-fail"
+            fake_cap_colab.write_text(
+                "#!/usr/bin/env bash\n"
+                "echo '[colab] Allocation refused (precondition failed). Wait and retry.' >&2\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cap_colab, 0o755)
+
+            poller2 = colab_info.ColabPollerManager()
+            with mock.patch.object(
+                colab_info,
+                "get_colab_cli_options",
+                return_value={
+                    "available": True,
+                    "colab_bin": str(fake_cap_colab),
+                    "gpu_candidates": ["A100"],
+                    "gpu_sm_map": {"A100": "sm80"},
+                    "tpu_candidates": [],
+                    "supports_high_mem": False,
+                    "error": "",
+                },
+            ):
+                res2 = poller2.start(gpu="A100", session_name="colab-a100", interval_sec=60.0)
+                self.assertTrue(res2["ok"])
+                deadline = time.monotonic() + 5.0
+                snap2 = poller2.get_state()
+                while time.monotonic() < deadline and snap2["next_attempt_at"] == 0.0:
+                    time.sleep(0.05)
+                    snap2 = poller2.get_state()
+                try:
+                    self.assertEqual(snap2["status"], "running", snap2)
+                    self.assertEqual(snap2["error_kind"], "capacity", snap2)
+                    self.assertGreater(snap2["next_attempt_at"], time.time())
+                    self.assertIn("Allocation refused", snap2["last_message"])
+                finally:
+                    poller2.stop()
+
+    def test_colab_auth_manager_interactive_flow_and_http_endpoints(self) -> None:
+        import sys
+        import urllib.request
+        from server.colab_auth import ColabAuthManager
+        from server.sidecar_http import create_sidecar_server
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime_dir = root / "colab-runtime"
+            cfg_dir = root / "cfg"
+            fake_home = root / "home"
+            fake_home.mkdir(parents=True, exist_ok=True)
+            bin_dir = runtime_dir / "bin"
+            venv_bin = runtime_dir / "venv" / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            venv_bin.mkdir(parents=True, exist_ok=True)
+
+            fake_py = venv_bin / "python"
+            fake_py.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "code_arg = sys.argv[-1]\n"
+                "if 'keyring_has_token' in code_arg:\n"
+                "    print(json.dumps({'keyring_locked': True, 'keyring_has_token': False, 'error': ''}))\n"
+                "    sys.exit(0)\n"
+                "url = 'https://accounts.google.com/o/oauth2/auth?client_id=test&state=xyz'\n"
+                "print(json.dumps({'event': 'auth_url', 'url': url}), flush=True)\n"
+                "code = (sys.stdin.readline() or '').strip()\n"
+                "if not code:\n"
+                "    print(json.dumps({'event': 'cancelled'}), flush=True)\n"
+                "    sys.exit(0)\n"
+                "if code != '4/0A-valid-code':\n"
+                "    print(json.dumps({'event': 'error', 'error': 'invalid_grant'}), flush=True)\n"
+                "    sys.exit(1)\n"
+                "tok_path = Path(os.environ['COLAB_TOKEN_PATH'])\n"
+                "tok_path.parent.mkdir(parents=True, exist_ok=True)\n"
+                "tok_path.write_text(json.dumps({'refresh_token': '1//ok', 'token': 'ya29.ok', 'account': 'dev@example.com'}))\n"
+                "print(json.dumps({'event': 'ok', 'storage': 'token_file', 'token_path': str(tok_path), 'keyring_locked': True, 'account': 'dev@example.com', 'warning': 'keyring locked fallback'}), flush=True)\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_py, 0o755)
+
+            fake_colab = bin_dir / "colab"
+            fake_colab.write_text(
+                f"#!{fake_py}\n"
+                "print('Compute units: 100.0')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_colab, 0o755)
+
+            auth_mgr = ColabAuthManager(runtime_dir=runtime_dir, config_dir=cfg_dir, home_dir=fake_home)
+            httpd = create_sidecar_server(port=0, colab_auth_manager=auth_mgr)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                # 1. Initial status: installed, unauthenticated, keyring locked
+                with opener.open(f"http://127.0.0.1:{port}/api/colab/auth/status?force=1", timeout=5) as resp:
+                    st0 = json.loads(resp.read().decode("utf-8"))["state"]
+                self.assertTrue(st0["installed"])
+                self.assertFalse(st0["authenticated"])
+                self.assertTrue(st0["keyring_locked"])
+
+                # 2. Start auth: returns auth_url directly in pane state
+                req_start = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/colab/auth/start",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req_start, timeout=5) as resp:
+                    start_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(start_body["ok"], start_body)
+                self.assertEqual(start_body["state"]["auth_state"], "waiting_code")
+                self.assertTrue(start_body["state"]["auth_url"].startswith("https://accounts.google.com/"))
+
+                # 3. Submit code: persists token_file and marks authenticated
+                req_sub = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/colab/auth/submit",
+                    data=json.dumps({"code": "4/0A-valid-code"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req_sub, timeout=8) as resp:
+                    sub_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(sub_body["ok"], sub_body)
+                self.assertTrue(sub_body["state"]["authenticated"])
+                self.assertEqual(sub_body["state"]["storage"], "token_file")
+                self.assertEqual(sub_body["state"]["account"], "dev@example.com")
+                self.assertTrue((cfg_dir / "token.json").is_file())
+
+                # 4. Logout clears token_file, resets authenticated=False, and warns when keyring is locked
+                req_out = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/colab/auth/logout",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req_out, timeout=5) as resp:
+                    out_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(out_body["ok"], out_body)
+                self.assertFalse(out_body["state"]["authenticated"])
+                self.assertFalse((cfg_dir / "token.json").exists())
+                self.assertTrue(bool(out_body.get("warning")))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_colab_auth_manager_timeout_and_slow_exchange_pending(self) -> None:
+        import sys
+        from server.colab_auth import ColabAuthManager
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime_dir = root / "colab-runtime"
+            cfg_dir = root / "cfg"
+            fake_home = root / "home"
+            fake_home.mkdir(parents=True, exist_ok=True)
+            bin_dir = runtime_dir / "bin"
+            venv_bin = runtime_dir / "venv" / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            venv_bin.mkdir(parents=True, exist_ok=True)
+
+            # Slow helper that emits URL, then sleeps on code submission before completing
+            fake_py = venv_bin / "python"
+            fake_py.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys, time\n"
+                "if 'keyring_has_token' in sys.argv[-1]:\n"
+                "    print(json.dumps({'keyring_locked': False, 'keyring_has_token': False, 'error': ''}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'event': 'auth_url', 'url': 'https://accounts.google.com/o/oauth2/auth?slow=1'}), flush=True)\n"
+                "code = (sys.stdin.readline() or '').strip()\n"
+                "time.sleep(5.0)\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_py, 0o755)
+            fake_colab = bin_dir / "colab"
+            fake_colab.write_text(f"#!{fake_py}\n", encoding="utf-8")
+            os.chmod(fake_colab, 0o755)
+
+            # 1. Slow exchange must return pending=True (not premature success), then timeout kills helper
+            mgr = ColabAuthManager(
+                runtime_dir=runtime_dir,
+                config_dir=cfg_dir,
+                home_dir=fake_home,
+                auth_timeout_sec=1.0,
+                exchange_wait_sec=0.25,
+            )
+            res_start = mgr.start_auth()
+            self.assertTrue(res_start["ok"], res_start)
+            self.assertEqual(res_start["state"]["auth_state"], "waiting_code")
+
+            res_sub = mgr.submit_code("4/0A-slow")
+            self.assertTrue(res_sub["ok"], res_sub)
+            self.assertTrue(res_sub.get("pending"), res_sub)
+            self.assertEqual(res_sub["state"]["auth_state"], "exchanging")
+
+            # Wait for auth_timeout_sec (1.0s) to terminate the hung process and mark error
+            deadline = time.monotonic() + 3.0
+            st = mgr.get_state(force=False)
+            while time.monotonic() < deadline and st["auth_state"] != "error":
+                time.sleep(0.05)
+                st = mgr.get_state(force=False)
+            self.assertEqual(st["auth_state"], "error", st)
+            self.assertIn("超时", st["auth_error"])
+
+            # 2. Stale/invalid submit_code when no flow is waiting must return immediately (no lock deadlock!)
+            t0 = time.monotonic()
+            stale = mgr.submit_code("4/0A-stale")
+            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertFalse(stale["ok"])
+            self.assertIn("state", stale)
+
+    def test_colab_poller_restart_isolates_per_run_stop_event(self) -> None:
+        from unittest import mock
+        from server import colab_info
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Slow script that sleeps briefly then exits with capacity error
+            slow_colab = root / "colab-slow"
+            slow_colab.write_text(
+                "#!/usr/bin/env bash\n"
+                "sleep 0.4\n"
+                "echo '[colab] Allocation refused (precondition failed).' >&2\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            os.chmod(slow_colab, 0o755)
+
+            poller = colab_info.ColabPollerManager()
+            with mock.patch.object(
+                colab_info,
+                "get_colab_cli_options",
+                return_value={
+                    "available": True,
+                    "colab_bin": str(slow_colab),
+                    "gpu_candidates": ["A100", "L4"],
+                    "gpu_sm_map": {"A100": "sm80", "L4": "sm89"},
+                    "tpu_candidates": [],
+                    "supports_high_mem": False,
+                    "error": "",
+                },
+            ):
+                r1 = poller.start(gpu="A100", session_name="run1", interval_sec=60.0)
+                self.assertTrue(r1["ok"])
+                time.sleep(0.1)
+                old_stop = poller._stop_event
+                poller.stop()
+                self.assertTrue(old_stop.is_set())
+
+                r2 = poller.start(gpu="L4", session_name="run2", interval_sec=60.0)
+                self.assertTrue(r2["ok"])
+                self.assertIsNot(poller._stop_event, old_stop)
+                self.assertTrue(old_stop.is_set())
+                self.assertFalse(poller._stop_event.is_set())
+                try:
+                    time.sleep(0.6)
+                    snap = poller.get_state()
+                    self.assertEqual(snap["gpu"], "L4")
+                    self.assertEqual(snap["session_name"], "run2")
+                    self.assertEqual(snap["status"], "running")
+                finally:
+                    poller.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

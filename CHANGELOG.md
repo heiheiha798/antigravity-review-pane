@@ -3,6 +3,29 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.14] - 2026-12-23
+
+### New Features
+- **Two-Step Colab Setup & Interactive In-Pane OAuth2 Auth (`server/colab_auth.py`, `server/engine.py`, `server/sidecar_http.py`, `ui/`)**:
+  - Split Colab onboarding into two explicit steps with dedicated header buttons and cards: **1. 安装 Colab CLI** and **2. Colab 授权登录** (`GET /api/colab/auth/status`, `POST /api/colab/auth/{start,submit,cancel,logout}`).
+  - Rendered the Google OAuth2 authorization URL directly inside the Review Pane with one-click copy (`复制链接`), browser open (`浏览器打开`), and an inline authorization code submission box (`提交授权码`) plus logout/re-auth controls.
+  - Added headless/SSH Linux Keyring fallback: when GNOME Keyring `Login` collection is locked (`Failed to unlock the collection!`), automatically persists the OAuth2 token atomically with `0600` permissions to `~/.config/colab-cli/token.json` and injects `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring` on subsequent `colab` invocations to avoid 30s D-Bus unlock stalls.
+- **Distinct Auth Failure vs GPU Capacity Shortage Reporting (`server/colab_info.py`, `ui/`)**:
+  - Added `classify_colab_error()` and `error_kind` (`auth` vs `capacity`) to `ColabPollerManager`: auth/keyring failures now fail fast (`status="error"`, red `鉴权失败（已停止）` pill + direct `立即授权登录` button) instead of retrying every 60s with a truncated `Enter the authorization code:` line.
+  - Filtered noisy OS keyring warnings when extracting real GPU allocation/capacity failure summaries.
+
+### Major Infrastructure Changes
+- **Non-Interactive Colab Subprocess Hardening (`server/colab_info.py`, `server/colab_auth.py`, `tests/test_review_pane.py`)**:
+  - Passed `stdin=subprocess.DEVNULL` and unified `build_colab_subprocess_env()` across `colab new`, `colab usage`, `colab stop`, and `ColabKeepaliveManager` pings.
+  - Added non-blocking cached auth/keyring probe (`secretstorage` `is_locked()` pre-check) wired into `ENGINE` snapshots and fingerprint invalidation.
+  - Added unit tests covering auth vs capacity error classification, `PYTHON_KEYRING_BACKEND` fallback env injection, poller fail-fast vs capacity retry, and interactive OAuth2 HTTP endpoints.
+
+### Verification
+- Verified `cd ui && npm run build`, `PYTHONPATH=. pytest -q tests/` (`97 passed`), live `ColabAuthManager` OAuth2 URL generation against local `google-colab-cli 0.8.1`, independent read-only review `VERDICT: SIGN-OFF`, and `scripts/create_release.py --tag v0.1.14 --check-versions --render-only`.
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.13] - 2026-12-22
 
 ### New Features
