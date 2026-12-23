@@ -3,6 +3,24 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.16] - 2026-12-23
+
+### New Features
+- **Top-Bar Refresh Button (`↻`) Dedicated to Review Pane Self-Update (`server/self_update.py`, `server/engine.py`, `ui/`)**:
+  - Decoupled the top-bar `↻` button completely from the active workspace's GitHub PR/Issue refresh: clicking `↻` now directly checks and fast-forwards Review Pane itself against `origin` (`plugin_apply_update` with `sync_origin=True`), refreshes the `latest_release.txt` cache, restarts the sidecar, and reloads the UI into the new version (or reports the current version/commit when already up to date).
+  - Supported fast-forwarding both new Release tags and untagged commits on `origin/<branch>` (while safely refusing dirty working trees and preserving local-ahead commits).
+
+### Major Infrastructure Changes
+- **Instant Sidecar Respawn Detection (`server/sidecar_http.py`, `ui/src/app.ts`, `tests/test_self_update.py`)**:
+  - Exposed `pid` in `/healthz` and `previous_pid` in `plugin_apply_update` responses so the UI reloads immediately after same-version commit updates instead of waiting for a fallback timeout.
+  - Added unit tests covering `sync_origin=True` fast-forward of untagged commits, `already_latest` idempotency, and local-ahead protection.
+
+### Verification
+- Verified `cd ui && npm run build`, `python3 -m unittest discover -s tests -v`, independent read-only `dsh` review `VERDICT: SIGN-OFF`, and `scripts/create_release.py --tag v0.1.16 --check-versions --render-only`.
+
+### Breaking / Compatibility Notes
+- Workspace PR/Issue manual refresh remains available inside the **PR 与 Issue** tab (`refresh-gh`); the top-bar `↻` button now updates Review Pane itself only.
+
 ## [0.1.15] - 2026-12-23
 
 ### New Features

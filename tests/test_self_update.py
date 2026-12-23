@@ -158,6 +158,76 @@ class TestSelfUpdate(unittest.TestCase):
             self.assertEqual(len(restarted), 1)
             self.assertFalse(mgr.get_state()["update_available"])
 
+    def test_sync_origin_pulls_untagged_main_commits_and_reports_already_latest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            origin = base / "origin.git"
+            seed = base / "seed"
+            local_clone = base / "local"
+            data_dir = base / "data"
+
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(origin), str(seed)], check=True, capture_output=True)
+            _git(seed, "config", "user.name", "Test")
+            _git(seed, "config", "user.email", "test@example.com")
+            _git(seed, "checkout", "-b", "main")
+            (seed / "plugin.json").write_text(
+                json.dumps({"version": "0.1.15", "repository": "https://github.com/org/repo"}),
+                encoding="utf-8",
+            )
+            _git(seed, "add", "plugin.json")
+            _git(seed, "commit", "-m", "v0.1.15")
+            _git(seed, "tag", "-a", "v0.1.15", "-m", "v0.1.15")
+            _git(seed, "push", "-u", "origin", "main", "--tags")
+            subprocess.run(["git", "-C", str(origin), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+
+            subprocess.run(["git", "clone", str(origin), str(local_clone)], check=True, capture_output=True)
+
+            # Push an untagged commit to origin/main (same version string, newer commit)
+            (seed / "README.md").write_text("updated\n", encoding="utf-8")
+            _git(seed, "add", "README.md")
+            _git(seed, "commit", "-m", "style: follow-up polish")
+            _git(seed, "push", "origin", "main")
+
+            restarted: list[bool] = []
+            mgr = SelfUpdateManager(
+                local_clone,
+                data_dir,
+                fetcher=lambda _slug: ("v0.1.15", "https://github.com/org/repo/releases/tag/v0.1.15", ""),
+                restart_fn=lambda: restarted.append(True),
+            )
+
+            # 1. sync_origin=True fast-forwards even when version tag hasn't changed
+            res = mgr.apply_update(sync_origin=True)
+            self.assertTrue(res["ok"], res)
+            self.assertFalse(res.get("already_latest"))
+            self.assertTrue(res["restarting"])
+            self.assertEqual(res["current_version"], "0.1.15")
+            self.assertNotEqual(res["previous_commit"], res["current_commit"])
+            self.assertGreater(int(res.get("previous_pid") or 0), 0)
+            self.assertEqual(len(restarted), 1)
+            self.assertTrue((local_clone / "README.md").is_file())
+
+            # 2. Second sync_origin=True reports already_latest without restarting
+            res2 = mgr.apply_update(sync_origin=True)
+            self.assertTrue(res2["ok"], res2)
+            self.assertTrue(res2["already_latest"])
+            self.assertFalse(res2["restarting"])
+            self.assertEqual(len(restarted), 1)
+
+            # 3. Local ahead commit does not fail or discard unpushed work
+            _git(local_clone, "config", "user.name", "Test")
+            _git(local_clone, "config", "user.email", "test@example.com")
+            (local_clone / "local_only.txt").write_text("wip\n", encoding="utf-8")
+            _git(local_clone, "add", "local_only.txt")
+            _git(local_clone, "commit", "-m", "local ahead")
+            res3 = mgr.apply_update(sync_origin=True)
+            self.assertTrue(res3["ok"], res3)
+            self.assertTrue(res3["already_latest"])
+            self.assertTrue(res3.get("local_ahead"))
+            self.assertFalse(res3["restarting"])
+            self.assertEqual(len(restarted), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

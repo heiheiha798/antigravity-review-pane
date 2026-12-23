@@ -289,8 +289,21 @@ class SelfUpdateManager:
             "error": last_error if update_available else "",
         }
 
-    def apply_update(self, on_change: Callable[[], None] | None = None) -> dict[str, Any]:
-        """Fast-forward plugin git checkout to the latest remote release tag and restart Sidecar."""
+    def _refresh_release_meta_locked(self, tag: str, url: str) -> None:
+        if tag:
+            self._latest_tag = tag
+            self._release_url = url
+            self._checked_at = time.time()
+            self._last_error = ""
+            self._write_cache_locked()
+
+    def apply_update(
+        self,
+        on_change: Callable[[], None] | None = None,
+        *,
+        sync_origin: bool = False,
+    ) -> dict[str, Any]:
+        """Fast-forward plugin git checkout to the latest remote release tag (or origin branch) and restart Sidecar."""
         with self._lock:
             if self._updating:
                 return {"ok": False, "error": "正在更新中，请稍候"}
@@ -304,24 +317,145 @@ class SelfUpdateManager:
             if not (self.root_dir / ".git").exists():
                 return {"ok": False, "error": "当前插件目录非 Git 仓库，请手动拉取更新"}
 
+            slug = _detect_repo_slug(self.root_dir)
+            prev_version = _read_local_version(self.root_dir)
+            rc_head, prev_head = _run_git(self.root_dir, ["rev-parse", "HEAD"], timeout=5.0)
+            prev_head = prev_head.strip() if rc_head == 0 else ""
+            rc_short, prev_short = _run_git(self.root_dir, ["rev-parse", "--short", "HEAD"], timeout=5.0)
+            prev_short = prev_short.strip() if rc_short == 0 else ""
+
             rc_st, st_out = _run_git(self.root_dir, ["status", "--porcelain"], timeout=10.0)
             if rc_st != 0:
                 return {"ok": False, "error": f"检查仓库状态失败：{st_out}"}
             if st_out.strip():
+                if sync_origin:
+                    fetched_tag, fetched_url, _ = self._fetcher(slug)
+                    if fetched_tag:
+                        with self._lock:
+                            self._refresh_release_meta_locked(fetched_tag, fetched_url)
                 return {"ok": False, "error": "插件目录存在未提交的本地修改，已取消自动更新以免覆盖代码"}
 
-            prev_version = _read_local_version(self.root_dir)
+            if sync_origin:
+                rc_fetch, fetch_out = _run_git(self.root_dir, ["fetch", "--tags", "origin"], timeout=45.0)
+                if rc_fetch != 0:
+                    return {"ok": False, "error": f"拉取远端 origin 失败：{fetch_out[:240]}"}
+
+                fetched_tag, fetched_url, _ = self._fetcher(slug)
+                with self._lock:
+                    if fetched_tag:
+                        self._refresh_release_meta_locked(fetched_tag, fetched_url)
+                    else:
+                        self._checked_at = time.time()
+                        self._write_cache_locked()
+                    latest_tag = self._latest_tag
+
+                rc_br, branch_out = _run_git(self.root_dir, ["symbolic-ref", "--short", "HEAD"], timeout=5.0)
+                branch = branch_out.strip() if rc_br == 0 else ""
+                local_ahead = False
+
+                if branch:
+                    rc_up, up_out = _run_git(
+                        self.root_dir,
+                        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+                        timeout=5.0,
+                    )
+                    upstream = up_out.strip() if rc_up == 0 and up_out.strip() else f"refs/remotes/origin/{branch}"
+                    rc_up_sha, up_sha = _run_git(self.root_dir, ["rev-parse", "--verify", upstream], timeout=5.0)
+                    if rc_up_sha != 0:
+                        upstream = "refs/remotes/origin/main"
+                        rc_up_sha, up_sha = _run_git(self.root_dir, ["rev-parse", "--verify", upstream], timeout=5.0)
+                    if rc_up_sha != 0:
+                        return {"ok": False, "error": f"未找到远端分支 {upstream}"}
+                    up_sha = up_sha.strip()
+
+                    if up_sha != prev_head:
+                        rc_anc, _ = _run_git(self.root_dir, ["merge-base", "--is-ancestor", "HEAD", up_sha], timeout=5.0)
+                        if rc_anc == 0:
+                            rc_ff, ff_out = _run_git(self.root_dir, ["merge", "--ff-only", up_sha], timeout=30.0)
+                            if rc_ff != 0:
+                                return {
+                                    "ok": False,
+                                    "error": f"无法快进分支 {branch} 至 {upstream}：{ff_out[:200]}",
+                                }
+                        else:
+                            rc_ahead, _ = _run_git(
+                                self.root_dir, ["merge-base", "--is-ancestor", up_sha, "HEAD"], timeout=5.0
+                            )
+                            if rc_ahead == 0:
+                                local_ahead = True
+                            else:
+                                return {
+                                    "ok": False,
+                                    "error": f"无法快进分支 {branch} 至 {upstream}（存在本地分叉提交）",
+                                }
+                else:
+                    # Detached HEAD: prefer latest newer release tag, otherwise fast-forward to origin/main
+                    target_ref = ""
+                    if latest_tag and is_newer_version(latest_tag, prev_version):
+                        rc_tv, _ = _run_git(
+                            self.root_dir, ["rev-parse", "--verify", f"refs/tags/{latest_tag}"], timeout=5.0
+                        )
+                        if rc_tv == 0:
+                            target_ref = f"refs/tags/{latest_tag}"
+                    if not target_ref:
+                        rc_om, om_sha = _run_git(
+                            self.root_dir, ["rev-parse", "--verify", "refs/remotes/origin/main"], timeout=5.0
+                        )
+                        if rc_om == 0 and om_sha.strip() != prev_head:
+                            rc_anc, _ = _run_git(
+                                self.root_dir,
+                                ["merge-base", "--is-ancestor", "HEAD", om_sha.strip()],
+                                timeout=5.0,
+                            )
+                            if rc_anc == 0:
+                                target_ref = om_sha.strip()
+                    if target_ref:
+                        rc_co, co_out = _run_git(self.root_dir, ["checkout", "--detach", target_ref], timeout=30.0)
+                        if rc_co != 0:
+                            return {"ok": False, "error": f"切换到 {target_ref} 失败：{co_out[:200]}"}
+
+                rc_nh, new_head = _run_git(self.root_dir, ["rev-parse", "HEAD"], timeout=5.0)
+                new_head = new_head.strip() if rc_nh == 0 else prev_head
+                rc_ns, new_short = _run_git(self.root_dir, ["rev-parse", "--short", "HEAD"], timeout=5.0)
+                new_short = new_short.strip() if rc_ns == 0 else prev_short
+                new_version = _read_local_version(self.root_dir)
+
+                if new_head == prev_head:
+                    if on_change:
+                        on_change()
+                    return {
+                        "ok": True,
+                        "already_latest": True,
+                        "local_ahead": local_ahead,
+                        "current_version": new_version,
+                        "current_commit": new_short,
+                        "latest_tag": latest_tag,
+                        "restarting": False,
+                    }
+
+                updated_to = f"v{new_version}" if new_version != prev_version else f"v{new_version} ({new_short})"
+                if on_change:
+                    on_change()
+                self._restart_fn()
+                return {
+                    "ok": True,
+                    "already_latest": False,
+                    "previous_version": prev_version,
+                    "current_version": new_version,
+                    "previous_commit": prev_short,
+                    "current_commit": new_short,
+                    "updated_to": updated_to,
+                    "previous_pid": os.getpid(),
+                    "restarting": True,
+                }
+
             target_tag = cached_tag
             if not target_tag or not is_newer_version(target_tag, prev_version):
-                slug = _detect_repo_slug(self.root_dir)
                 fetched_tag, fetched_url, err = self._fetcher(slug)
                 if fetched_tag:
                     target_tag = fetched_tag
                     with self._lock:
-                        self._latest_tag = fetched_tag
-                        self._release_url = fetched_url
-                        self._checked_at = time.time()
-                        self._write_cache_locked()
+                        self._refresh_release_meta_locked(fetched_tag, fetched_url)
                 elif not target_tag:
                     return {"ok": False, "error": err or "未能获取最新 Release 版本"}
 
@@ -330,6 +464,7 @@ class SelfUpdateManager:
                     "ok": True,
                     "already_latest": True,
                     "current_version": prev_version,
+                    "current_commit": prev_short,
                     "latest_tag": target_tag,
                     "restarting": False,
                 }
@@ -357,6 +492,8 @@ class SelfUpdateManager:
                     return {"ok": False, "error": f"切换到 {target_tag} 失败：{co_out[:200]}"}
 
             new_version = _read_local_version(self.root_dir)
+            rc_ns, new_short = _run_git(self.root_dir, ["rev-parse", "--short", "HEAD"], timeout=5.0)
+            new_short = new_short.strip() if rc_ns == 0 else prev_short
             with self._lock:
                 self._checked_at = time.time()
                 self._last_error = ""
@@ -370,6 +507,9 @@ class SelfUpdateManager:
                 "previous_version": prev_version,
                 "updated_to": target_tag,
                 "current_version": new_version,
+                "previous_commit": prev_short,
+                "current_commit": new_short,
+                "previous_pid": os.getpid(),
                 "restarting": True,
             }
         finally:

@@ -730,16 +730,25 @@ function renderHeaderStatus(): void {
   }
 
   const btnUpdate = document.getElementById('btn-update') as HTMLButtonElement | null;
+  const btnRefresh = document.getElementById('btn-refresh') as HTMLButtonElement | null;
   const upd = snap.plugin_update;
+  const updateBusy = state.pluginUpdating || Boolean(upd?.updating);
   if (btnUpdate) {
     const showUpdate = Boolean(upd?.update_available && upd?.latest_tag);
     btnUpdate.classList.toggle('hidden', !showUpdate);
     if (showUpdate) {
-      const busy = state.pluginUpdating || Boolean(upd.updating);
-      btnUpdate.disabled = busy;
-      btnUpdate.textContent = busy ? '更新中...' : `↑ ${upd.latest_tag}`;
+      btnUpdate.disabled = updateBusy;
+      btnUpdate.textContent = updateBusy ? '更新中...' : `↑ ${upd.latest_tag}`;
       btnUpdate.title = `发现新版本 ${upd.latest_tag}（当前 v${upd.current_version || '?'}），点击一键更新并重启面板`;
     }
+  }
+  if (btnRefresh) {
+    btnRefresh.disabled = updateBusy;
+    btnRefresh.textContent = updateBusy ? '…' : '↻';
+    const curVer = upd?.current_version ? `（当前 v${upd.current_version}）` : '';
+    btnRefresh.title = updateBusy
+      ? '正在检查并更新审阅面板...'
+      : `检查并更新审阅面板本身到最新 origin${curVer}（与工作区无关）`;
   }
 
   const btnPause = document.getElementById('btn-pause');
@@ -3077,15 +3086,15 @@ function setupListeners(): void {
     await pollLocal(true);
   });
 
-  document.getElementById('btn-update')?.addEventListener('click', async () => {
+  const runPluginUpdate = async (syncOrigin: boolean): Promise<void> => {
     if (state.pluginUpdating) return;
     const upd = state.snapshot?.plugin_update;
     const targetTag = upd?.latest_tag || '';
     state.pluginUpdating = true;
     renderHeaderStatus();
-    showToast(`正在更新插件至 ${targetTag || '最新版本'}...`);
+    showToast(syncOrigin ? '正在检查并更新审阅面板本身（origin）...' : `正在更新插件至 ${targetTag || '最新版本'}...`);
     try {
-      const res = await callTool('plugin_apply_update', {});
+      const res = await callTool('plugin_apply_update', { sync_origin: syncOrigin });
       if (!res?.ok) {
         state.pluginUpdating = false;
         renderHeaderStatus();
@@ -3095,20 +3104,30 @@ function setupListeners(): void {
       if (res.already_latest) {
         state.pluginUpdating = false;
         renderHeaderStatus();
-        showToast('当前已是最新 Release 版本');
+        const verStr = res.current_version ? `v${res.current_version}` : '';
+        const shaStr = res.current_commit ? ` · ${res.current_commit}` : '';
+        const suffix = verStr || shaStr ? `（${verStr}${shaStr}）` : '';
+        showToast(
+          res.local_ahead
+            ? `审阅面板本地分支领先于 origin${suffix}`
+            : `审阅面板已是最新版本${suffix}`,
+        );
         await pollLocal(true);
         return;
       }
-      showToast(`已更新至 ${res.updated_to || targetTag}，正在重启面板...`);
+      showToast(`审阅面板已更新至 ${res.updated_to || targetTag}，正在重启面板...`);
       // Wait for the sidecar to exit and respawn, then reload to the new UI/backend
       const deadline = Date.now() + 18000;
       const prevVer = res.previous_version || '';
+      const prevPid = Number(res.previous_pid || 0);
       window.setTimeout(async function waitRespawn() {
         try {
           const r = await fetch('/healthz', { cache: 'no-store' });
           if (r.ok) {
             const h = await r.json().catch(() => null);
-            if (h?.ok && (!prevVer || h.version !== prevVer || Date.now() > deadline - 14000)) {
+            const pidChanged = Boolean(prevPid && h?.pid && Number(h.pid) !== prevPid);
+            const verChanged = Boolean(prevVer && h?.version && h.version !== prevVer);
+            if (h?.ok && (pidChanged || verChanged || Date.now() > deadline - 14000)) {
               window.location.reload();
               return;
             }
@@ -3127,6 +3146,10 @@ function setupListeners(): void {
       renderHeaderStatus();
       showToast(`更新失败：${err?.message || err}`, true);
     }
+  };
+
+  document.getElementById('btn-update')?.addEventListener('click', () => {
+    void runPluginUpdate(false);
   });
 
   document.getElementById('btn-pause')?.addEventListener('click', () => {
@@ -3135,9 +3158,7 @@ function setupListeners(): void {
   });
 
   document.getElementById('btn-refresh')?.addEventListener('click', () => {
-    void pollLocal(true);
-    void loadGitHub(true);
-    showToast('正在刷新本地与 GitHub 数据...');
+    void runPluginUpdate(true);
   });
 
   document.getElementById('btn-toggle-steps')?.addEventListener('click', () => {

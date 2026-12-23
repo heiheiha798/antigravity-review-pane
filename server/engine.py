@@ -988,7 +988,10 @@ def _action_colab_auth_logout(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _action_plugin_apply_update(args: dict[str, Any]) -> dict[str, Any]:
-    return SELF_UPDATE_MANAGER.apply_update(on_change=ENGINE.trigger_refresh)
+    return SELF_UPDATE_MANAGER.apply_update(
+        on_change=ENGINE.trigger_refresh,
+        sync_origin=bool(args.get("sync_origin", False)),
+    )
 
 
 ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
