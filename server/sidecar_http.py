@@ -262,7 +262,7 @@ def create_sidecar_server(
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path == "/healthz":
-                self._send_json(200, {"ok": True, "version": __version__})
+                self._send_json(200, {"ok": True, "version": __version__, "pid": os.getpid()})
                 return
             if parsed.path == "/preload.js":
                 self._send_bytes(200, "application/javascript; charset=utf-8", _get_preload_bytes())
