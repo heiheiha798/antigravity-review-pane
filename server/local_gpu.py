@@ -554,6 +554,93 @@ def _pid_is_alive_non_zombie(pid: int) -> bool:
     return True
 
 
+def _read_pid_ppid_state(pid: int) -> tuple[int, str] | None:
+    """Return (ppid, state_char) from /proc/<pid>/stat, or None if unavailable."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rparen = stat_text.rfind(")")
+        if rparen < 0:
+            return None
+        fields = stat_text[rparen + 1 :].split()
+        if len(fields) < 2:
+            return None
+        return int(fields[1]), fields[0]
+    except (OSError, ValueError):
+        return None
+
+
+def _ancestor_pids(pid: int) -> set[int]:
+    """Return PID and all of its Linux ancestors up to PID 1 (protected from self-kill)."""
+    ancestors: set[int] = {0, 1}
+    cur = pid
+    for _ in range(64):
+        if not isinstance(cur, int) or cur <= 1 or cur in ancestors:
+            break
+        ancestors.add(cur)
+        info = _read_pid_ppid_state(cur)
+        if info is None:
+            break
+        cur = info[0]
+    return ancestors
+
+
+def _collect_owned_descendants(
+    root_pids: list[int],
+    *,
+    our_uid: int,
+    protected: set[int],
+    pid_uid_fn: Callable[[int], int | None],
+) -> list[int]:
+    """Return valid same-UID root PIDs followed by all of their live same-UID descendants."""
+    valid_roots: list[int] = []
+    seen: set[int] = set()
+    for rp in root_pids:
+        if not isinstance(rp, int) or rp <= 1 or rp in protected or rp in seen:
+            continue
+        if pid_uid_fn(rp) != our_uid:
+            continue
+        seen.add(rp)
+        valid_roots.append(rp)
+    if not valid_roots:
+        return []
+
+    children_by_ppid: dict[int, list[int]] = {}
+    proc_root = Path("/proc")
+    try:
+        for entry in proc_root.iterdir():
+            name = entry.name
+            if not name.isdigit():
+                continue
+            cpid = int(name)
+            if cpid <= 1 or cpid in protected:
+                continue
+            info = _read_pid_ppid_state(cpid)
+            if info is None:
+                continue
+            ppid, st = info
+            if st == "Z":
+                continue
+            children_by_ppid.setdefault(ppid, []).append(cpid)
+    except OSError:
+        return valid_roots
+
+    ordered: list[int] = list(valid_roots)
+    queue: list[int] = list(valid_roots)
+    while queue:
+        cur = queue.pop(0)
+        for child in children_by_ppid.get(cur, ()):
+            if child in seen or child in protected:
+                continue
+            if pid_uid_fn(child) != our_uid:
+                continue
+            seen.add(child)
+            ordered.append(child)
+            queue.append(child)
+    return ordered
+
+
 def _pid_uid(pid: int) -> int | None:
     """Return the real Linux UID for PID from /proc/<pid>/status, or None if unavailable."""
     if not isinstance(pid, int) or pid <= 0:
@@ -978,11 +1065,18 @@ class LocalGPUManager:
                     if remaining <= 0:
                         changed = True
                         continue
+                    raw_p_owner = v.get("owner_pid")
+                    p_owner = (
+                        int(raw_p_owner)
+                        if isinstance(raw_p_owner, int) and not isinstance(raw_p_owner, bool) and raw_p_owner > 1
+                        else None
+                    )
                     loaded_pending[str(idx)] = {
                         "gpu_index": idx,
                         "uuid": str(v.get("uuid") or ""),
                         "hold_mib": max(64, _safe_int(v.get("hold_mib"), self.default_hold_mib)),
                         "lease_id": str(v.get("lease_id") or ""),
+                        "owner_pid": p_owner,
                         "label": str(v.get("label") or ""),
                         "created_at": str(v.get("created_at") or _utc_now_iso()),
                         "deadline_at": str(
@@ -1038,11 +1132,18 @@ class LocalGPUManager:
             tmp = self._registry_path.with_name(f".{self._registry_path.name}.{os.getpid()}.tmp")
             pending_to_save: dict[str, dict[str, Any]] = {}
             for k, v in self._pending_reholds.items():
+                raw_p_owner = v.get("owner_pid")
+                p_owner = (
+                    int(raw_p_owner)
+                    if isinstance(raw_p_owner, int) and not isinstance(raw_p_owner, bool) and raw_p_owner > 1
+                    else None
+                )
                 pending_to_save[k] = {
                     "gpu_index": int(v["gpu_index"]),
                     "uuid": str(v.get("uuid") or ""),
                     "hold_mib": max(64, _safe_int(v.get("hold_mib"), self.default_hold_mib)),
                     "lease_id": str(v.get("lease_id") or ""),
+                    "owner_pid": p_owner,
                     "label": str(v.get("label") or ""),
                     "created_at": str(v.get("created_at") or _utc_now_iso()),
                     "deadline_at": str(v.get("deadline_at") or ""),
@@ -1722,6 +1823,166 @@ class LocalGPUManager:
                 return
             time.sleep(0.05)
 
+    def _get_managed_holder_pids_locked(self) -> set[int]:
+        pids: set[int] = set()
+        for entry in self._holders.values():
+            p = entry.get("pid")
+            if isinstance(p, int) and p > 1:
+                pids.add(p)
+        for proc in self._standby_procs.values():
+            p = getattr(proc, "pid", None)
+            if isinstance(p, int) and p > 1:
+                pids.add(p)
+        for lease in self._leases.values():
+            p = lease.get("handoff_sentinel_pid")
+            if isinstance(p, int) and p > 1:
+                pids.add(p)
+        for p in self._procs.keys():
+            if isinstance(p, int) and p > 1:
+                pids.add(p)
+        return pids
+
+    def _signal_pid(self, pid: int, sig: int) -> bool:
+        try:
+            os.kill(pid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return False
+
+    def _collect_gpu_owned_app_pids(
+        self,
+        gpu_index: int,
+        gpu_uuid: str = "",
+        *,
+        exclude_pids: set[int] | None = None,
+    ) -> list[int]:
+        excluded = exclude_pids or set()
+        our_uid = self._get_our_uid()
+        ok, raw_gpus, raw_apps, _err = self._get_raw_smi(force=True)
+        if not ok:
+            return []
+        uuid_key = gpu_uuid
+        if not uuid_key:
+            target = next((g for g in raw_gpus if int(g.get("index", -1)) == gpu_index), None)
+            uuid_key = str(target.get("uuid") or "") if target else ""
+        if not uuid_key:
+            return []
+        out: list[int] = []
+        seen: set[int] = set()
+        for app in raw_apps:
+            if app.get("gpu_uuid") != uuid_key:
+                continue
+            pid = _safe_int(app.get("pid"), 0)
+            if pid <= 1 or pid in excluded or pid in seen:
+                continue
+            if self._get_pid_uid(pid) != our_uid:
+                continue
+            seen.add(pid)
+            out.append(pid)
+        return out
+
+    def _kill_owned_gpu_processes(
+        self,
+        *,
+        gpu_index: int,
+        gpu_uuid: str = "",
+        owner_pids: list[int] | None = None,
+        exclude_pids: set[int] | None = None,
+        term_wait_sec: float = 1.5,
+        kill_wait_sec: float = 0.5,
+    ) -> list[int]:
+        """Safely terminate (SIGTERM -> SIGKILL) same-UID job/app processes on a released GPU.
+
+        Never signals PIDs belonging to other users, PID <= 1, the sidecar or any of its
+        ancestors, or hold/sentinel/standby workers belonging to other GPUs.
+        """
+        our_uid = self._get_our_uid()
+        base_protected = _ancestor_pids(os.getpid()) | set(exclude_pids or ())
+
+        def _current_protected() -> set[int]:
+            with self._lock:
+                live_managed = self._get_managed_holder_pids_locked()
+            return base_protected | live_managed
+
+        initial_protected = _current_protected()
+        roots = [
+            int(p)
+            for p in (owner_pids or [])
+            if isinstance(p, int) and p > 1 and p not in initial_protected and self._get_pid_uid(p) == our_uid
+        ]
+
+        def _gather_targets() -> list[int]:
+            protected = _current_protected()
+            ordered: list[int] = []
+            seen: set[int] = set()
+            for p in _collect_owned_descendants(
+                roots, our_uid=our_uid, protected=protected, pid_uid_fn=self._get_pid_uid
+            ):
+                if p not in seen and p not in protected:
+                    seen.add(p)
+                    ordered.append(p)
+            app_pids = self._collect_gpu_owned_app_pids(gpu_index, gpu_uuid, exclude_pids=protected)
+            if app_pids:
+                for p in _collect_owned_descendants(
+                    app_pids, our_uid=our_uid, protected=protected, pid_uid_fn=self._get_pid_uid
+                ):
+                    if p not in seen and p not in protected:
+                        seen.add(p)
+                        ordered.append(p)
+            return ordered
+
+        targets = _gather_targets()
+        if not targets:
+            return []
+
+        signaled: set[int] = set()
+        protected_now = _current_protected()
+        for pid in targets:
+            if pid in protected_now or self._get_pid_uid(pid) != our_uid:
+                continue
+            if not self._is_owner_pid_alive(pid):
+                continue
+            if self._signal_pid(pid, signal.SIGTERM):
+                signaled.add(pid)
+
+        if signaled and term_wait_sec > 0:
+            deadline = time.monotonic() + term_wait_sec
+            while time.monotonic() < deadline:
+                if not any(self._is_owner_pid_alive(p) for p in signaled):
+                    break
+                time.sleep(0.05)
+
+        # Re-scan once to catch survivors and any children spawned during SIGTERM, then SIGKILL.
+        late_targets = _gather_targets()
+        protected_now = _current_protected()
+        survivors: list[int] = []
+        seen_surv: set[int] = set()
+        for pid in [*targets, *late_targets]:
+            if pid in seen_surv or pid in protected_now:
+                continue
+            seen_surv.add(pid)
+            if self._get_pid_uid(pid) != our_uid:
+                continue
+            if self._is_owner_pid_alive(pid):
+                survivors.append(pid)
+
+        killed_hard: set[int] = set()
+        for pid in survivors:
+            if self._signal_pid(pid, signal.SIGKILL):
+                signaled.add(pid)
+                killed_hard.add(pid)
+
+        if killed_hard and kill_wait_sec > 0:
+            deadline = time.monotonic() + kill_wait_sec
+            while time.monotonic() < deadline:
+                if not any(self._is_owner_pid_alive(p) for p in killed_hard):
+                    break
+                time.sleep(0.05)
+
+        return sorted(signaled)
+
     def _find_lease_by_gpu_locked(self, gpu_index: int) -> tuple[str | None, dict[str, Any] | None]:
         for lid, lease in self._leases.items():
             if int(lease.get("gpu_index", -1)) == gpu_index:
@@ -2152,15 +2413,23 @@ class LocalGPUManager:
         self,
         gpu_index: int,
         force: bool = False,
+        kill_processes: bool = False,
         on_change: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         idx = int(gpu_index)
         cancelled_pending = False
         draining_result: dict[str, Any] | None = None
+        kill_uuid = ""
+        kill_owner_pids: list[int] = []
+        exclude_pids: set[int] = set()
+        had_managed_entry = False
+        pid: int | None = None
+        effective_force = bool(force or kill_processes)
+
         with self._lock:
             self._prune_dead_holders_locked()
             lid_lease, lease = self._find_lease_by_gpu_locked(idx)
-            if lease is not None and lid_lease is not None and not force:
+            if lease is not None and lid_lease is not None and not effective_force:
                 # Graceful drain: keep the lease active for NUMA/UI tracking until the
                 # running job exits, but stop any re-hold or sentinel VRAM placeholder.
                 lease["rehold_on_release"] = False
@@ -2185,57 +2454,83 @@ class LocalGPUManager:
                     "gpu_index": idx,
                     "draining": True,
                     "lease_id": lid_lease,
+                    "killed_pids": [],
                     "state": state,
                 }
             else:
                 entry = self._holders.pop(str(idx), None)
-                pid = None
-                if entry is None:
-                    if lease is not None and lid_lease is not None:
-                        # force=True: immediate drop of the active lease.
-                        self._leases.pop(lid_lease, None)
-                        sentinel_pid = lease.get("handoff_sentinel_pid")
-                        if isinstance(sentinel_pid, int) and sentinel_pid > 0:
-                            self._terminate_holder(sentinel_pid)
-                        self._terminate_standby_holder_locked(idx)
-                        if not self._leases and not self._pending_reholds:
-                            self._watchdog_wake.set()
-                    else:
-                        pending_entry = self._pending_reholds.pop(str(idx), None)
-                        if pending_entry is not None:
-                            cancelled_pending = True
-                            if not self._leases and not self._pending_reholds:
-                                self._watchdog_wake.set()
-                        else:
-                            return {
-                                "ok": False,
-                                "error": f"GPU {idx} is not held",
-                                "state": self.get_state(force=True),
-                            }
-                else:
+                if entry is not None:
+                    had_managed_entry = True
+                    kill_uuid = str(entry.get("uuid") or "")
                     pid = entry.get("pid")
                     if isinstance(pid, int) and pid > 0:
                         self._terminate_holder(pid)
-                    if lease is not None and lid_lease is not None:
-                        # Force path when a stale holder and active lease coexist.
-                        self._leases.pop(lid_lease, None)
-                        sentinel_pid = lease.get("handoff_sentinel_pid")
-                        if isinstance(sentinel_pid, int) and sentinel_pid > 0:
-                            self._terminate_holder(sentinel_pid)
-                self._terminate_standby_holder_locked(idx)
-                self._save_registry()
-                self.invalidate_cache()
-                state = self.get_state(force=True)
-                self._notify_availability_locked()
+                if lease is not None and lid_lease is not None:
+                    had_managed_entry = True
+                    kill_uuid = kill_uuid or str(lease.get("uuid") or "")
+                    owner_pid = lease.get("owner_pid")
+                    if isinstance(owner_pid, int) and owner_pid > 1:
+                        kill_owner_pids.append(owner_pid)
+                    self._leases.pop(lid_lease, None)
+                    sentinel_pid = lease.get("handoff_sentinel_pid")
+                    if isinstance(sentinel_pid, int) and sentinel_pid > 0:
+                        self._terminate_holder(sentinel_pid)
+                pending_entry = self._pending_reholds.pop(str(idx), None)
+                if pending_entry is not None:
+                    had_managed_entry = True
+                    cancelled_pending = True
+                    kill_uuid = kill_uuid or str(pending_entry.get("uuid") or "")
+                    p_owner = pending_entry.get("owner_pid")
+                    if isinstance(p_owner, int) and p_owner > 1:
+                        kill_owner_pids.append(p_owner)
+
+                if had_managed_entry:
+                    self._terminate_standby_holder_locked(idx)
+                    if not self._leases and not self._pending_reholds:
+                        self._watchdog_wake.set()
+                    self._save_registry()
+                    self.invalidate_cache()
+                elif not kill_processes:
+                    return {
+                        "ok": False,
+                        "error": f"GPU {idx} is not held",
+                        "state": self.get_state(force=True),
+                    }
+                exclude_pids = self._get_managed_holder_pids_locked()
+
+        if draining_result is not None:
+            if on_change:
+                on_change()
+            return draining_result
+
+        killed_pids: list[int] = []
+        if kill_processes:
+            killed_pids = self._kill_owned_gpu_processes(
+                gpu_index=idx,
+                gpu_uuid=kill_uuid,
+                owner_pids=kill_owner_pids,
+                exclude_pids=exclude_pids,
+            )
+            if not had_managed_entry and not killed_pids:
+                return {
+                    "ok": False,
+                    "error": f"GPU {idx} is not held",
+                    "killed_pids": [],
+                    "state": self.get_state(force=True),
+                }
+
+        with self._lock:
+            self.invalidate_cache()
+            state = self.get_state(force=True)
+            self._notify_availability_locked()
 
         if on_change:
             on_change()
-        if draining_result is not None:
-            return draining_result
         return {
             "ok": True,
             "gpu_index": idx,
             "released_pid": pid,
+            "killed_pids": killed_pids,
             "cancelled_pending_rehold": cancelled_pending,
             "draining": False,
             "state": state,
@@ -2245,8 +2540,11 @@ class LocalGPUManager:
         self,
         *,
         include_leases: bool = False,
+        kill_processes: bool = False,
         on_change: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
+        kill_targets: list[tuple[int, str, list[int]]] = []
+        exclude_pids: set[int] = set()
         with self._lock:
             self._prune_dead_holders_locked()
             keys_to_release = list(self._holders.keys())
@@ -2256,21 +2554,41 @@ class LocalGPUManager:
                 entry = self._holders.pop(k, None)
                 if entry is None:
                     continue
-                released.append(int(entry.get("gpu_index", _safe_int(k, 0))))
+                gidx = int(entry.get("gpu_index", _safe_int(k, 0)))
+                released.append(gidx)
+                kill_targets.append((gidx, str(entry.get("uuid") or ""), []))
                 pid = entry.get("pid")
                 if isinstance(pid, int) and pid > 0:
                     pids.append(pid)
 
             if self._pending_reholds:
                 for p in self._pending_reholds.values():
-                    released.append(int(p["gpu_index"]))
+                    gidx = int(p["gpu_index"])
+                    released.append(gidx)
+                    p_owner = p.get("owner_pid")
+                    kill_targets.append(
+                        (
+                            gidx,
+                            str(p.get("uuid") or ""),
+                            [p_owner] if isinstance(p_owner, int) and p_owner > 1 else [],
+                        )
+                    )
                 self._pending_reholds.clear()
                 if not self._leases:
                     self._watchdog_wake.set()
 
             if include_leases and self._leases:
                 for lease in self._leases.values():
-                    released.append(int(lease["gpu_index"]))
+                    gidx = int(lease["gpu_index"])
+                    released.append(gidx)
+                    l_owner = lease.get("owner_pid")
+                    kill_targets.append(
+                        (
+                            gidx,
+                            str(lease.get("uuid") or ""),
+                            [l_owner] if isinstance(l_owner, int) and l_owner > 1 else [],
+                        )
+                    )
                     sentinel_pid = lease.get("handoff_sentinel_pid")
                     if isinstance(sentinel_pid, int) and sentinel_pid > 0:
                         pids.append(sentinel_pid)
@@ -2296,6 +2614,22 @@ class LocalGPUManager:
 
             self._save_registry()
             self.invalidate_cache()
+            exclude_pids = self._get_managed_holder_pids_locked()
+
+        killed_pids: set[int] = set()
+        if kill_processes and kill_targets:
+            for gidx, guuid, gowners in kill_targets:
+                killed_pids.update(
+                    self._kill_owned_gpu_processes(
+                        gpu_index=gidx,
+                        gpu_uuid=guuid,
+                        owner_pids=gowners,
+                        exclude_pids=exclude_pids,
+                    )
+                )
+
+        with self._lock:
+            self.invalidate_cache()
             state = self.get_state(force=True)
             self._notify_availability_locked()
 
@@ -2304,6 +2638,7 @@ class LocalGPUManager:
         return {
             "ok": True,
             "released": sorted(set(released)),
+            "killed_pids": sorted(killed_pids),
             "state": state,
         }
 
@@ -2817,6 +3152,7 @@ class LocalGPUManager:
         lease_id: str,
         *,
         auto_reaped: bool = False,
+        kill_processes: bool = False,
         on_change: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         lid = (lease_id or "").strip()
@@ -2842,6 +3178,12 @@ class LocalGPUManager:
             rehold = bool(entry.get("rehold_on_release", False)) and (was_held or claim_idle)
             hold_mib = max(64, _safe_int(entry.get("hold_mib"), self.default_hold_mib))
             label = str(entry.get("label") or "")
+            owner_pid_raw = entry.get("owner_pid")
+            owner_pid = (
+                int(owner_pid_raw)
+                if isinstance(owner_pid_raw, int) and owner_pid_raw > 1
+                else None
+            )
             sentinel_pid_raw = entry.get("handoff_sentinel_pid")
             sentinel_pid = (
                 int(sentinel_pid_raw)
@@ -2853,6 +3195,18 @@ class LocalGPUManager:
             self.invalidate_cache()
             if not self._leases and not self._pending_reholds:
                 self._watchdog_wake.set()
+            exclude_pids = self._get_managed_holder_pids_locked()
+            if sentinel_pid is not None:
+                exclude_pids.add(sentinel_pid)
+
+        killed_pids: list[int] = []
+        if kill_processes and not auto_reaped:
+            killed_pids = self._kill_owned_gpu_processes(
+                gpu_index=idx,
+                gpu_uuid=gpu_uuid,
+                owner_pids=[owner_pid] if owner_pid is not None else [],
+                exclude_pids=exclude_pids,
+            )
 
         reheld = False
         pending_rehold = False
@@ -2942,6 +3296,7 @@ class LocalGPUManager:
                 "uuid": uuid_val,
                 "hold_mib": hold_mib,
                 "lease_id": lid,
+                "owner_pid": owner_pid,
                 "label": label,
                 "created_at": _utc_now_iso(),
                 "deadline_at": datetime.fromtimestamp(
@@ -3108,6 +3463,7 @@ class LocalGPUManager:
             "lease_id": lid,
             "was_held": was_held,
             "auto_reaped": bool(auto_reaped),
+            "killed_pids": killed_pids,
             "reheld": reheld,
             "pending_rehold": pending_rehold,
             "rehold_error": rehold_error,

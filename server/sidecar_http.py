@@ -469,9 +469,11 @@ def create_sidecar_server(
                         self._send_json(400, {"ok": False, "error": f"Invalid gpu_index: {raw_idx!r}"})
                         return
                     force_release = bool(data.get("force", False))
+                    kill_processes = bool(data.get("kill_processes", False))
                     result = local_gpu.release_gpu(
                         gpu_index=gpu_index,
                         force=force_release,
+                        kill_processes=kill_processes,
                         on_change=ENGINE.trigger_refresh,
                     )
                     self._send_json(200, result)
@@ -480,8 +482,10 @@ def create_sidecar_server(
 
                 if parsed.path == "/api/gpu/local/release_all":
                     include_leases = bool(data.get("include_leases", False))
+                    kill_processes = bool(data.get("kill_processes", False))
                     result = local_gpu.release_all(
                         include_leases=include_leases,
+                        kill_processes=kill_processes,
                         on_change=ENGINE.trigger_refresh,
                     )
                     self._send_json(200, result)
@@ -584,9 +588,11 @@ def create_sidecar_server(
                         self._send_json(400, {"ok": False, "error": "Missing lease_id"})
                         return
                     auto_reaped = bool(data.get("auto_reaped", False))
+                    kill_processes = bool(data.get("kill_processes", False))
                     result = local_gpu.release_lease(
                         lease_id=lease_id,
                         auto_reaped=auto_reaped,
+                        kill_processes=kill_processes,
                         on_change=ENGINE.trigger_refresh,
                     )
                     self._send_json(200, result)

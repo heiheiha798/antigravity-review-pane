@@ -5895,6 +5895,338 @@ sys.exit(rc)
             t2 = json.loads(trace2.read_text(encoding="utf-8"))
             self.assertEqual(t2["history"], [])
 
+    def test_release_gpu_and_lease_kill_owned_process_tree_and_respects_uid_isolation(self) -> None:
+        import signal
+        import sys
+        import urllib.request
+        from server.local_gpu import LocalGPUManager, _pid_is_alive_non_zombie
+        from server.sidecar_http import create_sidecar_server
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # 1. Real parent + child subprocess tree killed by release_gpu(kill_processes=True)
+            child_pid_file = td_path / "child.pid"
+            parent = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import pathlib, subprocess, sys, time\n"
+                        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(c.pid))\n"
+                        "time.sleep(60)\n"
+                    ),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            child_pid = 0
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not child_pid_file.is_file():
+                    time.sleep(0.02)
+                child_pid = int(child_pid_file.read_text().strip())
+                self.assertTrue(_pid_is_alive_non_zombie(parent.pid))
+                self.assertTrue(_pid_is_alive_non_zombie(child_pid))
+
+                def _smi_for_gpu6():
+                    apps = []
+                    if _pid_is_alive_non_zombie(child_pid):
+                        apps.append({"gpu_uuid": "GPU-6", "pid": child_pid, "used_memory_mib": 12000})
+                    mem_used = 12000 if apps else 0
+                    return (
+                        True,
+                        [
+                            {
+                                "index": 6,
+                                "uuid": "GPU-6",
+                                "name": "NVIDIA RTX 4090",
+                                "memory_used_mib": mem_used,
+                                "memory_free_mib": 24564 - mem_used,
+                                "memory_total_mib": 24564,
+                                "utilization_gpu": 90 if apps else 0,
+                                "pci_bus_id": "0000:8b:00.0",
+                                "numa_node": 1,
+                            }
+                        ],
+                        apps,
+                        "",
+                    )
+
+                mgr = LocalGPUManager(
+                    registry_path=td_path / "reg1.json",
+                    enable_watchdog=False,
+                )
+                mgr._get_raw_smi = lambda force=False: _smi_for_gpu6()  # type: ignore[method-assign]
+                mgr._leases["lease-gpu6"] = {
+                    "lease_id": "lease-gpu6",
+                    "gpu_index": 6,
+                    "uuid": "GPU-6",
+                    "was_held": True,
+                    "claim_idle": False,
+                    "hold_mib": 10000,
+                    "rehold_on_release": True,
+                    "owner_pid": parent.pid,
+                    "label": "test-job-gpu6",
+                    "worktree": "",
+                    "acquired_at": "2026-12-23T08:00:00Z",
+                    "started_at": "2026-12-23T08:00:00Z",
+                }
+
+                # Default kill_processes=False enters graceful draining without killing parent/child
+                drain = mgr.release_gpu(6, force=False, kill_processes=False)
+                self.assertTrue(drain["ok"], drain)
+                self.assertTrue(drain["draining"])
+                self.assertEqual(drain["killed_pids"], [])
+                self.assertTrue(_pid_is_alive_non_zombie(parent.pid))
+                self.assertTrue(_pid_is_alive_non_zombie(child_pid))
+
+                # Explicit kill_processes=True terminates BOTH parent and child and drops lease
+                killed = mgr.release_gpu(6, force=True, kill_processes=True)
+                self.assertTrue(killed["ok"], killed)
+                self.assertFalse(killed["draining"])
+                self.assertIn(parent.pid, killed["killed_pids"])
+                self.assertIn(child_pid, killed["killed_pids"])
+                parent.wait(timeout=3.0)
+                self.assertFalse(_pid_is_alive_non_zombie(parent.pid))
+                self.assertFalse(_pid_is_alive_non_zombie(child_pid))
+                self.assertEqual(mgr._leases, {})
+            finally:
+                for p in (parent.pid, child_pid):
+                    if p and p > 1:
+                        try:
+                            os.kill(p, signal.SIGKILL)
+                        except OSError:
+                            pass
+                try:
+                    parent.wait(timeout=2.0)
+                except Exception:
+                    pass
+
+            # 2. Strict UID / ancestor / other-holder isolation + release_lease(kill_processes=True) re-hold
+            signaled: list[tuple[int, int]] = []
+            alive_set = {77001, 77002, 77003, 77004}
+            my_uid = os.getuid()
+            uid_map = {
+                77001: my_uid,   # owned lease owner_pid -> MUST be killed
+                77002: my_uid,   # owned GPU compute app -> MUST be killed
+                77003: my_uid + 999,  # foreign user's GPU app -> MUST NEVER be signaled
+                77004: my_uid,   # other GPU's hold-worker -> MUST NEVER be signaled
+                os.getpid(): my_uid,  # sidecar self -> MUST NEVER be signaled
+            }
+
+            def _mock_smi():
+                gpu6_apps = []
+                if 77002 in alive_set:
+                    gpu6_apps.append({"gpu_uuid": "GPU-6", "pid": 77002, "used_memory_mib": 12000})
+                if 77003 in alive_set:
+                    gpu6_apps.append({"gpu_uuid": "GPU-6", "pid": 77003, "used_memory_mib": 100})
+                # Also simulate our own sidecar pid erroneously appearing; must be ignored
+                gpu6_apps.append({"gpu_uuid": "GPU-6", "pid": os.getpid(), "used_memory_mib": 0})
+                used6 = sum(a["used_memory_mib"] for a in gpu6_apps)
+                return (
+                    True,
+                    [
+                        {
+                            "index": 1,
+                            "uuid": "GPU-1",
+                            "name": "NVIDIA RTX 4090",
+                            "memory_used_mib": 20000,
+                            "memory_free_mib": 4564,
+                            "memory_total_mib": 24564,
+                            "utilization_gpu": 0,
+                            "pci_bus_id": "0000:01:00.0",
+                            "numa_node": 0,
+                        },
+                        {
+                            "index": 6,
+                            "uuid": "GPU-6",
+                            "name": "NVIDIA RTX 4090",
+                            "memory_used_mib": used6,
+                            "memory_free_mib": 24564 - used6,
+                            "memory_total_mib": 24564,
+                            "utilization_gpu": 0,
+                            "pci_bus_id": "0000:8b:00.0",
+                            "numa_node": 1,
+                        },
+                    ],
+                    [{"gpu_uuid": "GPU-1", "pid": 77004, "used_memory_mib": 20000}, *gpu6_apps],
+                    "",
+                )
+
+            mgr2 = LocalGPUManager(
+                registry_path=td_path / "reg2.json",
+                enable_watchdog=False,
+                inline_rehold_wait_sec=0.1,
+            )
+            mgr2._get_raw_smi = lambda force=False: _mock_smi()  # type: ignore[method-assign]
+            mgr2._holders["1"] = {"gpu_index": 1, "pid": 77004, "uuid": "GPU-1", "mib": 20000, "started_at": "2026-12-23T08:00:00Z"}
+            mgr2._leases["lease-iso"] = {
+                "lease_id": "lease-iso",
+                "gpu_index": 6,
+                "uuid": "GPU-6",
+                "was_held": True,
+                "claim_idle": False,
+                "hold_mib": 10000,
+                "rehold_on_release": True,
+                "owner_pid": 77001,
+                "label": "iso-job",
+                "worktree": "",
+                "acquired_at": "2026-12-23T08:00:00Z",
+                "started_at": "2026-12-23T08:00:00Z",
+            }
+            mgr2._get_pid_uid = lambda p: uid_map.get(p)  # type: ignore[method-assign]
+            mgr2._is_owner_pid_alive = lambda p: p in alive_set  # type: ignore[method-assign]
+            mgr2._is_holder_alive = lambda p: p == 77004  # type: ignore[method-assign]
+
+            def _fake_sig(p: int, sig: int) -> bool:
+                signaled.append((p, sig))
+                alive_set.discard(p)
+                return True
+
+            mgr2._signal_pid = _fake_sig  # type: ignore[method-assign]
+            mgr2._spawn_or_promote_holder = lambda idx, mib: (88006, mib)  # type: ignore[method-assign]
+
+            httpd = create_sidecar_server(port=0, gpu_manager=mgr2)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/gpu/local/release_lease",
+                    data=json.dumps({"lease_id": "lease-iso", "kill_processes": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req, timeout=5) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body["ok"], body)
+                self.assertEqual(sorted(body["killed_pids"]), [77001, 77002])
+                signaled_pids = {p for p, _ in signaled}
+                self.assertEqual(signaled_pids, {77001, 77002})
+                # Foreign UID 77003, other GPU holder 77004, and self PID must NEVER be signaled
+                self.assertNotIn(77003, signaled_pids)
+                self.assertNotIn(77004, signaled_pids)
+                self.assertNotIn(os.getpid(), signaled_pids)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+            # 3. Clean release_lease(kill_processes=True) kills only same-UID job and immediately re-holds!
+            alive3 = {78001, 78002}
+            sig3: list[tuple[int, int]] = []
+
+            def _mock_smi3():
+                apps = [{"gpu_uuid": "GPU-6", "pid": 78002, "used_memory_mib": 14000}] if 78002 in alive3 else []
+                used = 14000 if apps else 0
+                return (
+                    True,
+                    [
+                        {
+                            "index": 6,
+                            "uuid": "GPU-6",
+                            "name": "NVIDIA RTX 4090",
+                            "memory_used_mib": used,
+                            "memory_free_mib": 24564 - used,
+                            "memory_total_mib": 24564,
+                            "utilization_gpu": 0,
+                            "pci_bus_id": "0000:8b:00.0",
+                            "numa_node": 1,
+                        }
+                    ],
+                    apps,
+                    "",
+                )
+
+            reg3 = td_path / "reg3.json"
+            mgr3 = LocalGPUManager(registry_path=reg3, enable_watchdog=False, inline_rehold_wait_sec=0.1)
+            mgr3._get_raw_smi = lambda force=False: _mock_smi3()  # type: ignore[method-assign]
+            mgr3._get_pid_uid = lambda p: my_uid if p in (78001, 78002) else None  # type: ignore[method-assign]
+            mgr3._is_owner_pid_alive = lambda p: p in alive3  # type: ignore[method-assign]
+            mgr3._is_holder_alive = lambda p: p == 88006  # type: ignore[method-assign]
+
+            def _fake_sig3(p: int, sig: int) -> bool:
+                sig3.append((p, sig))
+                alive3.discard(p)
+                return True
+
+            mgr3._signal_pid = _fake_sig3  # type: ignore[method-assign]
+            mgr3._spawn_or_promote_holder = lambda idx, mib: (88006, mib)  # type: ignore[method-assign]
+            mgr3._leases["lease-rehold"] = {
+                "lease_id": "lease-rehold",
+                "gpu_index": 6,
+                "uuid": "GPU-6",
+                "was_held": True,
+                "claim_idle": False,
+                "hold_mib": 10000,
+                "rehold_on_release": True,
+                "owner_pid": 78001,
+                "label": "job-rehold",
+                "worktree": "",
+                "acquired_at": "2026-12-23T08:00:00Z",
+                "started_at": "2026-12-23T08:00:00Z",
+            }
+            res_rehold = mgr3.release_lease("lease-rehold", kill_processes=True)
+            self.assertTrue(res_rehold["ok"], res_rehold)
+            self.assertEqual(sorted(res_rehold["killed_pids"]), [78001, 78002])
+            self.assertTrue(res_rehold["reheld"], res_rehold)
+            self.assertIn("6", mgr3._holders)
+
+            # 4. Registry round-trip persists pending_rehold.owner_pid and release_all(kill_processes=True) kills it
+            mgr3._holders.clear()
+            mgr3._pending_reholds["6"] = {
+                "gpu_index": 6,
+                "uuid": "GPU-6",
+                "hold_mib": 10000,
+                "lease_id": "lease-pend",
+                "owner_pid": 79001,
+                "label": "pending-job",
+                "created_at": "2026-12-23T08:00:00Z",
+                "deadline_at": "2026-12-23T09:00:00Z",
+                "deadline_epoch": time.time() + 120.0,
+                "deadline_monotonic": time.monotonic() + 120.0,
+                "reason": "draining_same_uid",
+            }
+            mgr3._save_registry()
+
+            alive4 = {79001}
+            sig4: list[tuple[int, int]] = []
+            mgr4 = LocalGPUManager(registry_path=reg3, enable_watchdog=False)
+            self.assertEqual(mgr4._pending_reholds["6"]["owner_pid"], 79001)
+            mgr4._get_raw_smi = lambda force=False: (
+                True,
+                [
+                    {
+                        "index": 6,
+                        "uuid": "GPU-6",
+                        "name": "NVIDIA RTX 4090",
+                        "memory_used_mib": 0,
+                        "memory_free_mib": 24564,
+                        "memory_total_mib": 24564,
+                        "utilization_gpu": 0,
+                        "pci_bus_id": "0000:8b:00.0",
+                        "numa_node": 1,
+                    }
+                ],
+                [],
+                "",
+            )  # type: ignore[method-assign]
+            mgr4._get_pid_uid = lambda p: my_uid if p == 79001 else None  # type: ignore[method-assign]
+            mgr4._is_owner_pid_alive = lambda p: p in alive4  # type: ignore[method-assign]
+
+            def _fake_sig4(p: int, sig: int) -> bool:
+                sig4.append((p, sig))
+                alive4.discard(p)
+                return True
+
+            mgr4._signal_pid = _fake_sig4  # type: ignore[method-assign]
+            res_all = mgr4.release_all(kill_processes=True)
+            self.assertTrue(res_all["ok"], res_all)
+            self.assertEqual(res_all["released"], [6])
+            self.assertEqual(res_all["killed_pids"], [79001])
+            self.assertEqual(mgr4._pending_reholds, {})
+
 
 class TestDshSetupAndMCP(unittest.TestCase):
     def test_semver_and_generic_cordis_patch_idempotent_preserves_custom_provider(self):

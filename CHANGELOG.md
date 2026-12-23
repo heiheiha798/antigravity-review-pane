@@ -3,6 +3,26 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.17] - 2026-12-23
+
+### New Features
+- **Kill Same-UID GPU Processes on Manual Release (`server/local_gpu.py`, `server/engine.py`, `server/sidecar_http.py`, `ui/`)**:
+  - Added opt-in `kill_processes=True` support to `release_gpu`, `release_lease`, and `release_all` (defaulting to `False` for CLI `--run` / watchdog backwards compatibility) and wired Review Pane UI buttons (`释放`, `归还占位`, `释放全部`) to pass `kill_processes: true`.
+  - Added a direct `释放` button alongside `归还占位` on active `leased` GPU cards (both Attention and GPU tabs) so users can either terminate the job and return the GPU to the held pool (`归还占位`) or terminate the job and release the GPU back to idle (`释放`).
+  - Reported the count of terminated processes in UI toasts and `killed_pids` in API responses.
+
+### Major Infrastructure Changes
+- **Safe Multi-User Process-Tree Termination (`server/local_gpu.py`, `tests/test_review_pane.py`)**:
+  - Implemented `_kill_owned_gpu_processes` with strict multi-user and self-protection guards: only signals live non-zombie PIDs belonging to `os.getuid()`, excludes `os.getpid()` and all ancestor PIDs plus hold/sentinel/standby workers of other GPUs, walks `/proc/<pid>/stat` descendants of leased `owner_pid` and GPU compute apps, escalates `SIGTERM -> SIGKILL` outside `self._lock`, and re-scans for late-spawned children before `SIGKILL`.
+  - Persisted `owner_pid` into `pending_rehold` records so releasing a pending-rehold GPU also cleans up its owner process tree.
+  - Added unit tests covering real subprocess parent/child termination, immediate re-hold after `release_lease(..., kill_processes=True)`, cross-user/ancestor/other-holder isolation, and backwards-compatible `kill_processes=False` defaults.
+
+### Verification
+- Verified `cd ui && npm run build`, `python3 -m unittest discover -s tests -v`, independent read-only `dsh` review `VERDICT: SIGN-OFF`, and `scripts/create_release.py --tag v0.1.17 --check-versions --render-only`.
+
+### Breaking / Compatibility Notes
+- None (`kill_processes` defaults to `False` on backend/HTTP APIs so CLI `--run` and watchdog teardown remain unchanged).
+
 ## [0.1.16] - 2026-12-23
 
 ### New Features
