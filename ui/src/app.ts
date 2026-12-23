@@ -904,6 +904,10 @@ function renderMain(): void {
   }
   container.innerHTML = html;
 
+  container.querySelectorAll<HTMLElement>('[data-auto-scroll-bottom="1"]').forEach((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+
   if (shouldRestoreInput) {
     const restored = document.getElementById(activeId) as HTMLInputElement | null;
     if (restored) {
@@ -2815,10 +2819,7 @@ function renderColabTab(): string {
 
   const liveHtml =
     liveSessions.length === 0
-      ? `<div class="empty-state">
-          <div>当前无已连接 Colab 实例（0 个有效会话）</div>
-          <div style="margin-top:4px;font-size:11px;color:var(--fg-3)">实时状态来源：<code>~/.config/colab-cli/sessions.json</code></div>
-        </div>`
+      ? '<div class="empty-state empty-state-compact">0</div>'
       : `<div class="card-list">${liveSessions
           .map((s) => {
             const stopping = state.colabStoppingSessions.has(s.name);
@@ -2979,7 +2980,7 @@ function renderColabTab(): string {
       </div>
 
       ${poller.probe_output ? `<div class="code-block">${esc(poller.probe_output)}</div>` : ''}
-      ${pollerLogs.length > 0 ? `<div class="code-block">${esc(pollerLogs.slice(-10).join('\n'))}</div>` : ''}
+      ${pollerLogs.length > 0 ? `<div id="colab-poller-logs" class="code-block" data-auto-scroll-bottom="1">${esc(pollerLogs.join('\n'))}</div>` : ''}
     </div>
   `;
 

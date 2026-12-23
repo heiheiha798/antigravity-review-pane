@@ -922,6 +922,11 @@ select option {
   border-radius: 8px;
 }
 
+.empty-state-compact {
+  padding: 10px 12px;
+  line-height: 20px;
+}
+
 .banner-warn {
   background: var(--warn-bg);
   color: var(--warn-fg);
