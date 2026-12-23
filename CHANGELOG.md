@@ -3,6 +3,20 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.15] - 2026-12-23
+
+### New Features
+- **Resilient Colab Session Stop & Stale-Session 404 Reconciliation (`server/colab_info.py`, `ui/src/app.ts`)**:
+  - Automatically reconciles `colab stop` HTTP `404 Not Found` errors on `/tun/m/unassign/<endpoint>` via `colab sessions`, pruning stale local `sessions.json` entries when Google Colab confirms the runtime is already terminated and showing a clear confirmation toast.
+  - Strips Rich box-drawing tracebacks from non-auth `colab stop` failures so UI toasts display the concise root-cause error line while preserving `v0.1.14` auth error classification.
+
+### Major Infrastructure Changes
+- **Per-Session Colab Lifecycle Serialization (`server/colab_info.py`, `tests/test_review_pane.py`)**:
+  - Serialized `stop_colab_session()` against in-flight post-assign `colab exec` probes (`ColabPollerManager`) and keepalive pings (`ColabKeepaliveManager`) using per-session locks and immediate subprocess cancellation, preventing a finishing `colab exec` from resurrecting a freshly terminated session back into `~/.config/colab-cli/sessions.json`.
+
+### Verification
+- Built `dist/sidecar.html`, verified `scripts/create_release.py --tag v0.1.15 --check-versions --render-only`, and verified the full unit test suite (including 4 new tests covering 404 stale-session pruning, clean error formatting, poller-probe stop race, and keepalive-ping stop race).
+
 ## [0.1.14] - 2026-12-23
 
 ### New Features

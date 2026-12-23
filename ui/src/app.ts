@@ -3488,7 +3488,7 @@ function setupListeners(): void {
         if (!res?.ok) {
           showToast(`停止失败：${res?.error || '未知错误'}`, true);
         } else {
-          showToast(`已停止 Colab 实例 ${sess}`);
+          showToast(res?.pruned && res?.output ? String(res.output) : `已停止 Colab 实例 ${sess}`);
         }
       } catch (err: any) {
         showToast(`停止失败：${err?.message || err}`, true);

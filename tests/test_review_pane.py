@@ -690,6 +690,213 @@ class TestColabAndState(unittest.TestCase):
         self.assertEqual(format_colab_gpu_label("V100"), "V100")
         self.assertEqual(format_colab_gpu_label("CPU"), "CPU")
 
+    def test_colab_stop_recovers_from_404_not_found_by_pruning_stale_session(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            sessions_path = cfg / "sessions.json"
+            sessions_path.write_text(
+                json.dumps(
+                    {
+                        "colab-t4": {
+                            "name": "colab-t4",
+                            "endpoint": "gpu-t4-s-usw1b2-deadbeef",
+                            "accelerator": "T4",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_bin = Path(td) / "colab"
+            fake_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "cfg = None\n"
+                "if len(args) >= 2 and args[0] == '--config':\n"
+                "    cfg = Path(args[1])\n"
+                "    args = args[2:]\n"
+                "if args[:1] == ['stop']:\n"
+                "    print(\"╭─── Traceback (most recent call last) ───╮\")\n"
+                "    print(\"│ colab_cli/client.py:430 in unassign     │\")\n"
+                "    print(\"╰─────────────────────────────────────────╯\")\n"
+                "    print(\"ColabRequestError: Failed to issue request GET https://colab.research.google.com/tun/m/unassign/gpu-t4-s-usw1b2-deadbeef: Not Found\", file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "if args[:1] == ['sessions']:\n"
+                "    if cfg is not None:\n"
+                "        cfg.write_text('{}', encoding='utf-8')\n"
+                "    print('[colab] Pruned 1 stale local session(s).')\n"
+                "    print('[colab] No active sessions found on server.')\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+            with mock.patch.dict(os.environ, {"COLAB_CLI_BIN": str(fake_bin)}):
+                res = stop_colab_session("colab-t4", config_dir=cfg)
+                self.assertTrue(res["ok"], res)
+                self.assertTrue(res.get("pruned"))
+                self.assertIn("已释放", res.get("output", ""))
+                self.assertEqual(json.loads(sessions_path.read_text(encoding="utf-8")), {})
+
+    def test_colab_stop_formats_clean_error_when_session_still_exists_remotely(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            sessions_path = cfg / "sessions.json"
+            sessions_path.write_text(
+                json.dumps({"colab-t4": {"name": "colab-t4", "endpoint": "gpu-t4-still-alive", "accelerator": "T4"}}),
+                encoding="utf-8",
+            )
+            fake_bin = Path(td) / "colab"
+            fake_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if len(args) >= 2 and args[0] == '--config':\n"
+                "    args = args[2:]\n"
+                "if args[:1] == ['stop']:\n"
+                "    print('╭─── Traceback (most recent call last) ───╮')\n"
+                "    print('│ colab_cli/client.py:324                 │')\n"
+                "    print('╰─────────────────────────────────────────╯')\n"
+                "    print('ColabRequestError: 503 Service Unavailable', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+            with mock.patch.dict(os.environ, {"COLAB_CLI_BIN": str(fake_bin)}):
+                res = stop_colab_session("colab-t4", config_dir=cfg)
+                self.assertFalse(res["ok"])
+                self.assertIn("503 Service Unavailable", res["error"])
+                self.assertNotIn("╭", res["error"])
+                self.assertNotIn("│", res["error"])
+
+    def test_colab_stop_cancels_inflight_poller_probe_without_resurrecting_session(self) -> None:
+        from server.colab_info import COLAB_POLLER
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            sessions_path = cfg / "sessions.json"
+            probe_started = cfg / "probe_started"
+            events_log = cfg / "events.log"
+            fake_bin = Path(td) / "colab"
+            fake_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, signal, sys, time\n"
+                "from pathlib import Path\n"
+                f"sessions_path = Path({str(sessions_path)!r})\n"
+                f"probe_started = Path({str(probe_started)!r})\n"
+                f"events_log = Path({str(events_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "if len(args) >= 2 and args[0] == '--config':\n"
+                "    args = args[2:]\n"
+                "def log(ev):\n"
+                "    with open(events_log, 'a', encoding='utf-8') as fh:\n"
+                "        fh.write(ev + '\\n')\n"
+                "if args[:2] == ['new', '--help']:\n"
+                "    print('--gpu <str> Supported: T4.\\n--high-mem <bool>')\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['new']:\n"
+                "    sessions_path.write_text(json.dumps({'colab-t4': {'name': 'colab-t4', 'accelerator': 'T4'}}), encoding='utf-8')\n"
+                "    log('new')\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['usage']:\n"
+                "    print('ok')\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['exec']:\n"
+                "    log('exec_start')\n"
+                "    probe_started.write_text('1', encoding='utf-8')\n"
+                "    try:\n"
+                "        time.sleep(5.0)\n"
+                "    finally:\n"
+                "        # Simulate colab-cli writing session back to sessions.json on normal exit\n"
+                "        sessions_path.write_text(json.dumps({'colab-t4': {'name': 'colab-t4', 'accelerator': 'T4', 'last_execution': ['stdin', None, 'now']}}), encoding='utf-8')\n"
+                "        log('exec_end')\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['stop']:\n"
+                "    log('stop')\n"
+                "    sessions_path.write_text('{}', encoding='utf-8')\n"
+                "    print('[colab] Session terminated.')\n"
+                "    sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+            COLAB_POLLER.stop()
+            with mock.patch.dict(os.environ, {"COLAB_CLI_BIN": str(fake_bin)}):
+                get_colab_cli_options(force=True)
+                started = COLAB_POLLER.start(gpu="T4", session_name="colab-t4")
+                self.assertTrue(started["ok"], started)
+                # Wait until post-assign `colab exec` probe is actively in flight
+                for _ in range(100):
+                    if probe_started.exists():
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(probe_started.exists(), "post-assign probe did not start")
+
+                stop_res = stop_colab_session("colab-t4", config_dir=cfg)
+                self.assertTrue(stop_res["ok"], stop_res)
+                if COLAB_POLLER._thread is not None:
+                    COLAB_POLLER._thread.join(timeout=5.0)
+                # `sessions.json` MUST remain empty — the cancelled probe must not resurrect it!
+                self.assertEqual(json.loads(sessions_path.read_text(encoding="utf-8")), {})
+                events = events_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(events[-1], "stop")
+
+    def test_colab_stop_cancels_inflight_keepalive_without_resurrecting_session(self) -> None:
+        from server.colab_info import COLAB_KEEPALIVE
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            sessions_path = cfg / "sessions.json"
+            sessions_path.write_text(
+                json.dumps({"colab-t4": {"name": "colab-t4", "accelerator": "T4", "running": None}}),
+                encoding="utf-8",
+            )
+            ping_started = cfg / "ping_started"
+            fake_bin = Path(td) / "colab"
+            fake_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                f"sessions_path = Path({str(sessions_path)!r})\n"
+                f"ping_started = Path({str(ping_started)!r})\n"
+                "args = sys.argv[1:]\n"
+                "if len(args) >= 2 and args[0] == '--config':\n"
+                "    args = args[2:]\n"
+                "if args[:1] == ['exec']:\n"
+                "    ping_started.write_text('1', encoding='utf-8')\n"
+                "    try:\n"
+                "        time.sleep(5.0)\n"
+                "    finally:\n"
+                "        sessions_path.write_text(json.dumps({'colab-t4': {'name': 'colab-t4', 'accelerator': 'T4'}}), encoding='utf-8')\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['stop']:\n"
+                "    sessions_path.write_text('{}', encoding='utf-8')\n"
+                "    print('[colab] Session terminated.')\n"
+                "    sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+            COLAB_KEEPALIVE.stop()
+            old_cfg_dir = COLAB_KEEPALIVE._config_dir
+            COLAB_KEEPALIVE._config_dir = cfg
+            try:
+                with mock.patch.dict(os.environ, {"COLAB_CLI_BIN": str(fake_bin)}):
+                    t = threading.Thread(target=lambda: COLAB_KEEPALIVE.tick_once(now=1_750_000_000.0))
+                    t.start()
+                    for _ in range(100):
+                        if ping_started.exists():
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue(ping_started.exists(), "keepalive ping did not start")
+
+                    stop_res = stop_colab_session("colab-t4", config_dir=cfg)
+                    t.join(timeout=5.0)
+                    self.assertTrue(stop_res["ok"], stop_res)
+                    self.assertEqual(json.loads(sessions_path.read_text(encoding="utf-8")), {})
+            finally:
+                COLAB_KEEPALIVE._config_dir = old_cfg_dir
+
     def test_state_store_and_slug(self) -> None:
         self.assertEqual(parse_github_slug("git@github.com:org/repo.git"), "org/repo")
         self.assertEqual(parse_github_slug("https://github.com/org/repo"), "org/repo")
@@ -724,23 +931,26 @@ class TestColabKeepalive(unittest.TestCase):
                     }
                 },
             )
-            fake_proc = subprocess.CompletedProcess(args=["colab"], returncode=0, stdout="keepalive\n", stderr="")
+            fake_proc = mock.MagicMock()
+            fake_proc.returncode = 0
+            fake_proc.communicate.return_value = ("keepalive\n", "")
             ka = ColabKeepaliveManager(config_dir=cfg, tick_sec=0.05)
 
             with (
                 mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
-                mock.patch("server.colab_info.subprocess.run", return_value=fake_proc) as run_mock,
+                mock.patch("server.colab_info.subprocess.Popen", return_value=fake_proc) as popen_mock,
                 mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:7890"}),
             ):
                 state = ka.tick_once(now=now_ts)
 
-                self.assertEqual(run_mock.call_count, 1)
-                args, kwargs = run_mock.call_args
+                self.assertEqual(popen_mock.call_count, 1)
+                args, kwargs = popen_mock.call_args
                 self.assertEqual(args[0], ["/usr/local/bin/colab", "exec", "-s", "colab-a100", "--timeout", "30"])
-                self.assertEqual(kwargs["input"], 'print("keepalive")\n')
-                self.assertEqual(kwargs["timeout"], 45.0)
                 self.assertEqual(kwargs["env"]["NO_COLOR"], "1")
                 self.assertEqual(kwargs["env"]["HTTPS_PROXY"], "http://127.0.0.1:7890")
+                comm_args, comm_kwargs = fake_proc.communicate.call_args
+                self.assertEqual(comm_kwargs["input"], 'print("keepalive")\n')
+                self.assertEqual(comm_kwargs["timeout"], 45.0)
 
                 sess_state = state["sessions"]["colab-a100"]
                 self.assertEqual(sess_state["last_status"], "ok")
@@ -750,7 +960,7 @@ class TestColabKeepalive(unittest.TestCase):
 
                 # Immediately ticking again within interval_sec * 0.8 skips based on last_ping_at
                 state2 = ka.tick_once(now=now_ts + 60.0)
-                self.assertEqual(run_mock.call_count, 1)
+                self.assertEqual(popen_mock.call_count, 1)
                 self.assertEqual(state2["sessions"]["colab-a100"]["last_status"], "skipped_recent")
                 self.assertEqual(state2["sessions"]["colab-a100"]["ping_count"], 1)
 
@@ -771,10 +981,10 @@ class TestColabKeepalive(unittest.TestCase):
             ka = ColabKeepaliveManager(config_dir=cfg, tick_sec=0.05)
             with (
                 mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
-                mock.patch("server.colab_info.subprocess.run") as run_mock,
+                mock.patch("server.colab_info.subprocess.Popen") as popen_mock,
             ):
                 state = ka.tick_once(now=1_750_000_000.0)
-                run_mock.assert_not_called()
+                popen_mock.assert_not_called()
                 self.assertEqual(state["sessions"]["colab-a100"]["last_status"], "skipped_busy")
                 self.assertEqual(state["sessions"]["colab-a100"]["ping_count"], 0)
 
@@ -798,10 +1008,10 @@ class TestColabKeepalive(unittest.TestCase):
             ka = ColabKeepaliveManager(config_dir=cfg, tick_sec=0.05)
             with (
                 mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
-                mock.patch("server.colab_info.subprocess.run") as run_mock,
+                mock.patch("server.colab_info.subprocess.Popen") as popen_mock,
             ):
                 state = ka.tick_once(now=now_ts)
-                run_mock.assert_not_called()
+                popen_mock.assert_not_called()
                 self.assertEqual(state["sessions"]["colab-l4"]["last_status"], "skipped_recent")
                 self.assertEqual(state["sessions"]["colab-l4"]["ping_count"], 0)
 
@@ -817,10 +1027,10 @@ class TestColabKeepalive(unittest.TestCase):
             ka = ColabKeepaliveManager(config_dir=cfg, tick_sec=0.05)
             with (
                 mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
-                mock.patch("server.colab_info.subprocess.run") as run_mock,
+                mock.patch("server.colab_info.subprocess.Popen") as popen_mock,
             ):
                 state = ka.tick_once(now=1_750_000_000.0)
-                run_mock.assert_not_called()
+                popen_mock.assert_not_called()
                 self.assertEqual(state["sessions"], {})
 
     def test_colab_exec_failure_graceful_and_thread_survives(self) -> None:
@@ -837,13 +1047,13 @@ class TestColabKeepalive(unittest.TestCase):
                     }
                 },
             )
-            failed_proc = subprocess.CompletedProcess(
-                args=["colab"], returncode=1, stdout="", stderr="Connection reset by peer\n"
-            )
+            failed_proc = mock.MagicMock()
+            failed_proc.returncode = 1
+            failed_proc.communicate.return_value = ("", "Connection reset by peer\n")
             ka = ColabKeepaliveManager(config_dir=cfg, tick_sec=0.05)
             with (
                 mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
-                mock.patch("server.colab_info.subprocess.run", return_value=failed_proc),
+                mock.patch("server.colab_info.subprocess.Popen", return_value=failed_proc),
             ):
                 started = ka.start(interval_sec=120)
                 self.assertTrue(started["ok"])
@@ -1044,10 +1254,10 @@ class TestColabUsageStatus(unittest.TestCase):
                     )
                     with (
                         mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
-                        mock.patch("server.colab_info.subprocess.run") as run_mock,
+                        mock.patch("server.colab_info.subprocess.Popen") as popen_mock,
                     ):
                         ka_state = ka.tick_once(now=1_750_000_000.0)
-                        run_mock.assert_not_called()
+                        popen_mock.assert_not_called()
                         self.assertEqual(ka_state["sessions"]["colab-a100"]["last_status"], "skipped_busy")
                 finally:
                     if proc.stdin is not None:

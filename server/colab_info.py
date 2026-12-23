@@ -80,6 +80,67 @@ _CLI_OPTS_LOCK = threading.Lock()
 _CLI_OPTS_CACHE: tuple[str, int, dict[str, Any]] | None = None
 _CLI_OPTS_WARMING = False
 
+# Per-session lifecycle coordination so `colab stop -s <name>` never races with
+# an in-flight post-assign probe or keepalive `colab exec -s <name>` (which
+# would otherwise write the deleted session back into ~/.config/colab-cli/sessions.json).
+_SESSION_OPS_LOCK = threading.Lock()
+_SESSION_LOCKS: dict[str, threading.Lock] = {}
+_STOPPING_SESSIONS: set[str] = set()
+_SESSION_STOPPED_AT: dict[str, float] = {}
+
+
+def _get_session_lock(name: str) -> threading.Lock:
+    with _SESSION_OPS_LOCK:
+        lk = _SESSION_LOCKS.get(name)
+        if lk is None:
+            lk = threading.Lock()
+            _SESSION_LOCKS[name] = lk
+        return lk
+
+
+def _is_session_stopping(name: str) -> bool:
+    with _SESSION_OPS_LOCK:
+        return name in _STOPPING_SESSIONS
+
+
+def _session_stopped_at(name: str) -> float:
+    with _SESSION_OPS_LOCK:
+        return float(_SESSION_STOPPED_AT.get(name, 0.0))
+
+
+def _format_colab_cli_error(raw_output: str, returncode: int) -> str:
+    """Extract a concise, readable error summary from colab CLI output (stripping Rich tracebacks)."""
+    clean = _ANSI_RE.sub("", raw_output or "").strip()
+    if not clean:
+        return f"colab stop 退出码 {returncode}"
+    lines: list[str] = []
+    for raw in clean.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s[0] in ("╭", "│", "╰") or set(s) <= {"─", "━", " "}:
+            continue
+        lines.append(s)
+    if lines:
+        for ln in reversed(lines):
+            if any(
+                tok in ln
+                for tok in ("Error:", "Exception:", "[colab] Error", "not found", "Not Found", "404")
+            ):
+                return ln[:260]
+        return lines[-1][:260]
+    return clean[:260]
+
+
+def _is_colab_missing_or_unassign_404(raw_output: str) -> bool:
+    low = _ANSI_RE.sub("", raw_output or "").lower()
+    return (
+        "not found" in low
+        or "404" in low
+        or "no active sessions" in low
+        or "already terminated" in low
+    )
+
 
 def invalidate_colab_cli_options_cache() -> None:
     global _CLI_OPTS_CACHE
@@ -729,8 +790,14 @@ def get_live_colab_sessions(
     }
 
 
-def stop_colab_session(session_name: str) -> dict[str, Any]:
-    """Stop a specific active Colab session via `colab stop -s <session_name>`."""
+def stop_colab_session(session_name: str, *, config_dir: Path | None = None) -> dict[str, Any]:
+    """Stop a specific active Colab session via `colab stop -s <session_name>`.
+
+    Coordinates with in-flight post-assign probes and keepalive pings so a
+    finishing `colab exec` cannot resurrect a stopped session back into
+    `sessions.json`, and reconciles stale local entries via `colab sessions`
+    when Google Colab returns 404 Not Found for an already-terminated backend.
+    """
     name = (session_name or "").strip()
     if not name:
         return {"ok": False, "error": "缺少 Colab 会话名称"}
@@ -738,35 +805,92 @@ def stop_colab_session(session_name: str) -> dict[str, Any]:
     if not colab_bin:
         return {"ok": False, "error": "未找到 colab CLI"}
 
-    env = build_colab_subprocess_env()
+    with _SESSION_OPS_LOCK:
+        _STOPPING_SESSIONS.add(name)
+        _SESSION_STOPPED_AT[name] = time.monotonic()
+
     try:
-        proc = subprocess.run(
-            [colab_bin, "stop", "-s", name],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=60.0,
-            check=False,
-        )
-        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-        if proc.returncode != 0:
+        # Cancel any in-flight `colab exec` / probe for this session before acquiring
+        # the per-session lock so we do not wait on a long timeout and so no background
+        # subprocess can write the deleted entry back into sessions.json after stop.
+        COLAB_POLLER.cancel_probe_for_session(name)
+        COLAB_KEEPALIVE.cancel_ping_for_session(name)
+
+        env = build_colab_subprocess_env(config_dir=config_dir)
+
+        stop_cmd = [colab_bin]
+        sessions_cmd = [colab_bin]
+        if config_dir is not None:
+            cfg_flag = ["--config", str(Path(config_dir) / "sessions.json")]
+            stop_cmd.extend(cfg_flag)
+            sessions_cmd.extend(cfg_flag)
+        stop_cmd.extend(["stop", "-s", name])
+        sessions_cmd.append("sessions")
+
+        with _get_session_lock(name):
+            proc = subprocess.run(
+                stop_cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60.0,
+                check=False,
+            )
+            out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            if proc.returncode == 0:
+                return {
+                    "ok": True,
+                    "session_name": name,
+                    "output": out or f"已停止 Colab 实例 {name}",
+                }
+
+            # If Colab reports 404 Not Found on /unassign (e.g. backend was already
+            # terminated server-side or evicted before token expiry), `colab stop`
+            # exits before removing the local entry. Run `colab sessions` to sync
+            # with Google's authoritative assignment list and prune stale entries.
+            if _is_colab_missing_or_unassign_404(out):
+                try:
+                    sync_proc = subprocess.run(
+                        sessions_cmd,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=30.0,
+                        check=False,
+                    )
+                    if sync_proc.returncode == 0:
+                        _, active_after, _, read_err = _read_sessions_file(config_dir)
+                        still_present = any(s.get("name") == name for s in active_after)
+                        if not read_err and not still_present:
+                            return {
+                                "ok": True,
+                                "session_name": name,
+                                "pruned": True,
+                                "output": f"Colab 实例 {name} 在远端已释放，已同步清理本地残留状态",
+                            }
+                except Exception:
+                    pass
+
             classified = classify_colab_error(proc.stdout or "", proc.stderr or "", proc.returncode)
             if classified["kind"] == "auth":
                 COLAB_AUTH_MANAGER.mark_auth_error(classified["summary"])
+                err_msg = classified["summary"]
+            else:
+                err_msg = _format_colab_cli_error(out, proc.returncode) or classified["summary"]
             return {
                 "ok": False,
                 "session_name": name,
                 "error_kind": classified["kind"],
-                "error": classified["summary"] or out or f"colab stop 退出码 {proc.returncode}",
+                "error": err_msg,
             }
-        return {
-            "ok": True,
-            "session_name": name,
-            "output": out or f"已停止 Colab 实例 {name}",
-        }
     except Exception as exc:
         return {"ok": False, "session_name": name, "error": str(exc)}
+    finally:
+        with _SESSION_OPS_LOCK:
+            _STOPPING_SESSIONS.discard(name)
+            _SESSION_STOPPED_AT[name] = time.monotonic()
 
 
 def _ts() -> str:
@@ -780,6 +904,8 @@ class ColabPollerManager:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._proc: subprocess.Popen[str] | None = None
+        self._probe_proc: subprocess.Popen[str] | None = None
+        self._probe_session: str = ""
         self._thread: threading.Thread | None = None
         self._state: dict[str, Any] = {
             "status": "idle",  # idle | running | acquired | cancelled | error
@@ -906,32 +1032,50 @@ class ColabPollerManager:
             on_change()
         return {"ok": True, "poller": self.get_state()}
 
+    def cancel_probe_for_session(self, session_name: str) -> None:
+        """Terminate any in-flight post-assign probe targeting `session_name`."""
+        target = (session_name or "").strip()
+        if not target:
+            return
+        proc_to_kill: subprocess.Popen[str] | None = None
+        with self._lock:
+            if self._probe_session == target and self._probe_proc is not None:
+                proc_to_kill = self._probe_proc
+        if proc_to_kill is not None:
+            try:
+                proc_to_kill.terminate()
+            except OSError:
+                pass
+
     def stop(self, on_change: Callable[[], None] | None = None) -> dict[str, Any]:
         proc_to_kill: subprocess.Popen[str] | None = None
+        probe_to_kill: subprocess.Popen[str] | None = None
         was_running = False
         with self._lock:
             was_running = self._state["status"] == "running"
             self._stop_event.set()
             proc_to_kill = self._proc
+            probe_to_kill = self._probe_proc
             if was_running:
                 self._state["status"] = "cancelled"
                 self._state["next_attempt_at"] = 0.0
                 self._state["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
                 self._state["last_message"] = "已手动停止轮询任务"
                 self._state["logs"].append(f"[{_ts()}] 已手动停止轮询任务")
-        if proc_to_kill is not None:
-            try:
-                proc_to_kill.terminate()
+        for p in (proc_to_kill, probe_to_kill):
+            if p is not None:
                 try:
-                    proc_to_kill.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    proc_to_kill.kill()
+                    p.terminate()
                     try:
-                        proc_to_kill.wait(timeout=2.0)
+                        p.wait(timeout=2.0)
                     except subprocess.TimeoutExpired:
-                        pass
-            except OSError:
-                pass
+                        p.kill()
+                        try:
+                            p.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                except OSError:
+                    pass
         if on_change:
             on_change()
         return {"ok": True, "was_running": was_running, "poller": self.get_state()}
@@ -1017,35 +1161,107 @@ class ColabPollerManager:
                     return
 
             if rc == 0:
+                acquired_at = time.monotonic()
                 probe_lines: list[str] = []
-                try:
-                    usage = subprocess.run(
-                        [colab_bin, "usage"],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        env=env,
-                        timeout=25.0,
-                        check=False,
+                cancelled_by_stop = False
+                if not (
+                    stop_event.is_set()
+                    or _is_session_stopping(session_name)
+                    or _session_stopped_at(session_name) >= acquired_at
+                ):
+                    try:
+                        usage_proc = subprocess.Popen(
+                            [colab_bin, "usage"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            env=env,
+                        )
+                        with self._lock:
+                            self._probe_proc = usage_proc
+                            self._probe_session = session_name
+                        if stop_event.is_set() or _is_session_stopping(session_name):
+                            try:
+                                usage_proc.terminate()
+                            except OSError:
+                                pass
+                        try:
+                            usage_out, _ = usage_proc.communicate(timeout=25.0)
+                        except subprocess.TimeoutExpired:
+                            usage_proc.kill()
+                            usage_out, _ = usage_proc.communicate()
+                        finally:
+                            with self._lock:
+                                if self._probe_proc is usage_proc:
+                                    self._probe_proc = None
+                                    self._probe_session = ""
+                        if usage_out and usage_out.strip():
+                            probe_lines.append(usage_out.strip())
+                    except Exception:
+                        pass
+
+                # Serialize the post-assign `colab exec` probe with `stop_colab_session`
+                # so the probe cannot write a deleted session back into sessions.json.
+                with _get_session_lock(session_name):
+                    if (
+                        stop_event.is_set()
+                        or _is_session_stopping(session_name)
+                        or _session_stopped_at(session_name) >= acquired_at
+                    ):
+                        cancelled_by_stop = True
+                    else:
+                        try:
+                            probe_proc = subprocess.Popen(
+                                [colab_bin, "exec", "-s", session_name],
+                                stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                text=True,
+                                env=env,
+                            )
+                            with self._lock:
+                                self._probe_proc = probe_proc
+                                self._probe_session = session_name
+                            if stop_event.is_set() or _is_session_stopping(session_name):
+                                try:
+                                    probe_proc.terminate()
+                                except OSError:
+                                    pass
+                            try:
+                                probe_out, _ = probe_proc.communicate(
+                                    input="!nvidia-smi --query-gpu=name,memory.total --format=csv,noheader\n",
+                                    timeout=45.0,
+                                )
+                            except subprocess.TimeoutExpired:
+                                probe_proc.kill()
+                                probe_out, _ = probe_proc.communicate()
+                            finally:
+                                with self._lock:
+                                    if self._probe_proc is probe_proc:
+                                        self._probe_proc = None
+                                        self._probe_session = ""
+                            if (
+                                probe_proc.returncode == 0
+                                and probe_out
+                                and probe_out.strip()
+                                and not _is_session_stopping(session_name)
+                            ):
+                                probe_lines.append(probe_out.strip())
+                        except Exception:
+                            pass
+
+                if cancelled_by_stop or _is_session_stopping(session_name) or _session_stopped_at(session_name) >= acquired_at:
+                    with self._lock:
+                        if self._stop_event is not stop_event or stop_event.is_set():
+                            return
+                        self._state["next_attempt_at"] = 0.0
+                    self._append_log(
+                        f"成功申请到 {gpu} 实例（会话 {session_name}），随后已手动停止",
+                        status="acquired",
+                        on_change=on_change,
                     )
-                    if usage.stdout.strip():
-                        probe_lines.append(usage.stdout.strip())
-                except Exception:
-                    pass
-                try:
-                    probe = subprocess.run(
-                        [colab_bin, "exec", "-s", session_name],
-                        input="!nvidia-smi --query-gpu=name,memory.total --format=csv,noheader\n",
-                        capture_output=True,
-                        text=True,
-                        env=env,
-                        timeout=45.0,
-                        check=False,
-                    )
-                    if probe.stdout.strip():
-                        probe_lines.append(probe.stdout.strip())
-                except Exception:
-                    pass
+                    return
 
                 with self._lock:
                     if self._stop_event is not stop_event or stop_event.is_set():
@@ -1109,6 +1325,8 @@ class ColabKeepaliveManager:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._ping_proc: subprocess.Popen[str] | None = None
+        self._ping_session: str = ""
         self._config_dir = config_dir
         self._lock_dir = lock_dir
         self._backends_config = backends_config
@@ -1200,19 +1418,41 @@ class ColabKeepaliveManager:
             notify_cb()
         return {"ok": True, "keepalive": self.get_state()}
 
+    def cancel_ping_for_session(self, session_name: str) -> None:
+        """Terminate any in-flight keepalive `colab exec` targeting `session_name`."""
+        target = (session_name or "").strip()
+        if not target:
+            return
+        proc_to_kill: subprocess.Popen[str] | None = None
+        with self._lock:
+            if self._ping_session == target and self._ping_proc is not None:
+                proc_to_kill = self._ping_proc
+        if proc_to_kill is not None:
+            try:
+                proc_to_kill.terminate()
+            except OSError:
+                pass
+
     def stop(self, on_change: Callable[[], None] | None = None) -> dict[str, Any]:
         was_enabled = False
         notify_cb: Callable[[], None] | None = None
+        proc_to_kill: subprocess.Popen[str] | None = None
         with self._lock:
             if on_change is not None:
                 self._on_change = on_change
             notify_cb = self._on_change
             was_enabled = bool(self._state["enabled"])
             self._stop_event.set()
+            proc_to_kill = self._ping_proc
             self._state["enabled"] = False
             self._state["next_check_at"] = 0.0
             if was_enabled:
                 self._append_log_locked("已暂停自动保活")
+        if proc_to_kill is not None:
+            try:
+                proc_to_kill.terminate()
+            except OSError:
+                pass
         if was_enabled and notify_cb:
             notify_cb()
         return {"ok": True, "was_enabled": was_enabled, "keepalive": self.get_state()}
@@ -1323,6 +1563,9 @@ class ColabKeepaliveManager:
                 continue
 
             # 4. Perform lightweight keepalive ping (CPU-only print, never touches GPU or colab stop)
+            if _is_session_stopping(name):
+                continue
+
             colab_bin = resolve_colab_bin()
             if not colab_bin:
                 err_msg = "未找到 colab CLI"
@@ -1340,17 +1583,51 @@ class ColabKeepaliveManager:
                     changed = True
                 continue
 
+            sess_lock = _get_session_lock(name)
+            if not sess_lock.acquire(blocking=False):
+                # Another operation (stop or post-assign probe) holds this session; skip this tick.
+                continue
+
             env = build_colab_subprocess_env(config_dir=self._config_dir)
+            ping_started_mono = time.monotonic()
             try:
-                proc = subprocess.run(
+                if _is_session_stopping(name):
+                    continue
+                _, live_now, _, _ = _read_sessions_file(self._config_dir)
+                if not any(s.get("name") == name for s in live_now):
+                    continue
+
+                proc = subprocess.Popen(
                     [colab_bin, "exec", "-s", name, "--timeout", "30"],
-                    input='print("keepalive")\n',
-                    capture_output=True,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
                     env=env,
-                    timeout=45.0,
-                    check=False,
                 )
+                with self._lock:
+                    self._ping_proc = proc
+                    self._ping_session = name
+                if _is_session_stopping(name) or (stop_event is not None and stop_event.is_set()):
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                try:
+                    stdout_txt, stderr_txt = proc.communicate(
+                        input='print("keepalive")\n',
+                        timeout=45.0,
+                    )
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    raise
+                finally:
+                    with self._lock:
+                        if self._ping_proc is proc:
+                            self._ping_proc = None
+                            self._ping_session = ""
+
                 if proc.returncode == 0:
                     ping_ts = time.time() if now is None else now_ts
                     ping_iso = datetime.fromtimestamp(ping_ts).astimezone().isoformat(timespec="seconds")
@@ -1368,9 +1645,15 @@ class ColabKeepaliveManager:
                         self._state["total_pings"] = int(self._state["total_pings"]) + 1
                         self._append_log_locked(f"保活成功：{name}（第 {new_count} 次）")
                         changed = True
+                elif _is_session_stopping(name) or _session_stopped_at(name) >= ping_started_mono:
+                    # Cancelled cleanly because the user stopped this session.
+                    continue
                 else:
-                    classified = classify_colab_error(proc.stdout or "", proc.stderr or "", proc.returncode)
-                    err_msg = classified["summary"] or f"colab exec 退出码 {proc.returncode}"
+                    classified = classify_colab_error(stdout_txt or "", stderr_txt or "", proc.returncode)
+                    err_msg = classified["summary"] or _format_colab_cli_error(
+                        ((stderr_txt or "") + "\n" + (stdout_txt or "")).strip(),
+                        proc.returncode,
+                    )
                     if classified["kind"] == "auth":
                         COLAB_AUTH_MANAGER.mark_auth_error(err_msg)
                     with self._lock:
@@ -1413,6 +1696,8 @@ class ColabKeepaliveManager:
                     self._retry_after[name] = now_ts + min(interval_sec, 60.0)
                     self._append_log_locked(f"保活失败：{name} — {err_msg}")
                     changed = True
+            finally:
+                sess_lock.release()
 
         # Prune telemetry for sessions that are no longer active
         with self._lock:
