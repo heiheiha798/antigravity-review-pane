@@ -884,17 +884,21 @@ def _action_local_gpu_release(args: dict[str, Any]) -> dict[str, Any]:
     except (ValueError, TypeError):
         return {"ok": False, "error": f"Invalid gpu_index: {raw_idx!r}"}
     force = bool(args.get("force", False))
+    kill_processes = bool(args.get("kill_processes", False))
     return LOCAL_GPU_MANAGER.release_gpu(
         gpu_index=gpu_index,
         force=force,
+        kill_processes=kill_processes,
         on_change=ENGINE.trigger_refresh,
     )
 
 
 def _action_local_gpu_release_all(args: dict[str, Any]) -> dict[str, Any]:
     include_leases = bool(args.get("include_leases", False))
+    kill_processes = bool(args.get("kill_processes", False))
     return LOCAL_GPU_MANAGER.release_all(
         include_leases=include_leases,
+        kill_processes=kill_processes,
         on_change=ENGINE.trigger_refresh,
     )
 
@@ -907,8 +911,10 @@ def _action_local_gpu_refresh(args: dict[str, Any]) -> dict[str, Any]:
 
 def _action_local_gpu_release_lease(args: dict[str, Any]) -> dict[str, Any]:
     lease_id = str(args.get("lease_id") or "").strip()
+    kill_processes = bool(args.get("kill_processes", False))
     return LOCAL_GPU_MANAGER.release_lease(
         lease_id=lease_id,
+        kill_processes=kill_processes,
         on_change=ENGINE.trigger_refresh,
     )
 

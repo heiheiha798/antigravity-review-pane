@@ -1086,7 +1086,7 @@ function renderAttentionTab(): string {
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
-            <button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${idx}" title="取消自动回占" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '释放中...' : '释放'}</button>
+            <button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${idx}" title="取消自动回占并终止本用户在该卡上的进程" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '释放中...' : '释放'}</button>
           </div>
         </div>
       </div>
@@ -1131,9 +1131,10 @@ function renderAttentionTab(): string {
             <button class="btn btn-sm" data-action="goto-tab" data-tab="colab">查看 GPU →</button>
             ${
               leaseId
-                ? `<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${esc(leaseId)}" data-gpu-index="${idx}" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '归还中...' : '归还占位'}</button>`
+                ? `<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${esc(leaseId)}" data-gpu-index="${idx}" title="终止本用户当前任务并归还占位到卡池" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '归还中...' : '归还占位'}</button>`
                 : ''
             }
+            <button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${idx}" data-force="1" title="终止本用户当前任务并彻底释放 GPU ${idx}" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '释放中...' : '释放'}</button>
           </div>
         </div>
       </div>
@@ -2353,6 +2354,7 @@ function renderLocalGpuSection(snap: any): string {
                   class="btn btn-sm btn-danger-soft"
                   data-action="local-gpu-release"
                   data-gpu-index="${idx}"
+                  title="释放占位并终止本用户在该卡上的进程"
                   ${isReleasing ? 'disabled' : ''}
                 >${isReleasing ? '释放中...' : '释放'}</button>
               </div>
@@ -2397,9 +2399,10 @@ function renderLocalGpuSection(snap: any): string {
               <div class="card-actions">
                 ${
                   leaseId
-                    ? `<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${esc(leaseId)}" data-gpu-index="${idx}" title="手动结束借用并归还占位" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '归还中...' : '归还占位'}</button>`
-                    : `<button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${idx}" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '释放中...' : '释放'}</button>`
+                    ? `<button class="btn btn-sm btn-secondary" data-action="local-gpu-release-lease" data-lease-id="${esc(leaseId)}" data-gpu-index="${idx}" title="终止本用户当前任务并归还占位到卡池" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '归还中...' : '归还占位'}</button>`
+                    : ''
                 }
+                <button class="btn btn-sm btn-danger-soft" data-action="local-gpu-release" data-gpu-index="${idx}" data-force="1" title="终止本用户当前任务并彻底释放 GPU ${idx}" ${isReleasing ? 'disabled' : ''}>${isReleasing ? '释放中...' : '释放'}</button>
               </div>
             </div>
           </div>
@@ -2431,7 +2434,7 @@ function renderLocalGpuSection(snap: any): string {
                   class="btn btn-sm btn-danger-soft"
                   data-action="local-gpu-release"
                   data-gpu-index="${idx}"
-                  title="取消自动回占"
+                  title="取消自动回占并终止本用户在该卡上的进程"
                   ${isReleasing ? 'disabled' : ''}
                 >${isReleasing ? '释放中...' : '释放'}</button>
               </div>
@@ -3347,18 +3350,25 @@ function setupListeners(): void {
     } else if (action === 'local-gpu-release' && el.dataset.gpuIndex !== undefined) {
       const idx = Number(el.dataset.gpuIndex);
       if (Number.isNaN(idx) || state.localGpuReleasingIndices.has(idx)) return;
+      const force = el.dataset.force === '1';
       state.localGpuReleasingIndices.add(idx);
       renderMain();
-      showToast(`正在释放本地 GPU ${idx}...`);
+      showToast(`正在释放本地 GPU ${idx} 并终止关联进程...`);
       try {
-        const res = await callTool('local_gpu_release', { gpu_index: idx });
+        const res = await callTool('local_gpu_release', {
+          gpu_index: idx,
+          force,
+          kill_processes: true,
+        });
         if (!res?.ok) {
           showToast(`释放 GPU ${idx} 失败：${res?.error || '未知错误'}`, true);
         } else {
+          const killedN = Array.isArray(res.killed_pids) ? res.killed_pids.length : 0;
+          const killPart = killedN > 0 ? `（已终止 ${killedN} 个进程）` : '';
           showToast(
             res.cancelled_pending_rehold
-              ? `已取消本地 GPU ${idx} 自动回占`
-              : `已释放本地 GPU ${idx}`,
+              ? `已取消本地 GPU ${idx} 自动回占${killPart}`
+              : `已释放本地 GPU ${idx}${killPart}`,
           );
         }
       } catch (err: any) {
@@ -3373,12 +3383,14 @@ function setupListeners(): void {
       renderMain();
       showToast('正在释放全部已占用本地 GPU...');
       try {
-        const res = await callTool('local_gpu_release_all', {});
+        const res = await callTool('local_gpu_release_all', { kill_processes: true });
         if (!res?.ok) {
           showToast(`释放全部失败：${res?.error || '未知错误'}`, true);
         } else {
           const n = Array.isArray(res.released) ? res.released.length : 0;
-          showToast(`已释放 ${n} 张本地 GPU`);
+          const killedN = Array.isArray(res.killed_pids) ? res.killed_pids.length : 0;
+          const killPart = killedN > 0 ? `，并终止 ${killedN} 个进程` : '';
+          showToast(`已释放 ${n} 张本地 GPU${killPart}`);
         }
       } catch (err: any) {
         showToast(`释放全部失败：${err?.message || err}`, true);
@@ -3391,17 +3403,23 @@ function setupListeners(): void {
       const idx = Number(el.dataset.gpuIndex);
       if (!Number.isNaN(idx)) state.localGpuReleasingIndices.add(idx);
       renderMain();
+      showToast(`正在终止 GPU ${Number.isNaN(idx) ? '' : idx} 任务并归还占位...`);
       try {
-        const res = await callTool('local_gpu_release_lease', { lease_id: leaseId });
+        const res = await callTool('local_gpu_release_lease', {
+          lease_id: leaseId,
+          kill_processes: true,
+        });
         if (!res?.ok) {
           showToast(`归还租约失败：${res?.error || '未知错误'}`, true);
         } else {
+          const killedN = Array.isArray(res.killed_pids) ? res.killed_pids.length : 0;
+          const killPart = killedN > 0 ? `（已终止 ${killedN} 个进程）` : '';
           showToast(
             res.reheld
-              ? `已归还租约并恢复占位 GPU ${res.gpu_index}`
+              ? `已归还租约并恢复占位 GPU ${res.gpu_index}${killPart}`
               : res.pending_rehold
-                ? `已归还租约，等待显存释放后自动回占 GPU ${res.gpu_index}`
-                : `已归还租约（GPU ${res.gpu_index}）`,
+                ? `已归还租约，等待显存释放后自动回占 GPU ${res.gpu_index}${killPart}`
+                : `已归还租约（GPU ${res.gpu_index}）${killPart}`,
           );
         }
       } catch (err: any) {
