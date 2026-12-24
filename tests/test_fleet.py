@@ -36,6 +36,8 @@ from server.fleet import (
     TERMINAL_STATUSES,
     FleetManager,
     FleetValidationError,
+    _build_colab_exec_python,
+    _compute_colab_remote_timeout,
     load_fleet_config,
     resolve_fleet_config_path,
 )
@@ -2444,7 +2446,7 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
             lost_log = mgr_lost.get_job(sub_lost["job_id"])["job"]["log_chunk"]
             self.assertNotIn("__RP_ALREADY_STARTED__", lost_log)
 
-            # 4) Max-retry bound: persistent pre-exec drop stops after 1 + 2 = 3 attempts
+            # 4a) Max-retry bound for non-ReadTimeout transient error: stops after 1 + 2 = 3 attempts
             max_calls = root / "max_calls.txt"
             fake_always_drop = root / "fake_colab_always_drop.py"
             fake_always_drop.write_text(
@@ -2454,7 +2456,7 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                 "n = len(calls_p.read_text().splitlines()) + 1 if calls_p.exists() else 1\n"
                 "calls_p.write_text((calls_p.read_text() if calls_p.exists() else '') + f'{n}\\n')\n"
                 "_ = sys.stdin.read()\n"
-                "sys.stdout.write('urllib3 ReadTimeout: Read timed out. (read timeout=10)\\n')\n"
+                "sys.stdout.write('RuntimeError: Connection was lost.\\n')\n"
                 "sys.stdout.flush()\n"
                 "sys.exit(1)\n",
                 encoding="utf-8",
@@ -2478,6 +2480,53 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                 fin_max = _wait_for_job(mgr_max, sub_max["job_id"], timeout_sec=6.0)
             self.assertEqual(fin_max["status"], "failed", fin_max)
             self.assertEqual(len(max_calls.read_text().splitlines()), 3, "expected exactly 1 initial + 2 retries")
+            self.assertIn("colab_transport_error", fin_max["error"])
+            max_log = mgr_max.get_job(sub_max["job_id"])["job"]["log_chunk"]
+            self.assertIn("reason=colab_transport_error", max_log)
+            self.assertIn("queue_wait_s=", max_log)
+            self.assertIn("attempt_count=3", max_log)
+            self.assertIn("exec_elapsed_s=", max_log)
+
+            # 4b) ReadTimeout fail-fast bound: stops after 1 initial + 1 retry = 2 attempts
+            rt_calls = root / "rt_calls.txt"
+            fake_rt_drop = root / "fake_colab_rt_drop.py"
+            fake_rt_drop.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                f"calls_p = pathlib.Path({str(rt_calls)!r})\n"
+                "n = len(calls_p.read_text().splitlines()) + 1 if calls_p.exists() else 1\n"
+                "calls_p.write_text((calls_p.read_text() if calls_p.exists() else '') + f'{n}\\n')\n"
+                "_ = sys.stdin.read()\n"
+                "sys.stdout.write('urllib3 ReadTimeout: Read timed out. (read timeout=10)\\n')\n"
+                "sys.stdout.flush()\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_rt_drop.chmod(0o755)
+            mgr_rt = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data_rt",
+                colab_lock_dir=lock_dir,
+                colab_bin_resolver=lambda: str(fake_rt_drop),
+                colab_env_builder=lambda: dict(os.environ),
+                register_colab_hook=False,
+            )
+            with mock.patch("server.fleet._COLAB_READ_TIMEOUT_BACKOFF_SEC", 0.05):
+                sub_rt = mgr_rt.submit_exec(
+                    node="colab-r",
+                    pool="cpu_build",
+                    cmd=[sys.executable, "-c", "print('never')"],
+                    timeout_sec=360.0,
+                )
+                fin_rt = _wait_for_job(mgr_rt, sub_rt["job_id"], timeout_sec=6.0)
+            self.assertEqual(fin_rt["status"], "failed", fin_rt)
+            self.assertEqual(len(rt_calls.read_text().splitlines()), 2, "ReadTimeout must stop after 1 initial + 1 retry")
+            self.assertIn("colab_tunnel_unresponsive", fin_rt["error"])
+            rt_log = mgr_rt.get_job(sub_rt["job_id"])["job"]["log_chunk"]
+            self.assertIn("reason=colab_tunnel_unresponsive", rt_log)
+            self.assertIn("queue_wait_s=", rt_log)
+            self.assertIn("attempt_count=2", rt_log)
+            self.assertIn("exec_elapsed_s=", rt_log)
 
             # 5) Cancel-aware backoff: cancelling during retry backoff exits promptly without spawning retry 2
             cancel_calls = root / "cancel_calls.txt"
@@ -2522,6 +2571,490 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                 self.assertLess(time.monotonic() - t_c, 1.5, "cancel must interrupt retry backoff immediately")
             self.assertEqual(fin_cancel["status"], "cancelled", fin_cancel)
             self.assertEqual(len(cancel_calls.read_text().splitlines()), 1, "cancelled job must not retry")
+
+    def test_colab_compute_remote_timeout_strictly_shorter(self) -> None:
+        self.assertEqual(_compute_colab_remote_timeout(360.0), 352.0)
+        self.assertEqual(_compute_colab_remote_timeout(60.0), 54.0)
+        self.assertEqual(_compute_colab_remote_timeout(10.0), 9.0)
+        for t in (360.0, 60.0, 10.0, 5.5, 5.0, 3.0, 2.0, 1.0, 0.5, 0.2, 0.1, 0.05):
+            rt = _compute_colab_remote_timeout(t)
+            self.assertGreater(rt, 0.0, f"remote_timeout must be positive for {t}")
+            self.assertLess(rt, t, f"remote_timeout {rt} must be strictly shorter than {t}")
+
+    def test_colab_remote_wrapper_post_exit_grandchild_drain_and_reap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Case A: chatty grandchild writing every 50ms after parent exits 0
+            # must NOT extend _post_exit_deadline past 0.5s or turn exit 0 into 124!
+            chatty_pids = root / "chatty_pids.json"
+            chatty_tmp = chatty_pids.with_suffix(".json.tmp")
+            chatty_script = (
+                "import json, os, pathlib, signal, subprocess, sys, time\n"
+                "gc = subprocess.Popen([sys.executable, '-c', "
+                "'import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "\\nwhile True: sys.stdout.write(\"beat\\\\n\"); sys.stdout.flush(); time.sleep(0.05)'])\n"
+                f"pathlib.Path({str(chatty_tmp)!r}).write_text(json.dumps({{'pid': os.getpid(), 'grandchild': gc.pid}}))\n"
+                f"os.replace({str(chatty_tmp)!r}, {str(chatty_pids)!r})\n"
+                "print('parent-done', flush=True)\n"
+                "sys.exit(0)\n"
+            )
+            wrapper_a = _build_colab_exec_python(
+                [sys.executable, "-c", chatty_script],
+                timeout_sec=5.0,
+                kill_grace_sec=0.25,
+            )
+            t0 = time.monotonic()
+            proc_a = subprocess.Popen(
+                [sys.executable, "-"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                out_a, err_a = proc_a.communicate(input=wrapper_a, timeout=5.0)
+                elapsed_a = time.monotonic() - t0
+                self.assertEqual(proc_a.returncode, 0, f"stderr={err_a}")
+                self.assertLess(elapsed_a, 3.0, f"chatty grandchild extended post-exit drain: {elapsed_a:.2f}s")
+                self.assertIn("parent-done", out_a)
+                self.assertNotIn("__RP_REMOTE_TIMEOUT__", out_a)
+                self.assertIn("__RP_EXIT__=0", out_a.splitlines())
+                info_a = self._wait_read_json(chatty_pids, timeout_sec=2.0)
+                self._wait_pids_dead([info_a["grandchild"]], timeout_sec=2.0)
+            finally:
+                if proc_a.poll() is None:
+                    proc_a.kill()
+                    proc_a.wait(timeout=2.0)
+                self._force_kill_recorded(chatty_pids)
+
+            # Case B: quiet SIGTERM-ignoring grandchild holding stdout open after parent exits 0
+            # must be reaped via SIGTERM->SIGKILL after the 0.5s drain window.
+            quiet_pids = root / "quiet_pids.json"
+            quiet_script = (
+                "import json, os, pathlib, signal, subprocess, sys\n"
+                + self._atomic_pid_writer_py(quiet_pids, ignore_sigterm_grandchild=True)
+                + "print('quiet-parent-done', flush=True)\n"
+                "sys.exit(0)\n"
+            )
+            wrapper_b = _build_colab_exec_python(
+                [sys.executable, "-c", quiet_script],
+                timeout_sec=5.0,
+                kill_grace_sec=0.25,
+            )
+            t1 = time.monotonic()
+            proc_b = subprocess.Popen(
+                [sys.executable, "-"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                out_b, err_b = proc_b.communicate(input=wrapper_b, timeout=5.0)
+                elapsed_b = time.monotonic() - t1
+                self.assertEqual(proc_b.returncode, 0, f"stderr={err_b}")
+                self.assertLess(elapsed_b, 3.0, f"quiet grandchild stalled exit: {elapsed_b:.2f}s")
+                self.assertIn("quiet-parent-done", out_b)
+                self.assertNotIn("__RP_REMOTE_TIMEOUT__", out_b)
+                self.assertIn("__RP_EXIT__=0", out_b.splitlines())
+                info_b = self._wait_read_json(quiet_pids, timeout_sec=2.0)
+                self._wait_pids_dead([info_b["grandchild"]], timeout_sec=2.0)
+            finally:
+                if proc_b.poll() is None:
+                    proc_b.kill()
+                    proc_b.wait(timeout=2.0)
+                self._force_kill_recorded(quiet_pids)
+
+    def test_colab_remote_wrapper_self_timeout_kills_pgid_and_grandchild(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pids_file = root / "remote_watchdog_pids.json"
+            child_script = (
+                "import json, os, pathlib, signal, subprocess, sys, time\n"
+                + self._atomic_pid_writer_py(pids_file, ignore_sigterm_grandchild=True)
+                + "sys.stdout.write('partial-without-newline')\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(30)\n"
+            )
+            wrapper_py = _build_colab_exec_python(
+                [sys.executable, "-c", child_script],
+                timeout_sec=1.5,
+                kill_grace_sec=0.3,
+            )
+            # Execute the ACTUAL generated remote Python payload via real python3
+            t0 = time.monotonic()
+            proc = subprocess.Popen(
+                [sys.executable, "-"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                out, err = proc.communicate(input=wrapper_py, timeout=6.0)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(proc.returncode, 0, f"wrapper exited abnormally rc={proc.returncode} stderr={err}")
+                self.assertLess(elapsed, 4.0, f"remote self-timeout took too long: {elapsed:.2f}s")
+                lines = out.splitlines()
+                self.assertIn("__RP_START__", lines, f"missing __RP_START__ in {out!r}")
+                timeout_lines = [ln for ln in lines if ln.startswith("__RP_REMOTE_TIMEOUT__=")]
+                self.assertEqual(len(timeout_lines), 1, f"expected __RP_REMOTE_TIMEOUT__ on own line, got {out!r}")
+                reported_elapsed = float(timeout_lines[0].split("=", 1)[1])
+                self.assertGreater(reported_elapsed, 0.5)
+                self.assertIn("__RP_EXIT__=124", lines, f"expected __RP_EXIT__=124 on own line, got {out!r}")
+                self.assertIn("partial-without-newline", out)
+
+                info = self._wait_read_json(pids_file, timeout_sec=2.0)
+                self.assertNotEqual(info["pid"], proc.pid, "remote child must run in its own session/PGID")
+                self.assertEqual(info["pid"], info["sid"], "remote child must be session leader")
+                self._wait_pids_dead([info["pid"], info["grandchild"]], timeout_sec=2.0)
+                self.assertFalse(_pgid_is_alive(info["pid"]))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                self._force_kill_recorded(pids_file)
+
+            # End-to-end through FleetManager._exec_colab: remote timeout frees session for immediate follow-up
+            lock_dir = root / "gpu_locks"
+            pids_file_e2e = root / "remote_watchdog_e2e_pids.json"
+            fake_colab = root / "fake_colab_exec_live.py"
+            fake_colab.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "code = sys.stdin.read()\n"
+                "exec(compile(code, '<mock_colab>', 'exec'), {'__name__': '__main__'})\n",
+                encoding="utf-8",
+            )
+            fake_colab.chmod(0o755)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-wd": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "wd-l4",
+                        "gpu_index": 0,
+                    }
+                },
+            )
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data_wd",
+                colab_lock_dir=lock_dir,
+                colab_bin_resolver=lambda: str(fake_colab),
+                colab_env_builder=lambda: {**os.environ, "HOME": str(root / "fake_home")},
+                watchdog_interval_sec=60.0,
+                register_colab_hook=False,
+            )
+            e2e_child = (
+                "import json, os, pathlib, signal, subprocess, sys, time\n"
+                + self._atomic_pid_writer_py(pids_file_e2e, ignore_sigterm_grandchild=True)
+                + "print('working-before-timeout', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            try:
+                t1 = time.monotonic()
+                sub = mgr.submit_exec(
+                    node="colab-wd",
+                    pool="gpu_exec",
+                    cmd=[sys.executable, "-c", e2e_child],
+                    label="wd-hang",
+                    timeout_sec=2.0,
+                )
+                fin = _wait_for_job(mgr, sub["job_id"], timeout_sec=6.0)
+                e2e_elapsed = time.monotonic() - t1
+                self.assertEqual(fin["status"], "timeout", fin)
+                self.assertEqual(fin["exit_code"], 124, fin)
+                self.assertIn("colab_remote_timeout", fin["error"])
+                self.assertLess(e2e_elapsed, 5.0)
+                info2 = self._wait_read_json(pids_file_e2e, timeout_sec=2.0)
+                self._wait_pids_dead([info2["pid"], info2["grandchild"]], timeout_sec=2.0)
+                log_wd = mgr.get_job(sub["job_id"])["job"]["log_chunk"]
+                self.assertIn("working-before-timeout", log_wd)
+                self.assertNotIn("__RP_REMOTE_TIMEOUT__", log_wd)
+                self.assertNotIn("__RP_EXIT__", log_wd)
+                self.assertIn("reason=colab_remote_timeout", log_wd)
+                self.assertIn("queue_wait_s=", log_wd)
+                self.assertIn("attempt_count=1", log_wd)
+                self.assertIn("exec_elapsed_s=", log_wd)
+
+                # Follow-up exec on the SAME session succeeds immediately (kernel not wedged)
+                sub_next = mgr.submit_exec(
+                    node="colab-wd",
+                    pool="cpu_build",
+                    cmd=[sys.executable, "-c", "print('kernel-healthy-after-timeout')"],
+                    timeout_sec=5.0,
+                )
+                fin_next = _wait_for_job(mgr, sub_next["job_id"], timeout_sec=5.0)
+                self.assertEqual(fin_next["status"], "succeeded", fin_next)
+                self.assertIn(
+                    "kernel-healthy-after-timeout",
+                    mgr.get_job(sub_next["job_id"])["job"]["log_chunk"],
+                )
+            finally:
+                self._force_kill_recorded(pids_file_e2e)
+
+    def test_colab_remote_wrapper_sigterm_kills_child_pgid_and_restores_handler(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pids_file = root / "remote_sigterm_pids.json"
+            child_script = (
+                "import json, os, pathlib, signal, subprocess, sys, time\n"
+                + self._atomic_pid_writer_py(pids_file, ignore_sigterm_grandchild=True)
+                + "time.sleep(30)\n"
+            )
+            wrapper_py = _build_colab_exec_python(
+                [sys.executable, "-c", child_script],
+                timeout_sec=30.0,
+                kill_grace_sec=0.25,
+            )
+            driver = (
+                "import json, pathlib, signal, sys\n"
+                "def _sentinel(s, f): pass\n"
+                "signal.signal(signal.SIGTERM, _sentinel)\n"
+                + wrapper_py
+                + "assert signal.getsignal(signal.SIGTERM) is _sentinel, 'SIGTERM handler not restored!'\n"
+                + f"_info = json.loads(pathlib.Path({str(pids_file)!r}).read_text())\n"
+                + "_cpid = _info['pid']\n"
+                + "_cstat = pathlib.Path(f'/proc/{_cpid}/stat')\n"
+                + "if _cstat.exists():\n"
+                + "    _txt = _cstat.read_text()\n"
+                + "    _state = _txt[_txt.rfind(')') + 2:].split()[0]\n"
+                + "    assert _state != 'Z', f'direct child {_cpid} left as zombie inside persistent kernel!'\n"
+                + "print('HANDLER_RESTORED=1', flush=True)\n"
+            )
+            driver_path = root / "sigterm_driver.py"
+            driver_path.write_text(driver, encoding="utf-8")
+            proc = subprocess.Popen(
+                [sys.executable, str(driver_path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                info = self._wait_read_json(pids_file, timeout_sec=5.0)
+                os.kill(proc.pid, signal.SIGTERM)
+                out, err = proc.communicate(timeout=5.0)
+                self.assertEqual(proc.returncode, 0, f"stderr={err} out={out}")
+                self.assertIn("__RP_EXIT__=143", out)
+                self.assertIn("HANDLER_RESTORED=1", out)
+                self._wait_pids_dead([info["pid"], info["grandchild"]], timeout_sec=2.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                self._force_kill_recorded(pids_file)
+
+    def test_colab_read_timeout_startup_timeout_fails_fast_instead_of_360s(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            calls_file = root / "st_calls.txt"
+            pids_file = root / "st_pids.json"
+            fake_colab = root / "fake_colab_rt_then_hang.py"
+            fake_colab.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, subprocess, sys, time\n"
+                f"cf = pathlib.Path({str(calls_file)!r})\n"
+                "n = len(cf.read_text().splitlines()) + 1 if cf.exists() else 1\n"
+                "cf.write_text((cf.read_text() if cf.exists() else '') + f'{n}\\n')\n"
+                "_ = sys.stdin.read()\n"
+                "if n == 1:\n"
+                "    sys.stdout.write('ReadTimeout: HTTPSConnectionPool(...): Read timed out. (read timeout=10)\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    sys.exit(1)\n"
+                + self._atomic_pid_writer_py(pids_file, ignore_sigterm_grandchild=True)
+                + "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            fake_colab.chmod(0o755)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-st": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "st-l4",
+                        "gpu_index": 0,
+                    }
+                },
+            )
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data_st",
+                colab_lock_dir=root / "gpu_locks",
+                colab_bin_resolver=lambda: str(fake_colab),
+                colab_env_builder=lambda: dict(os.environ),
+                watchdog_interval_sec=60.0,
+                reap_grace_sec=0.4,
+                register_colab_hook=False,
+            )
+            try:
+                with (
+                    mock.patch("server.fleet._COLAB_READ_TIMEOUT_BACKOFF_SEC", 0.1),
+                    mock.patch("server.fleet._COLAB_READ_TIMEOUT_STARTUP_TIMEOUT_SEC", 0.5),
+                    mock.patch("server.fleet._COLAB_RETRY_WALL_BUDGET_SEC", 5.0),
+                ):
+                    t0 = time.monotonic()
+                    sub = mgr.submit_exec(
+                        node="colab-st",
+                        pool="gpu_exec",
+                        cmd=[sys.executable, "-c", "print('never')"],
+                        timeout_sec=360.0,
+                    )
+                    fin = _wait_for_job(mgr, sub["job_id"], timeout_sec=6.0)
+                    elapsed = time.monotonic() - t0
+                self.assertEqual(fin["status"], "failed", fin)
+                self.assertIn("colab_tunnel_unresponsive", fin["error"])
+                self.assertEqual(len(calls_file.read_text().splitlines()), 2)
+                self.assertLess(elapsed, 4.0, f"retry after ReadTimeout hung instead of failing fast: {elapsed:.2f}s")
+                info = self._wait_read_json(pids_file, timeout_sec=2.0)
+                self._wait_pids_dead([info["pid"], info["grandchild"]], timeout_sec=2.0)
+                log_st = mgr.get_job(sub["job_id"])["job"]["log_chunk"]
+                self.assertIn("reason=colab_tunnel_unresponsive", log_st)
+                self.assertIn("attempt_count=2", log_st)
+                self.assertIn("queue_wait_s=", log_st)
+                self.assertIn("exec_elapsed_s=", log_st)
+            finally:
+                self._force_kill_recorded(pids_file)
+
+    def test_colab_retry_wall_budget_stops_repeated_connection_drops(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            calls_file = root / "budget_calls.txt"
+            fake_colab = root / "fake_colab_budget_drop.py"
+            fake_colab.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys, time\n"
+                f"cf = pathlib.Path({str(calls_file)!r})\n"
+                "n = len(cf.read_text().splitlines()) + 1 if cf.exists() else 1\n"
+                "cf.write_text((cf.read_text() if cf.exists() else '') + f'{n}\\n')\n"
+                "_ = sys.stdin.read()\n"
+                "time.sleep(0.25)\n"
+                "sys.stdout.write('RuntimeError: Connection was lost.\\n')\n"
+                "sys.stdout.flush()\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_colab.chmod(0o755)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-b": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "budget-l4",
+                    }
+                },
+            )
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data_b",
+                colab_lock_dir=root / "gpu_locks",
+                colab_bin_resolver=lambda: str(fake_colab),
+                colab_env_builder=lambda: dict(os.environ),
+                register_colab_hook=False,
+            )
+            with (
+                mock.patch("server.fleet._COLAB_RETRY_WALL_BUDGET_SEC", 0.15),
+                mock.patch("server.fleet.random.uniform", return_value=0.05),
+            ):
+                sub = mgr.submit_exec(
+                    node="colab-b",
+                    pool="cpu_build",
+                    cmd=[sys.executable, "-c", "print('never')"],
+                    timeout_sec=360.0,
+                )
+                fin = _wait_for_job(mgr, sub["job_id"], timeout_sec=5.0)
+            self.assertEqual(fin["status"], "failed", fin)
+            self.assertIn("colab_transport_error", fin["error"])
+            self.assertEqual(len(calls_file.read_text().splitlines()), 1, "exhausted wall budget must stop retries immediately")
+
+            # Also verify retry_budget_deadline bounds a HUNG non-ReadTimeout retry attempt
+            # (attempt 1 drops with Connection was lost., attempt 2 hangs before __RP_START__).
+            hang_calls = root / "budget_hang_calls.txt"
+            hang_pids = root / "budget_hang_pids.json"
+            fake_hang = root / "fake_colab_budget_hang.py"
+            fake_hang.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, subprocess, sys, time\n"
+                f"cf = pathlib.Path({str(hang_calls)!r})\n"
+                "n = len(cf.read_text().splitlines()) + 1 if cf.exists() else 1\n"
+                "cf.write_text((cf.read_text() if cf.exists() else '') + f'{n}\\n')\n"
+                "_ = sys.stdin.read()\n"
+                "if n == 1:\n"
+                "    sys.stdout.write('RuntimeError: Connection was lost.\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    sys.exit(1)\n"
+                + self._atomic_pid_writer_py(hang_pids, ignore_sigterm_grandchild=True)
+                + "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            fake_hang.chmod(0o755)
+            mgr_hang = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data_bh",
+                colab_lock_dir=root / "gpu_locks",
+                colab_bin_resolver=lambda: str(fake_hang),
+                colab_env_builder=lambda: dict(os.environ),
+                watchdog_interval_sec=60.0,
+                reap_grace_sec=0.4,
+                register_colab_hook=False,
+            )
+            try:
+                with (
+                    mock.patch("server.fleet._COLAB_RETRY_WALL_BUDGET_SEC", 0.5),
+                    mock.patch("server.fleet.random.uniform", return_value=0.05),
+                ):
+                    t_h = time.monotonic()
+                    sub_h = mgr_hang.submit_exec(
+                        node="colab-b",
+                        pool="cpu_build",
+                        cmd=[sys.executable, "-c", "print('never')"],
+                        timeout_sec=360.0,
+                    )
+                    fin_h = _wait_for_job(mgr_hang, sub_h["job_id"], timeout_sec=5.0)
+                    elapsed_h = time.monotonic() - t_h
+                self.assertEqual(fin_h["status"], "failed", fin_h)
+                self.assertIn("colab_tunnel_unresponsive", fin_h["error"])
+                self.assertIn("retry budget", fin_h["error"])
+                self.assertNotIn("15.0s", fin_h["error"])
+                self.assertIn("remote watchdog bounds", fin_h["error"])
+                self.assertEqual(len(hang_calls.read_text().splitlines()), 2)
+                self.assertLess(elapsed_h, 3.0, f"hung non-ReadTimeout retry ignored wall budget: {elapsed_h:.2f}s")
+                info_h = self._wait_read_json(hang_pids, timeout_sec=2.0)
+                self._wait_pids_dead([info_h["pid"], info_h["grandchild"]], timeout_sec=2.0)
+            finally:
+                self._force_kill_recorded(hang_pids)
+
+            # Verify missing colab CLI emits diagnostic log line
+            mgr_missing = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data_miss",
+                colab_lock_dir=root / "gpu_locks",
+                colab_bin_resolver=lambda: None,
+                colab_env_builder=lambda: dict(os.environ),
+                register_colab_hook=False,
+            )
+            sub_m = mgr_missing.submit_exec(
+                node="colab-b",
+                pool="cpu_build",
+                cmd=["echo", "hi"],
+                timeout_sec=5.0,
+            )
+            fin_m = _wait_for_job(mgr_missing, sub_m["job_id"], timeout_sec=3.0)
+            self.assertEqual(fin_m["status"], "failed", fin_m)
+            log_m = mgr_missing.get_job(sub_m["job_id"])["job"]["log_chunk"]
+            self.assertIn("reason=colab_cli_not_found", log_m)
+            self.assertIn("queue_wait_s=", log_m)
+            self.assertIn("attempt_count=0", log_m)
+            self.assertIn("exec_elapsed_s=", log_m)
+            self.assertIn("rc=127", log_m)
 
 
 if __name__ == "__main__":
