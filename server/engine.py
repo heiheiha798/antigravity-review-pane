@@ -30,6 +30,7 @@ from server.conversations import (
     subagent_sort_key,
 )
 from server.dsh_setup import DSH_SETUP_MANAGER
+from server.fleet import FLEET_MANAGER
 from server.git_info import (
     discover_repos,
     get_commit_file_diff,
@@ -210,6 +211,7 @@ def build_local_snapshot(
         on_cli_ready=lambda: ENGINE.trigger_refresh(),
     )
     local_gpu = LOCAL_GPU_MANAGER.get_state()
+    fleet_state = FLEET_MANAGER.get_snapshot()
     dsh_setup = DSH_SETUP_MANAGER.get_state()
     colab_setup = COLAB_SETUP_MANAGER.get_state()
     colab_auth = COLAB_AUTH_MANAGER.get_state(
@@ -254,6 +256,7 @@ def build_local_snapshot(
             "inferred_repos": transcript_data["inferred_repos"],
         },
         "local_gpu": local_gpu,
+        "fleet": fleet_state,
         "dsh_setup": dsh_setup,
         "colab_setup": colab_setup,
         "colab_auth": colab_auth,
@@ -335,6 +338,22 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
                 (w.get("waiter_id"), w.get("label"))
                 for w in ((snap.get("local_gpu") or {}).get("waiters") or [])
             ],
+        ),
+        "fleet": sorted(
+            (
+                nid,
+                n.get("enabled"),
+                n.get("ssh_master"),
+                ((n.get("pools") or {}).get("cpu_build") or {}).get("running"),
+                ((n.get("pools") or {}).get("cpu_build") or {}).get("queued"),
+                ((n.get("pools") or {}).get("gpu_exec") or {}).get("running"),
+                ((n.get("pools") or {}).get("gpu_exec") or {}).get("queued"),
+                tuple(
+                    (j.get("id"), j.get("pool"), j.get("status"), j.get("label"))
+                    for j in (n.get("active_jobs") or [])
+                ),
+            )
+            for nid, n in ((snap.get("fleet") or {}).get("nodes") or {}).items()
         ),
         "colab": (
             (snap.get("colab_live") or {}).get("active_count"),
@@ -499,9 +518,11 @@ class BackgroundSnapshotEngine:
             return
         self._started = True
         COLAB_KEEPALIVE.start(on_change=self.trigger_refresh)
+        FLEET_MANAGER.start(store=STORE, on_change=self.trigger_refresh)
         threading.Thread(target=self._loop, name="review-pane-warmer", daemon=True).start()
 
     def stop(self) -> None:
+        FLEET_MANAGER.stop()
         COLAB_KEEPALIVE.stop()
         COLAB_POLLER.stop()
         PR_STATE_TRACKER.stop()
@@ -672,6 +693,7 @@ class BackgroundSnapshotEngine:
             sid = snap.get("active_session_id") or ""
             snap["ui_hash"] = get_ui_hash()
             snap["local_gpu"] = LOCAL_GPU_MANAGER.get_state()
+            snap["fleet"] = FLEET_MANAGER.get_snapshot()
             snap["dsh_setup"] = DSH_SETUP_MANAGER.get_state()
             snap["colab_setup"] = COLAB_SETUP_MANAGER.get_state()
             snap["plugin_update"] = SELF_UPDATE_MANAGER.get_state(on_change=self.trigger_refresh)
