@@ -54,18 +54,34 @@ colab_is_working() {
   "$cbin" version >/dev/null 2>&1 || "$cbin" --help >/dev/null 2>&1
 }
 
+unwrap_colab_target() {
+  local cbin="$1"
+  if [ -f "$cbin" ] && [ ! -L "$cbin" ] && grep -q "colab-wrapper-v1" "$cbin" 2>/dev/null; then
+    local target
+    target="$(sed -n "s/^TARGET_BIN='\(.*\)'$/\1/p" "$cbin" | head -n 1)"
+    target="${target//\'\\\'\'/\'}"
+    if [ -n "$target" ] && [ -x "$target" ]; then
+      echo "$target"
+      return 0
+    fi
+  fi
+  readlink -f "$cbin" 2>/dev/null || echo "$cbin"
+}
+
 find_existing_colab() {
-  local cand
+  local cand real_cand
   for cand in \
     "${COLAB_CLI_BIN:-}" \
-    "$COLAB_RUNTIME_DIR/bin/colab" \
     "$COLAB_VENV_DIR/bin/colab" \
+    "$COLAB_RUNTIME_DIR/bin/colab" \
     "$HOME/.local/bin/colab" \
     "$HOME/.local/colab-cli-venv/bin/colab" \
     "$(command -v colab 2>/dev/null || true)"; do
     [ -n "$cand" ] || continue
-    if colab_is_working "$cand"; then
-      echo "$cand"
+    real_cand="$(unwrap_colab_target "$cand")"
+    [ -n "$real_cand" ] || continue
+    if colab_is_working "$real_cand"; then
+      echo "$real_cand"
       return 0
     fi
   done
@@ -180,25 +196,59 @@ else
 fi
 
 mkdir -p "$COLAB_RUNTIME_DIR/bin"
-if [ "$(readlink -f "$INSTALLED_COLAB" 2>/dev/null || echo "$INSTALLED_COLAB")" != "$(readlink -f "$COLAB_RUNTIME_DIR/bin/colab" 2>/dev/null || echo "")" ]; then
-  ln -sfn "$INSTALLED_COLAB" "$COLAB_RUNTIME_DIR/bin/colab"
+WRAPPER_PATH="$COLAB_RUNTIME_DIR/bin/colab"
+REAL_TARGET="$(unwrap_colab_target "$INSTALLED_COLAB")"
+SHOULD_WRITE_WRAPPER=0
+if [ -n "$REAL_TARGET" ] && [ "$REAL_TARGET" != "$WRAPPER_PATH" ]; then
+  if [ -L "$WRAPPER_PATH" ]; then
+    # Upgrade legacy bare symlink to managed wrapper
+    SHOULD_WRITE_WRAPPER=1
+  else
+    WRAPPER_REAL="$(readlink -f "$WRAPPER_PATH" 2>/dev/null || echo "$WRAPPER_PATH")"
+    if [ "$REAL_TARGET" != "$WRAPPER_REAL" ]; then
+      SHOULD_WRITE_WRAPPER=1
+    fi
+  fi
+fi
+
+if [ "$SHOULD_WRITE_WRAPPER" -eq 1 ]; then
+  ESCAPED_TARGET="${REAL_TARGET//\'/\'\\\'\'}"
+  TMP_WRAPPER="$(mktemp "${COLAB_RUNTIME_DIR}/bin/.colab.wrapper.XXXXXX")"
+  cat > "$TMP_WRAPPER" <<EOF
+#!/usr/bin/env bash
+# Managed by Antigravity Review Pane (colab-wrapper-v1)
+# Guards ~/.config/colab-cli/token.json against silent deletion by keyring.backends.null.Keyring
+# and avoids 30s locked-keyring D-Bus waits when token.json fallback is active.
+TARGET_BIN='${ESCAPED_TARGET}'
+TOKEN_FILE="\${HOME}/.config/colab-cli/token.json"
+if [ -f "\$TOKEN_FILE" ]; then
+  case "\${PYTHON_KEYRING_BACKEND:-}" in
+    ""|keyring.backends.null.Keyring|keyring.backends.null.keyring|keyring.backends.null|null.Keyring|null.keyring|null)
+      export PYTHON_KEYRING_BACKEND="keyring.backends.fail.Keyring"
+      ;;
+  esac
+fi
+exec "\$TARGET_BIN" "\$@"
+EOF
+  chmod 0755 "$TMP_WRAPPER"
+  mv -f "$TMP_WRAPPER" "$WRAPPER_PATH"
 fi
 
 # Convenience symlink in ~/.local/bin if not already occupied by another working binary.
 mkdir -p "$HOME/.local/bin"
 if [ ! -e "$HOME/.local/bin/colab" ]; then
-  ln -sfn "$COLAB_RUNTIME_DIR/bin/colab" "$HOME/.local/bin/colab"
+  ln -sfn "$WRAPPER_PATH" "$HOME/.local/bin/colab"
 fi
 
 step "验证 colab CLI 可用性"
-COLAB_VER="$("$INSTALLED_COLAB" version 2>/dev/null || true)"
+COLAB_VER="$("$WRAPPER_PATH" version 2>/dev/null || "$INSTALLED_COLAB" version 2>/dev/null || true)"
 if [ -n "$COLAB_VER" ]; then
   echo "Verified colab CLI: ${COLAB_VER}"
 else
-  "$INSTALLED_COLAB" --help >/dev/null
-  echo "Verified colab CLI at ${INSTALLED_COLAB}"
+  "$WRAPPER_PATH" --help >/dev/null
+  echo "Verified colab CLI at ${WRAPPER_PATH}"
 fi
 
 step "安装完成"
-echo "Google Colab CLI is ready at: ${INSTALLED_COLAB}"
+echo "Google Colab CLI is ready at: ${WRAPPER_PATH} -> ${REAL_TARGET}"
 echo "Next step: run 'colab usage' (or 'colab sessions') in a terminal once to complete Google OAuth2 login, or configure gcloud ADC (--auth adc)."

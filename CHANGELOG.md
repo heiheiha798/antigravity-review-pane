@@ -3,6 +3,25 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.18] - 2026-12-24
+
+### New Features
+- **Protect `~/.config/colab-cli/token.json` from `null.Keyring` Silent Deletion (`bin/setup-colab`, `server/colab_auth.py`, `server/colab_setup.py`, `server/engine.py`)**:
+  - Replaced the bare `<colab-runtime>/bin/colab` symlink with an idempotent managed wrapper (`colab-wrapper-v1`) that automatically rewrites unset or `keyring.backends.null.Keyring` (`null.Keyring` / `null`) `PYTHON_KEYRING_BACKEND` values to `keyring.backends.fail.Keyring` whenever `~/.config/colab-cli/token.json` exists, preventing external agents or shell commands from triggering `colab_cli`'s silent `_remove_legacy_token()` deletion and eliminating 30s locked-keyring D-Bus stalls across all terminals.
+  - Auto-upgraded existing bare symlinks at `<colab-runtime>/bin/colab` on Review Pane startup and after saving `token.json` (`ensure_colab_bin_wrapper()`), while leaving non-symlink custom binaries untouched.
+
+### Major Infrastructure Changes
+- **Wrapper-Aware CLI Metadata & Python Resolution (`server/colab_setup.py`, `server/colab_auth.py`, `tests/test_review_pane.py`)**:
+  - Added `unwrap_colab_wrapper_target()` so `resolve_colab_python()` and fast dist-info `METADATA` version probing continue resolving the underlying venv cleanly through the wrapper.
+  - Normalized `PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring` to `keyring.backends.fail.Keyring` in `build_colab_subprocess_env()` whenever `token.json` exists.
+  - Added regression tests covering `null.Keyring` env normalization, live wrapper execution with/without `token.json`, metadata/python unwrapping, and idempotent `bin/setup-colab` runs.
+
+### Verification
+- Verified `python3 -m unittest discover -s tests -v`, `cd ui && npm run build`, independent read-only `dsh` review `VERDICT: SIGN-OFF`, and `scripts/create_release.py --tag v0.1.18 --check-versions --render-only`.
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.17] - 2026-12-23
 
 ### New Features
