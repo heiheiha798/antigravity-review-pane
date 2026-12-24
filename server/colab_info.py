@@ -20,6 +20,7 @@ from server.colab_auth import (
     classify_colab_error,
 )
 from server.colab_setup import get_colab_runtime_dir
+from server.fleet_ssh import make_pdeathsig_preexec, terminate_session_group
 
 COLAB_CONFIG_DIR = Path(
     os.environ.get("COLAB_CLI_CONFIG_DIR", str(Path.home() / ".config" / "colab-cli"))
@@ -183,6 +184,34 @@ def _unregister_own_colab_pid(pid: int | None) -> None:
     if isinstance(pid, int) and pid > 1:
         with _OWN_COLAB_PIDS_LOCK:
             _OWN_COLAB_PIDS.discard(pid)
+
+
+def _reap_colab_exec_timeout(proc: subprocess.Popen[str], *, timeout_sec: float = 1.0) -> None:
+    """Terminate a timed-out `colab exec` process group and bound pipe cleanup."""
+    try:
+        if isinstance(getattr(proc, "pid", None), int) and proc.pid > 1:
+            terminate_session_group(proc, timeout_sec=timeout_sec, allow_reaped_pgid=True)
+        else:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        try:
+            proc.communicate(timeout=1.0)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    finally:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except (OSError, ValueError):
+                    pass
+        try:
+            if proc.poll() is None:
+                proc.wait(timeout=0.2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 def _parse_colab_telemetry_stdout(stdout: str) -> dict[str, Any] | None:
@@ -1209,6 +1238,8 @@ def probe_colab_sessions_telemetry(
                 stderr=subprocess.PIPE,
                 text=True,
                 env=env,
+                start_new_session=True,
+                preexec_fn=make_pdeathsig_preexec(os.getpid()),
             )
             _register_own_colab_pid(proc.pid)
             with _PROBE_PROCS_LOCK:
@@ -1224,8 +1255,7 @@ def probe_colab_sessions_telemetry(
                     timeout=35.0,
                 )
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
+                _reap_colab_exec_timeout(proc, timeout_sec=1.0)
                 errors[name] = "colab exec 探测超时 (35s)"
                 continue
             if _is_session_stopping(name) or _session_stopped_at(name) >= probe_started_mono:
@@ -1693,6 +1723,8 @@ class ColabPollerManager:
                                 stderr=subprocess.PIPE,
                                 text=True,
                                 env=env,
+                                start_new_session=True,
+                                preexec_fn=make_pdeathsig_preexec(os.getpid()),
                             )
                             _register_own_colab_pid(probe_proc.pid)
                             with self._lock:
@@ -1709,8 +1741,8 @@ class ColabPollerManager:
                                     timeout=45.0,
                                 )
                             except subprocess.TimeoutExpired:
-                                probe_proc.kill()
-                                probe_out, _ = probe_proc.communicate()
+                                _reap_colab_exec_timeout(probe_proc, timeout_sec=1.0)
+                                probe_out = ""
                             finally:
                                 _unregister_own_colab_pid(probe_proc.pid)
                                 with self._lock:
@@ -2083,6 +2115,8 @@ class ColabKeepaliveManager:
                     stderr=subprocess.PIPE,
                     text=True,
                     env=env,
+                    start_new_session=True,
+                    preexec_fn=make_pdeathsig_preexec(os.getpid()),
                 )
                 _register_own_colab_pid(proc.pid)
                 with self._lock:
@@ -2099,8 +2133,7 @@ class ColabKeepaliveManager:
                         timeout=45.0,
                     )
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.communicate()
+                    _reap_colab_exec_timeout(proc, timeout_sec=1.0)
                     raise
                 finally:
                     _unregister_own_colab_pid(proc.pid)

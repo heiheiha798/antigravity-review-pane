@@ -1744,6 +1744,7 @@ class FleetManager:
     def _exec_local(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> None:
         lease_id = ""
         gpu_mgr = self._effective_gpu_manager()
+        final_status: tuple[str, str | None, int | None] | None = None
         try:
             if job.pool == "gpu_exec" and cfg.gpu_mode == "held":
                 deadline = time.monotonic() + job.timeout_sec
@@ -1765,20 +1766,17 @@ class FleetManager:
                         break
                     reason = str(res.get("reason") or "")
                     if reason not in ("busy", "no_held_gpu", "numa_busy"):
-                        self._set_job_status(
-                            job,
+                        final_status = (
                             "failed",
-                            error=str(res.get("error") or f"GPU lease acquire failed: {reason}"),
-                            exit_code=1,
-                            finished=True,
+                            str(res.get("error") or f"GPU lease acquire failed: {reason}"),
+                            1,
                         )
                         return
                     if time.monotonic() >= deadline:
-                        self._set_job_status(
-                            job,
+                        final_status = (
                             "timeout",
-                            error=f"timeout waiting for local GPU lease ({reason})",
-                            finished=True,
+                            f"timeout waiting for local GPU lease ({reason})",
+                            None,
                         )
                         return
                     job.cancel_event.wait(timeout=0.2)
@@ -1786,7 +1784,7 @@ class FleetManager:
                 if job.cancel_event.is_set():
                     reason = job.cancel_reason or "cancelled"
                     status = "timeout" if reason.startswith("timeout") else "cancelled"
-                    self._set_job_status(job, status, error=reason, finished=True)
+                    final_status = (status, reason, None)
                     return
 
             env = dict(os.environ)
@@ -1826,11 +1824,11 @@ class FleetManager:
             if job.cancel_event.is_set():
                 reason = job.cancel_reason or "cancelled"
                 status = "timeout" if reason.startswith("timeout") else "cancelled"
-                self._set_job_status(job, status, error=reason, exit_code=rc, finished=True)
+                final_status = (status, reason, rc)
             elif rc == 0:
-                self._set_job_status(job, "succeeded", exit_code=0, finished=True)
+                final_status = ("succeeded", None, 0)
             else:
-                self._set_job_status(job, "failed", exit_code=rc, finished=True)
+                final_status = ("failed", None, rc)
         finally:
             with job.updated_cond:
                 cur_proc = job.proc
@@ -1845,6 +1843,9 @@ class FleetManager:
                     gpu_mgr.release_lease(lease_id, on_change=self._on_change)
                 except Exception:
                     pass
+            if final_status is not None:
+                st, err_msg, exit_c = final_status
+                self._set_job_status(job, st, error=err_msg, exit_code=exit_c, finished=True)
 
     def _expand_remote_cmd(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> list[str]:
         if job.pool != "gpu_exec" or not cfg.gpu_lease_cmd:
@@ -2292,6 +2293,20 @@ class FleetManager:
                 self.cancel_job(rec.id, reason=f"timeout waiting in queue after {rec.timeout_sec:.1f}s")
         return cancelled
 
+    @staticmethod
+    def _incomplete_utf8_tail_len(raw: bytes) -> int:
+        """Return length (1..3) of a valid incomplete trailing UTF-8 sequence, else 0."""
+        if not raw or raw[-1] < 0x80:
+            return 0
+        for k in range(1, min(3, len(raw)) + 1):
+            try:
+                raw[-k:].decode("utf-8", errors="strict")
+                return 0
+            except UnicodeDecodeError as exc:
+                if exc.start == 0 and exc.end == k and exc.reason == "unexpected end of data":
+                    return k
+        return 0
+
     def _read_log_chunk(self, log_path: str, *, offset: int, limit: int) -> tuple[str, int, int]:
         if not log_path:
             return "", 0, 0
@@ -2307,6 +2322,10 @@ class FleetManager:
                 raw = fh.read(safe_limit)
         except OSError:
             return "", safe_offset, file_size
+        if raw and (safe_offset + len(raw)) < file_size:
+            tail_len = self._incomplete_utf8_tail_len(raw)
+            if 0 < tail_len < len(raw):
+                raw = raw[:-tail_len]
         return raw.decode("utf-8", errors="replace"), safe_offset + len(raw), file_size
 
     def get_job(
