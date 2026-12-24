@@ -14,6 +14,7 @@ import random
 import selectors
 import shlex
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -147,6 +148,7 @@ class FleetNodeConfig:
     cuda_home: str = ""
     cuda_arch: str = ""
     gpu_index: int | None = None
+    gpu_indices: list[int] = dataclasses.field(default_factory=list)
     numa_node: int | None = None
     compile_cpu_count: int | None = None
     cpu_build_limit: int = 2
@@ -156,6 +158,21 @@ class FleetNodeConfig:
     forbid_flags: list[str] = dataclasses.field(default_factory=list)
     forbid_gpus: list[int] = dataclasses.field(default_factory=list)
     notes: str = ""
+
+    def configured_gpu_indices(self) -> list[int]:
+        if self.gpu_indices:
+            return list(self.gpu_indices)
+        if self.gpu_index is not None:
+            return [int(self.gpu_index)]
+        return []
+
+    def eligible_gpu_indices(self) -> list[int]:
+        return [g for g in self.configured_gpu_indices() if g not in self.forbid_gpus]
+
+    def gpu_exec_limit(self) -> int:
+        if self.transport == "local" and self.gpu_indices:
+            return len(self.eligible_gpu_indices())
+        return 1
 
 
 def resolve_fleet_config_path(explicit: Path | str | None = None) -> Path | None:
@@ -237,6 +254,14 @@ def _parse_node_config(node_id: str, raw: dict[str, Any]) -> FleetNodeConfig | N
         if isinstance(forbid_flags_raw, list)
         else []
     )
+    gpu_indices_raw = raw.get("gpu_indices")
+    gpu_indices: list[int] = []
+    if isinstance(gpu_indices_raw, list):
+        for x in gpu_indices_raw:
+            iv = _parse_int_opt(x)
+            if iv is not None and iv >= 0 and iv not in gpu_indices:
+                gpu_indices.append(iv)
+
     forbid_gpus_raw = raw.get("forbid_gpus")
     forbid_gpus: list[int] = []
     if isinstance(forbid_gpus_raw, list):
@@ -259,6 +284,7 @@ def _parse_node_config(node_id: str, raw: dict[str, Any]) -> FleetNodeConfig | N
         cuda_home=str(raw.get("cuda_home") or "").strip(),
         cuda_arch=str(raw.get("cuda_arch") or "").strip(),
         gpu_index=_parse_int_opt(raw.get("gpu_index")),
+        gpu_indices=gpu_indices,
         numa_node=_parse_int_opt(raw.get("numa_node")),
         compile_cpu_count=_parse_int_opt(raw.get("compile_cpu_count")),
         cpu_build_limit=cpu_build_limit,
@@ -269,6 +295,68 @@ def _parse_node_config(node_id: str, raw: dict[str, Any]) -> FleetNodeConfig | N
         forbid_gpus=forbid_gpus,
         notes=str(raw.get("notes") or "").strip(),
     )
+
+
+def _stat_config_signature(path: Path | None) -> tuple[str, int, int, int, int, int] | None:
+    if path is None:
+        return None
+    try:
+        resolved = str(path.resolve())
+        st = path.stat()
+    except OSError:
+        return None
+    return (
+        resolved,
+        int(st.st_dev),
+        int(st.st_ino),
+        int(st.st_mtime_ns),
+        int(st.st_ctime_ns),
+        int(st.st_size),
+    )
+
+
+def _load_fleet_config_strict(
+    explicit: Path | str | None = None,
+) -> tuple[str, tuple[str, int, int, int, int, int] | None, dict[str, FleetNodeConfig]]:
+    """Load and validate fleet config atomically per open fd; raises on invalid content."""
+    cfg_path = resolve_fleet_config_path(explicit)
+    if cfg_path is None:
+        return "", None, {}
+    resolved = str(cfg_path.resolve())
+    with cfg_path.open("rb") as fh:
+        st = os.fstat(fh.fileno())
+        raw_bytes = fh.read()
+    sig = (
+        resolved,
+        int(st.st_dev),
+        int(st.st_ino),
+        int(st.st_mtime_ns),
+        int(st.st_ctime_ns),
+        int(st.st_size),
+    )
+    raw_text = raw_bytes.decode("utf-8")
+    payload = json.loads(raw_text)
+    if not isinstance(payload, dict):
+        raise ValueError("fleet config root must be a JSON object")
+    if "hosts" in payload:
+        hosts_raw = payload["hosts"]
+        if not isinstance(hosts_raw, dict):
+            raise ValueError("fleet config 'hosts' must be a JSON object")
+    elif "nodes" in payload:
+        hosts_raw = payload["nodes"]
+        if not isinstance(hosts_raw, dict):
+            raise ValueError("fleet config 'nodes' must be a JSON object")
+    else:
+        hosts_raw = {}
+    nodes: dict[str, FleetNodeConfig] = {}
+    for nid, entry in hosts_raw.items():
+        clean_id = str(nid).strip()
+        if not clean_id:
+            continue
+        parsed = _parse_node_config(clean_id, entry)
+        if parsed is not None:
+            nodes[clean_id] = parsed
+    return str(cfg_path), sig, nodes
 
 
 def load_fleet_config(explicit: Path | str | None = None) -> tuple[str, dict[str, FleetNodeConfig]]:
@@ -789,6 +877,9 @@ class _FleetJobRecord:
     ssh_target: str = ""
     ssh_extra_options: tuple[str, ...] = ()
     ssh_env: dict[str, str] | None = None
+    auto_gpu: bool = False
+    auto_gpu_candidates: tuple[int, ...] = ()
+    queue_seq: int = 0
 
     def to_summary_dict(self, *, now: float | None = None, queue_pos: int = 0) -> dict[str, Any]:
         ts = time.time() if now is None else now
@@ -828,6 +919,7 @@ class _NodeRuntime:
         self.cpu_queue: collections.deque[str] = collections.deque()
         self.gpu_running_by_idx: dict[int, str] = {}
         self.gpu_queue: collections.deque[str] = collections.deque()
+        self.gpu_queue_seq: int = 0
 
 
 class _ColabFlockGuard:
@@ -992,7 +1084,10 @@ class FleetManager:
         self._register_colab_hook = register_colab_hook
 
         self._lock = threading.Lock()
+        self._reload_lock = threading.Lock()
         self._config_path = ""
+        self._config_sig: tuple[str, int, int, int, int, int] | None = None
+        self._last_failed_sig: tuple[str, int, int, int, int, int] | None = None
         self._nodes: dict[str, FleetNodeConfig] = {}
         self._node_runtimes: dict[str, _NodeRuntime] = {}
         self._jobs: dict[str, _FleetJobRecord] = {}
@@ -1007,7 +1102,7 @@ class FleetManager:
         self._stop_event = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
 
-        self.reload_config()
+        self._do_reload(strict=False, force=True, notify=False)
 
     def _effective_gpu_manager(self) -> LocalGPUManager:
         return self._gpu_manager if self._gpu_manager is not None else LOCAL_GPU_MANAGER
@@ -1044,14 +1139,84 @@ class FleetManager:
         except Exception:
             pass
 
-    def reload_config(self) -> tuple[str, dict[str, FleetNodeConfig]]:
-        cfg_path, nodes = load_fleet_config(self._explicit_config_path)
+    def _current_config_sig(self) -> tuple[str, int, int, int, int, int] | None:
+        cfg_path = resolve_fleet_config_path(self._explicit_config_path)
+        return _stat_config_signature(cfg_path)
+
+    def _do_reload(
+        self,
+        *,
+        strict: bool = False,
+        force: bool = True,
+        notify: bool = True,
+    ) -> tuple[str, dict[str, FleetNodeConfig]]:
+        changed = False
+        result_path = ""
+        result_nodes: dict[str, FleetNodeConfig] = {}
+        with self._reload_lock:
+            cur_sig = self._current_config_sig()
+            if not force:
+                with self._lock:
+                    if cur_sig == self._config_sig:
+                        return self._config_path, dict(self._nodes)
+                    if cur_sig is not None and cur_sig == self._last_failed_sig:
+                        return self._config_path, dict(self._nodes)
+
+            try:
+                cfg_path, new_sig, nodes = _load_fleet_config_strict(self._explicit_config_path)
+            except Exception as exc:
+                cfg_cand = resolve_fleet_config_path(self._explicit_config_path)
+                failed_sig = cur_sig if cur_sig is not None else _stat_config_signature(cfg_cand)
+                with self._lock:
+                    if failed_sig is not None:
+                        self._last_failed_sig = failed_sig
+                    last_path = self._config_path
+                    last_nodes = dict(self._nodes)
+                label_path = str(cfg_cand) if cfg_cand is not None else (last_path or "<unknown>")
+                if strict:
+                    raise FleetValidationError(
+                        f"Failed to reload fleet config {label_path}: {exc}",
+                        status_code=400,
+                        reason="invalid_config",
+                    ) from exc
+                sys.stderr.write(
+                    f"[review-pane-fleet] failed to reload config {label_path}: {exc}; "
+                    f"keeping last-known-good config\n"
+                )
+                return last_path, last_nodes
+
+            with self._lock:
+                if cfg_path != self._config_path or nodes != self._nodes:
+                    changed = True
+                self._config_path = cfg_path
+                self._config_sig = new_sig
+                self._last_failed_sig = None
+                self._nodes = nodes
+                for nid in nodes:
+                    self._node_runtimes.setdefault(nid, _NodeRuntime())
+            result_path = cfg_path
+            result_nodes = dict(nodes)
+        if notify and changed:
+            self._notify_change()
+        return result_path, result_nodes
+
+    def _maybe_reload_config(self) -> None:
+        cur_sig = self._current_config_sig()
         with self._lock:
-            self._config_path = cfg_path
-            self._nodes = nodes
-            for nid in nodes:
-                self._node_runtimes.setdefault(nid, _NodeRuntime())
-        return cfg_path, dict(nodes)
+            if cur_sig == self._config_sig:
+                return
+            if cur_sig is not None and cur_sig == self._last_failed_sig:
+                return
+        self._do_reload(strict=False, force=False, notify=True)
+
+    def reload_config(self, *, strict: bool = False) -> tuple[str, dict[str, FleetNodeConfig]]:
+        return self._do_reload(strict=strict, force=True, notify=True)
+
+    def reload_nodes(self, *, refresh_ssh: bool = False) -> dict[str, Any]:
+        self.reload_config(strict=True)
+        payload = self._build_nodes_payload(refresh_ssh=refresh_ssh, blocking_ssh=refresh_ssh)
+        payload["reloaded"] = True
+        return payload
 
     def _get_node_runtime(self, node_id: str) -> _NodeRuntime:
         with self._lock:
@@ -1446,10 +1611,11 @@ class FleetManager:
                 with rt.cond:
                     cpu_run = list(rt.cpu_running)
                     cpu_q = list(rt.cpu_queue)
-                    gpu_run = list(rt.gpu_running_by_idx.values())
+                    gpu_run_by_idx = dict(rt.gpu_running_by_idx)
+                    gpu_run = list(gpu_run_by_idx.values())
                     gpu_q = list(rt.gpu_queue)
             else:
-                cpu_run, cpu_q, gpu_run, gpu_q = [], [], [], []
+                cpu_run, cpu_q, gpu_run_by_idx, gpu_run, gpu_q = [], [], {}, [], []
 
             active_job_ids = [*cpu_run, *gpu_run, *cpu_q, *gpu_q]
             active_jobs: list[dict[str, Any]] = []
@@ -1468,6 +1634,11 @@ class FleetManager:
             holder_summary = None
             if holder_job_id and holder_job_id in jobs_map:
                 holder_summary = jobs_map[holder_job_id].to_summary_dict(now=now_wall)
+            holders_by_gpu = {
+                str(gidx): jobs_map[jid].to_summary_dict(now=now_wall)
+                for gidx, jid in sorted(gpu_run_by_idx.items())
+                if jid in jobs_map
+            }
 
             nodes_out[nid] = {
                 "id": nid,
@@ -1479,6 +1650,7 @@ class FleetManager:
                 "effective_colab_transport": eff_colab_transport,
                 "cuda_arch": cfg.cuda_arch or None,
                 "gpu_index": cfg.gpu_index,
+                "gpu_indices": cfg.configured_gpu_indices(),
                 "numa_node": cfg.numa_node,
                 "gpu_mode": cfg.gpu_mode,
                 "ssh_master": ssh_master,
@@ -1493,9 +1665,83 @@ class FleetManager:
                     },
                     "gpu_exec": {
                         "running": len(gpu_run),
-                        "limit": 1,
+                        "limit": cfg.gpu_exec_limit(),
                         "queued": len(gpu_q),
                         "holder": holder_summary,
+                        "holders": holders_by_gpu,
+                        "jobs": [*gpu_run, *gpu_q],
+                    },
+                },
+                "active_jobs": active_jobs,
+            }
+
+        # Keep active/queued jobs on removed nodes visible until they drain cleanly.
+        for nid, rt in runtimes.items():
+            if nid in nodes_out:
+                continue
+            with rt.cond:
+                cpu_run = list(rt.cpu_running)
+                cpu_q = list(rt.cpu_queue)
+                gpu_run_by_idx = dict(rt.gpu_running_by_idx)
+                gpu_run = list(gpu_run_by_idx.values())
+                gpu_q = list(rt.gpu_queue)
+            active_job_ids = [*cpu_run, *gpu_run, *cpu_q, *gpu_q]
+            if not active_job_ids:
+                continue
+            active_jobs = []
+            for jid in active_job_ids:
+                rec = jobs_map.get(jid)
+                if rec is None:
+                    continue
+                qpos = 0
+                if rec.pool == "cpu_build" and jid in cpu_q:
+                    qpos = cpu_q.index(jid) + 1
+                elif rec.pool == "gpu_exec" and jid in gpu_q:
+                    qpos = gpu_q.index(jid) + 1
+                active_jobs.append(rec.to_summary_dict(now=now_wall, queue_pos=qpos))
+            if not active_jobs:
+                continue
+            holder_job_id = gpu_run[0] if gpu_run else None
+            holder_summary = (
+                jobs_map[holder_job_id].to_summary_dict(now=now_wall)
+                if holder_job_id and holder_job_id in jobs_map
+                else None
+            )
+            holders_by_gpu = {
+                str(gidx): jobs_map[jid].to_summary_dict(now=now_wall)
+                for gidx, jid in sorted(gpu_run_by_idx.items())
+                if jid in jobs_map
+            }
+            nodes_out[nid] = {
+                "id": nid,
+                "enabled": False,
+                "removed": True,
+                "transport": "unknown",
+                "ssh_target": None,
+                "colab_session": None,
+                "colab_transport": None,
+                "effective_colab_transport": None,
+                "cuda_arch": None,
+                "gpu_index": None,
+                "gpu_indices": [],
+                "numa_node": None,
+                "gpu_mode": "unknown",
+                "ssh_master": "n/a",
+                "forbid_flags": [],
+                "forbid_gpus": [],
+                "pools": {
+                    "cpu_build": {
+                        "running": len(cpu_run),
+                        "limit": 0,
+                        "queued": len(cpu_q),
+                        "jobs": [*cpu_run, *cpu_q],
+                    },
+                    "gpu_exec": {
+                        "running": len(gpu_run),
+                        "limit": 0,
+                        "queued": len(gpu_q),
+                        "holder": holder_summary,
+                        "holders": holders_by_gpu,
                         "jobs": [*gpu_run, *gpu_q],
                     },
                 },
@@ -1509,10 +1755,12 @@ class FleetManager:
         }
 
     def get_nodes_state(self, *, refresh_ssh: bool = False) -> dict[str, Any]:
+        self._maybe_reload_config()
         return self._build_nodes_payload(refresh_ssh=refresh_ssh, blocking_ssh=refresh_ssh)
 
     def get_snapshot(self) -> dict[str, Any]:
         """Fast non-blocking snapshot for UI engine polling."""
+        self._maybe_reload_config()
         return self._build_nodes_payload(refresh_ssh=False, blocking_ssh=False)
 
     def _build_env_and_cwd(
@@ -1524,6 +1772,7 @@ class FleetManager:
         worktree: str,
         gpu_index: int | None,
         label: str,
+        defer_gpu_template: bool = False,
     ) -> tuple[str, dict[str, str]]:
         """Single source of truth for template expansion used by BOTH validation and enqueue."""
         effective_cwd = (
@@ -1544,10 +1793,11 @@ class FleetManager:
             "repo_root": node_cfg.repo_root,
             "cuda_home": node_cfg.cuda_home,
             "python_bin": node_cfg.python_bin or "python3",
-            "gpu": str(gpu_index if gpu_index is not None else 0),
             "label": label or "job",
             "cwd": effective_cwd,
         }
+        if not defer_gpu_template:
+            tmpl_ctx["gpu"] = str(gpu_index if gpu_index is not None else 0)
         merged_env: dict[str, str] = {}
         for k, v in node_cfg.env.items():
             merged_env[k] = _expand_template(v, tmpl_ctx)
@@ -1567,7 +1817,7 @@ class FleetManager:
         worktree: str = "",
         cwd: str = "",
         label: str = "",
-    ) -> tuple[int | None, str, dict[str, str]]:
+    ) -> tuple[int | None, bool, str, dict[str, str]]:
         if not node_cfg.enabled:
             raise FleetValidationError(
                 f"Node {node_cfg.node_id!r} is disabled in fleet config",
@@ -1597,12 +1847,19 @@ class FleetManager:
             )
 
         # Enforce forbid_gpus across BOTH pools for explicit request args / cmd
-        if gpu_index is not None and gpu_index in node_cfg.forbid_gpus:
-            raise FleetValidationError(
-                f"GPU {gpu_index} is forbidden on node {node_cfg.node_id!r}",
-                status_code=400,
-                reason="forbidden_gpu",
-            )
+        if gpu_index is not None:
+            if gpu_index < 0:
+                raise FleetValidationError(
+                    f"Invalid gpu_index: {gpu_index}",
+                    status_code=400,
+                    reason="invalid_gpu",
+                )
+            if gpu_index in node_cfg.forbid_gpus:
+                raise FleetValidationError(
+                    f"GPU {gpu_index} is forbidden on node {node_cfg.node_id!r}",
+                    status_code=400,
+                    reason="forbidden_gpu",
+                )
         for g in _extract_gpu_indices_from_cmd(cmd):
             if g in node_cfg.forbid_gpus:
                 raise FleetValidationError(
@@ -1610,16 +1867,57 @@ class FleetManager:
                     status_code=400,
                     reason="forbidden_gpu",
                 )
+            if (
+                pool == "gpu_exec"
+                and node_cfg.transport == "local"
+                and node_cfg.gpu_indices
+                and g not in node_cfg.gpu_indices
+            ):
+                raise FleetValidationError(
+                    f"GPU {g} in cmd is not in allowed gpu_indices {node_cfg.gpu_indices} "
+                    f"on node {node_cfg.node_id!r}",
+                    status_code=400,
+                    reason="gpu_not_allowed",
+                )
 
         effective_gpu: int | None = None
+        auto_gpu = False
         if pool == "gpu_exec":
-            effective_gpu = gpu_index if gpu_index is not None else node_cfg.gpu_index
-            if effective_gpu is not None and effective_gpu in node_cfg.forbid_gpus:
-                raise FleetValidationError(
-                    f"GPU {effective_gpu} is forbidden on node {node_cfg.node_id!r}",
-                    status_code=400,
-                    reason="forbidden_gpu",
-                )
+            if gpu_index is not None:
+                if (
+                    node_cfg.transport == "local"
+                    and node_cfg.gpu_indices
+                    and gpu_index not in node_cfg.gpu_indices
+                ):
+                    raise FleetValidationError(
+                        f"GPU {gpu_index} is not in allowed gpu_indices {node_cfg.gpu_indices} "
+                        f"on node {node_cfg.node_id!r}",
+                        status_code=400,
+                        reason="gpu_not_allowed",
+                    )
+                effective_gpu = gpu_index
+            elif node_cfg.transport == "local" and node_cfg.gpu_indices:
+                eligible = node_cfg.eligible_gpu_indices()
+                if not eligible:
+                    raise FleetValidationError(
+                        f"All configured GPUs {node_cfg.gpu_indices} are forbidden "
+                        f"on node {node_cfg.node_id!r}",
+                        status_code=400,
+                        reason="forbidden_gpu",
+                    )
+                if len(eligible) == 1:
+                    effective_gpu = eligible[0]
+                else:
+                    effective_gpu = None
+                    auto_gpu = True
+            else:
+                effective_gpu = node_cfg.gpu_index
+                if effective_gpu is not None and effective_gpu in node_cfg.forbid_gpus:
+                    raise FleetValidationError(
+                        f"GPU {effective_gpu} is forbidden on node {node_cfg.node_id!r}",
+                        status_code=400,
+                        reason="forbidden_gpu",
+                    )
 
         # Build the EXACT cwd and merged_env that _enqueue_job will execute with,
         # so `{gpu}`, `{worktree}`, `{cwd}`, `{label}` expansion can never diverge!
@@ -1630,14 +1928,90 @@ class FleetManager:
             worktree=worktree,
             gpu_index=effective_gpu,
             label=label,
+            defer_gpu_template=auto_gpu,
         )
-        for g in _extract_gpu_indices_from_env(env) + _extract_gpu_indices_from_env(merged_env):
+        env_gpu_indices = _extract_gpu_indices_from_env(env) + _extract_gpu_indices_from_env(merged_env)
+        for g in env_gpu_indices:
             if g in node_cfg.forbid_gpus:
                 raise FleetValidationError(
                     f"GPU {g} in CUDA_VISIBLE_DEVICES is forbidden on node {node_cfg.node_id!r}",
                     status_code=400,
                     reason="forbidden_gpu",
                 )
+            if (
+                pool == "gpu_exec"
+                and node_cfg.transport == "local"
+                and node_cfg.gpu_indices
+                and g not in node_cfg.gpu_indices
+            ):
+                raise FleetValidationError(
+                    f"GPU {g} in CUDA_VISIBLE_DEVICES is not in allowed gpu_indices "
+                    f"{node_cfg.gpu_indices} on node {node_cfg.node_id!r}",
+                    status_code=400,
+                    reason="gpu_not_allowed",
+                )
+
+        if pool == "gpu_exec" and node_cfg.transport == "local" and node_cfg.gpu_indices:
+            dedup_env_gpus = sorted(set(env_gpu_indices))
+            if dedup_env_gpus:
+                if auto_gpu:
+                    if len(dedup_env_gpus) != 1:
+                        raise FleetValidationError(
+                            f"CUDA_VISIBLE_DEVICES {dedup_env_gpus} conflicts with single-slot "
+                            f"auto allocation on node {node_cfg.node_id!r}",
+                            status_code=400,
+                            reason="gpu_conflict",
+                        )
+                    # Pin slot allocation to the explicit literal CUDA_VISIBLE_DEVICES GPU
+                    # so pool exclusivity and runtime env always agree.
+                    effective_gpu = dedup_env_gpus[0]
+                    auto_gpu = False
+                    effective_cwd, merged_env = self._build_env_and_cwd(
+                        node_cfg,
+                        cwd=cwd,
+                        env=env,
+                        worktree=worktree,
+                        gpu_index=effective_gpu,
+                        label=label,
+                        defer_gpu_template=False,
+                    )
+                elif effective_gpu is not None and any(g != effective_gpu for g in dedup_env_gpus):
+                    raise FleetValidationError(
+                        f"CUDA_VISIBLE_DEVICES {dedup_env_gpus} conflicts with allocated "
+                        f"GPU {effective_gpu} on node {node_cfg.node_id!r}",
+                        status_code=400,
+                        reason="gpu_conflict",
+                    )
+            cmd_gpu_indices = sorted(set(_extract_gpu_indices_from_cmd(cmd)))
+            if cmd_gpu_indices:
+                if auto_gpu:
+                    if len(cmd_gpu_indices) != 1:
+                        raise FleetValidationError(
+                            f"GPU {cmd_gpu_indices} in cmd conflicts with single-slot "
+                            f"auto allocation on node {node_cfg.node_id!r}",
+                            status_code=400,
+                            reason="gpu_conflict",
+                        )
+                    # Pin slot allocation to the single literal GPU in cmd so pool
+                    # exclusivity and runtime command always agree.
+                    effective_gpu = cmd_gpu_indices[0]
+                    auto_gpu = False
+                    effective_cwd, merged_env = self._build_env_and_cwd(
+                        node_cfg,
+                        cwd=cwd,
+                        env=env,
+                        worktree=worktree,
+                        gpu_index=effective_gpu,
+                        label=label,
+                        defer_gpu_template=False,
+                    )
+                elif effective_gpu is not None and any(g != effective_gpu for g in cmd_gpu_indices):
+                    raise FleetValidationError(
+                        f"GPU {cmd_gpu_indices} in cmd conflicts with allocated "
+                        f"GPU {effective_gpu} on node {node_cfg.node_id!r}",
+                        status_code=400,
+                        reason="gpu_conflict",
+                    )
 
         # Validate expanded gpu_lease_cmd synchronously so violations return 400 (not 202 failure)
         if pool == "gpu_exec" and node_cfg.transport == "ssh" and node_cfg.gpu_lease_cmd:
@@ -1665,7 +2039,7 @@ class FleetManager:
                         status_code=400,
                         reason="forbidden_gpu",
                     )
-        return effective_gpu, effective_cwd, merged_env
+        return effective_gpu, auto_gpu, effective_cwd, merged_env
 
     def _resolve_pool(self, *, pool: str | None, needs_gpu: Any) -> str:
         clean_pool = str(pool or "").strip().lower()
@@ -1782,6 +2156,8 @@ class FleetManager:
             raise FleetValidationError(f"wait_sec must be finite: {wait_sec!r}")
         wait_f = max(0.0, min(wait_f, MAX_WAIT_SEC))
 
+        self._maybe_reload_config()
+
         with self._lock:
             node_cfgs: list[FleetNodeConfig] = []
             for nid in target_nodes:
@@ -1795,7 +2171,7 @@ class FleetManager:
                 node_cfgs.append(cfg)
 
         # Validate all target nodes before enqueuing any job.
-        prepared: dict[str, tuple[int | None, str, dict[str, str]]] = {}
+        prepared: dict[str, tuple[int | None, bool, str, dict[str, str]]] = {}
         for cfg in node_cfgs:
             prepared[cfg.node_id] = self._validate_exec_request(
                 cfg,
@@ -1811,7 +2187,7 @@ class FleetManager:
 
         records: list[tuple[_FleetJobRecord, int]] = []
         for cfg in node_cfgs:
-            eff_gpu, eff_cwd, merged_env = prepared[cfg.node_id]
+            eff_gpu, auto_gpu, eff_cwd, merged_env = prepared[cfg.node_id]
             rec, qpos = self._enqueue_job(
                 cfg,
                 pool=resolved_pool,
@@ -1819,6 +2195,8 @@ class FleetManager:
                 cwd=eff_cwd,
                 env=merged_env,
                 gpu_index=eff_gpu,
+                auto_gpu=auto_gpu,
+                auto_gpu_candidates=tuple(cfg.eligible_gpu_indices()) if auto_gpu else (),
                 label=str(label or "").strip(),
                 worktree=str(worktree or "").strip(),
                 conversation_id=str(conversation_id or "").strip(),
@@ -1845,6 +2223,7 @@ class FleetManager:
                 "job_id": rec.id,
                 "node": rec.node,
                 "pool": rec.pool,
+                "gpu_index": rec.gpu_index,
                 "status": rec.status,
                 "queue_pos": 0 if rec.status != "queued" else qpos,
                 "exit_code": rec.exit_code,
@@ -1860,6 +2239,7 @@ class FleetManager:
                     "job_id": rec.id,
                     "node": rec.node,
                     "pool": rec.pool,
+                    "gpu_index": rec.gpu_index,
                     "status": rec.status,
                     "queue_pos": qpos,
                 }
@@ -1884,6 +2264,8 @@ class FleetManager:
         timeout_sec: float,
         queue_timeout_sec: float | None = None,
         pre_expanded: bool = False,
+        auto_gpu: bool = False,
+        auto_gpu_candidates: tuple[int, ...] = (),
     ) -> tuple[_FleetJobRecord, int]:
         job_id = self._next_job_id()
         log_path = str(self._log_dir() / f"{safe_job_id(job_id)}.log")
@@ -1904,6 +2286,7 @@ class FleetManager:
                 worktree=worktree,
                 gpu_index=gpu_index,
                 label=label or job_id,
+                defer_gpu_template=auto_gpu,
             )
 
         rec = _FleetJobRecord(
@@ -1924,6 +2307,10 @@ class FleetManager:
             colab_session=cfg.colab_session if cfg.transport == "colab" else "",
             log_path=log_path,
             created_at=time.time(),
+            effective_transport=cfg.transport,
+            ssh_target=cfg.ssh_target if cfg.transport == "ssh" else "",
+            auto_gpu=auto_gpu,
+            auto_gpu_candidates=tuple(auto_gpu_candidates),
         )
         with self._lock:
             self._jobs[job_id] = rec
@@ -1933,6 +2320,8 @@ class FleetManager:
                 rt.cpu_queue.append(job_id)
                 qpos = len(rt.cpu_queue)
             else:
+                rt.gpu_queue_seq += 1
+                rec.queue_seq = rt.gpu_queue_seq
                 rt.gpu_queue.append(job_id)
                 qpos = len(rt.gpu_queue)
         self._persist_job(rec)
@@ -1946,10 +2335,103 @@ class FleetManager:
         ).start()
         return rec, qpos
 
+    def _preferred_local_gpu_order(self, cfg: FleetNodeConfig, candidates: list[int] | None = None) -> list[int]:
+        eligible = list(candidates) if candidates is not None else cfg.eligible_gpu_indices()
+        if cfg.gpu_mode != "held" or len(eligible) <= 1:
+            return eligible
+        gpu_mgr = self._effective_gpu_manager()
+        get_state = getattr(gpu_mgr, "get_state", None)
+        if not callable(get_state):
+            return eligible
+        try:
+            state = get_state(force=False)
+        except Exception:
+            return eligible
+        if not isinstance(state, dict) or not state.get("available", False):
+            return eligible
+        gpus_list = state.get("gpus")
+        if not isinstance(gpus_list, list):
+            gpus_list = state.get("visible_gpus") if isinstance(state.get("visible_gpus"), list) else []
+        by_idx: dict[int, dict[str, Any]] = {}
+        for entry in gpus_list:
+            if isinstance(entry, dict):
+                idx = _parse_int_opt(entry.get("index"))
+                if idx is not None:
+                    by_idx[idx] = entry
+
+        def _rank(item: tuple[int, int]) -> tuple[int, int]:
+            pos, g = item
+            entry = by_idx.get(g)
+            if entry is None:
+                return (2, pos)
+            if entry.get("is_held") and not entry.get("is_leased") and not entry.get("is_pending_rehold"):
+                return (0, pos)
+            if entry.get("is_idle"):
+                return (1, pos)
+            if entry.get("is_leased") or entry.get("is_pending_rehold"):
+                return (3, pos)
+            return (2, pos)
+
+        return [g for _pos, g in sorted(enumerate(eligible), key=_rank)]
+
+    def _effective_gpu_candidates(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> list[int]:
+        with self._lock:
+            cur_cfg = self._nodes.get(job.node)
+        eff_cfg = cur_cfg if cur_cfg is not None else cfg
+        base = list(job.auto_gpu_candidates) if job.auto_gpu_candidates else eff_cfg.eligible_gpu_indices()
+        if eff_cfg.transport == "local" and eff_cfg.gpu_indices:
+            allowed = set(eff_cfg.eligible_gpu_indices())
+            return [g for g in base if g in allowed]
+        return [g for g in base if g not in eff_cfg.forbid_gpus]
+
+    def _try_switch_auto_gpu_slot(
+        self,
+        cfg: FleetNodeConfig,
+        job: _FleetJobRecord,
+        *,
+        exclude: set[int],
+    ) -> int | None:
+        if not job.auto_gpu or job.gpu_index is None:
+            return None
+        old_gpu = int(job.gpu_index)
+        candidates = self._effective_gpu_candidates(cfg, job)
+        preferred = self._preferred_local_gpu_order(cfg, candidates)
+        rt = self._get_node_runtime(cfg.node_id)
+        with rt.cond:
+            # Respect reservations held by jobs queued earlier than this job (FIFO fairness).
+            reserved: set[int] = set()
+            for q_id in rt.gpu_queue:
+                q_rec = self._jobs.get(q_id)
+                if q_rec is None or q_rec.queue_seq >= job.queue_seq:
+                    continue
+                if q_rec.auto_gpu:
+                    reserved.update(q_rec.auto_gpu_candidates)
+                elif q_rec.gpu_index is not None:
+                    reserved.add(int(q_rec.gpu_index))
+            for cand in preferred:
+                if cand == old_gpu or cand in exclude or cand in reserved:
+                    continue
+                if cand in rt.gpu_running_by_idx:
+                    continue
+                if rt.gpu_running_by_idx.get(old_gpu) != job.id:
+                    return None
+                rt.gpu_running_by_idx.pop(old_gpu, None)
+                rt.gpu_running_by_idx[cand] = job.id
+                with job.updated_cond:
+                    job.gpu_index = cand
+                rt.cond.notify_all()
+                return cand
+        return None
+
     def _acquire_pool_slot(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> bool:
         rt = self._get_node_runtime(cfg.node_id)
         gpu_slot_key = int(job.gpu_index) if job.gpu_index is not None else -1
+        preferred_order: list[int] = []
+        if job.pool == "gpu_exec" and job.auto_gpu:
+            base_cands = self._effective_gpu_candidates(cfg, job)
+            preferred_order = self._preferred_local_gpu_order(cfg, base_cands)
         deadline = time.monotonic() + max(0.0, job.timeout_sec)
+        acquired_auto_gpu: int | None = None
         with rt.cond:
             while not job.cancel_event.is_set():
                 if time.monotonic() >= deadline:
@@ -1967,7 +2449,78 @@ class FleetManager:
                         rt.cpu_queue.popleft()
                         rt.cpu_running.append(job.id)
                         return True
+                elif job.auto_gpu:
+                    with self._lock:
+                        cur_cfg = self._nodes.get(job.node)
+                    eff_cfg = cur_cfg if cur_cfg is not None else cfg
+                    if eff_cfg.transport == "local" and eff_cfg.gpu_indices:
+                        allowed = set(eff_cfg.eligible_gpu_indices())
+                    else:
+                        allowed = None
+                    active_preferred = [
+                        g
+                        for g in preferred_order
+                        if (g in allowed if allowed is not None else g not in eff_cfg.forbid_gpus)
+                    ]
+                    if not active_preferred:
+                        with job.updated_cond:
+                            if not job.cancel_reason:
+                                job.cancel_reason = (
+                                    f"no eligible GPU remaining on node {job.node!r} "
+                                    f"after fleet config reload"
+                                )
+                            job.cancel_event.set()
+                        break
+                    if job.id in rt.gpu_queue:
+                        free_slots = [g for g in active_preferred if g not in rt.gpu_running_by_idx]
+                        if free_slots:
+                            idx_in_q = list(rt.gpu_queue).index(job.id)
+                            earlier_explicit_slots: set[int] = set()
+                            blocked_by_earlier_auto = False
+                            for earlier_id in list(rt.gpu_queue)[:idx_in_q]:
+                                earlier_rec = self._jobs.get(earlier_id)
+                                if earlier_rec is None:
+                                    continue
+                                if earlier_rec.auto_gpu:
+                                    e_cands = (
+                                        set(earlier_rec.auto_gpu_candidates)
+                                        if earlier_rec.auto_gpu_candidates
+                                        else set(active_preferred)
+                                    )
+                                    if any(g in e_cands for g in free_slots):
+                                        blocked_by_earlier_auto = True
+                                        break
+                                elif earlier_rec.gpu_index is not None:
+                                    earlier_explicit_slots.add(int(earlier_rec.gpu_index))
+                            if not blocked_by_earlier_auto:
+                                usable_slots = [g for g in free_slots if g not in earlier_explicit_slots]
+                                if usable_slots:
+                                    chosen = usable_slots[0]
+                                    rt.gpu_queue.remove(job.id)
+                                    rt.gpu_running_by_idx[chosen] = job.id
+                                    with job.updated_cond:
+                                        job.gpu_index = chosen
+                                    acquired_auto_gpu = chosen
+                                    break
                 else:
+                    if job.pool == "gpu_exec" and job.gpu_index is not None:
+                        with self._lock:
+                            cur_cfg = self._nodes.get(job.node)
+                        eff_cfg = cur_cfg if cur_cfg is not None else cfg
+                        disallowed = job.gpu_index in eff_cfg.forbid_gpus or (
+                            eff_cfg.transport == "local"
+                            and eff_cfg.gpu_indices
+                            and job.gpu_index not in eff_cfg.gpu_indices
+                        )
+                        if disallowed:
+                            with job.updated_cond:
+                                if not job.cancel_reason:
+                                    job.cancel_reason = (
+                                        f"GPU {job.gpu_index} is no longer allowed on node "
+                                        f"{job.node!r} after fleet config reload"
+                                    )
+                                job.cancel_event.set()
+                            break
                     if (
                         gpu_slot_key not in rt.gpu_running_by_idx
                         and rt.gpu_queue
@@ -1979,31 +2532,40 @@ class FleetManager:
                     # Allow a waiter for a *different* GPU index to proceed if nobody ahead wants it.
                     if gpu_slot_key not in rt.gpu_running_by_idx and job.id in rt.gpu_queue:
                         idx_in_q = list(rt.gpu_queue).index(job.id)
-                        blocked_by_same_gpu = False
+                        blocked_by_earlier = False
                         for earlier_id in list(rt.gpu_queue)[:idx_in_q]:
                             earlier_rec = self._jobs.get(earlier_id)
                             if earlier_rec is None:
                                 continue
-                            earlier_slot = int(earlier_rec.gpu_index) if earlier_rec.gpu_index is not None else -1
-                            if earlier_slot == gpu_slot_key:
-                                blocked_by_same_gpu = True
-                                break
-                        if not blocked_by_same_gpu:
+                            if earlier_rec.auto_gpu:
+                                if gpu_slot_key in earlier_rec.auto_gpu_candidates:
+                                    blocked_by_earlier = True
+                                    break
+                            else:
+                                earlier_slot = int(earlier_rec.gpu_index) if earlier_rec.gpu_index is not None else -1
+                                if earlier_slot == gpu_slot_key:
+                                    blocked_by_earlier = True
+                                    break
+                        if not blocked_by_earlier:
                             rt.gpu_queue.remove(job.id)
                             rt.gpu_running_by_idx[gpu_slot_key] = job.id
                             return True
                 rt.cond.wait(timeout=0.1)
 
-            # Cancelled or timed out while queued
-            try:
-                if job.pool == "cpu_build":
-                    rt.cpu_queue.remove(job.id)
-                else:
-                    rt.gpu_queue.remove(job.id)
-            except ValueError:
-                pass
-            rt.cond.notify_all()
-            return False
+            if acquired_auto_gpu is None:
+                # Cancelled or timed out while queued
+                try:
+                    if job.pool == "cpu_build":
+                        rt.cpu_queue.remove(job.id)
+                    else:
+                        rt.gpu_queue.remove(job.id)
+                except ValueError:
+                    pass
+                rt.cond.notify_all()
+                return False
+        self._persist_job(job)
+        self._notify_change()
+        return True
 
     def _release_pool_slot(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> None:
         rt = self._get_node_runtime(cfg.node_id)
@@ -2369,9 +2931,33 @@ class FleetManager:
         try:
             if job.pool == "gpu_exec" and cfg.gpu_mode == "held":
                 deadline = time.monotonic() + job.timeout_sec
+                tried_busy_gpus: set[int] = set()
                 while not job.cancel_event.is_set():
+                    cur_gpu = job.gpu_index
+                    if cur_gpu is not None:
+                        with self._lock:
+                            live_cfg = self._nodes.get(job.node)
+                        eff_cfg = live_cfg if live_cfg is not None else cfg
+                        if cur_gpu in eff_cfg.forbid_gpus or (
+                            eff_cfg.transport == "local"
+                            and eff_cfg.gpu_indices
+                            and cur_gpu not in eff_cfg.gpu_indices
+                        ):
+                            if job.auto_gpu:
+                                tried_busy_gpus.add(int(cur_gpu))
+                                swapped = self._try_switch_auto_gpu_slot(eff_cfg, job, exclude=tried_busy_gpus)
+                                if swapped is not None:
+                                    self._persist_job(job)
+                                    self._notify_change()
+                                    continue
+                            final_status = (
+                                "cancelled",
+                                f"GPU {cur_gpu} is no longer allowed on node {job.node!r} after fleet config reload",
+                                None,
+                            )
+                            return
                     res = gpu_mgr.acquire_lease(
-                        gpu_index=job.gpu_index,
+                        gpu_index=cur_gpu,
                         owner_pid=os.getpid(),
                         label=job.label,
                         worktree=job.worktree,
@@ -2393,6 +2979,14 @@ class FleetManager:
                             1,
                         )
                         return
+                    if job.auto_gpu and cur_gpu is not None:
+                        tried_busy_gpus.add(int(cur_gpu))
+                        swapped = self._try_switch_auto_gpu_slot(cfg, job, exclude=tried_busy_gpus)
+                        if swapped is not None:
+                            self._persist_job(job)
+                            self._notify_change()
+                            continue
+                        tried_busy_gpus.clear()
                     if time.monotonic() >= deadline:
                         final_status = (
                             "timeout",
@@ -2409,9 +3003,14 @@ class FleetManager:
                     return
 
             env = dict(os.environ)
-            env.update(job.env)
+            gpu_str = str(job.gpu_index) if job.gpu_index is not None else ""
+            for k, v in job.env.items():
+                if gpu_str and "{gpu}" in v:
+                    env[k] = v.replace("{gpu}", gpu_str)
+                else:
+                    env[k] = v
             if job.pool == "gpu_exec" and job.gpu_index is not None:
-                env.setdefault("CUDA_VISIBLE_DEVICES", str(job.gpu_index))
+                env["CUDA_VISIBLE_DEVICES"] = str(job.gpu_index)
             cwd = job.cwd if (job.cwd and os.path.isdir(job.cwd)) else None
             preexec = _make_linux_pdeathsig_preexec(os.getpid()) if os.name == "posix" else None
             proc = subprocess.Popen(
@@ -2573,6 +3172,11 @@ class FleetManager:
                 finished=True,
             )
             return
+
+        with job.updated_cond:
+            job.effective_transport = "ssh"
+            job.ssh_target = cfg.ssh_target
+        self._persist_job(job)
 
         full_cmd = self._expand_remote_cmd(cfg, job)
         remote_script = build_remote_pgid_launcher(
@@ -3399,10 +4003,19 @@ class FleetManager:
             rec.updated_cond.notify_all()
 
         reaped_remote = False
-        if cfg is not None and cfg.transport == "ssh" and cfg.ssh_target:
+        eff_ssh_target = (
+            rec.ssh_target
+            if (rec.effective_transport == "ssh" and rec.ssh_target)
+            else (
+                cfg.ssh_target
+                if (not rec.effective_transport and cfg is not None and cfg.transport == "ssh" and cfg.ssh_target)
+                else ""
+            )
+        )
+        if eff_ssh_target:
             try:
                 res = self._remote_reaper(
-                    cfg.ssh_target,
+                    eff_ssh_target,
                     job_id,
                     remote_pgid=remote_pgid,
                     control_dir=self._ssh_control_dir,
@@ -4072,6 +4685,7 @@ class FleetManager:
                 status_code=400,
                 reason="invalid_worktree",
             )
+        self._maybe_reload_config()
         with self._lock:
             all_nodes = dict(self._nodes)
         targets = [str(n).strip() for n in (nodes or []) if str(n).strip()]
