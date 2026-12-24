@@ -1,14 +1,57 @@
 from __future__ import annotations
 
+import inspect
 import os
 import re
+import selectors
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+
+_PR_SET_PDEATHSIG = 1
+_LIBC_PRCTL_LOCK = threading.Lock()
+_LIBC_PRCTL: Any = None
+
+
+def _get_linux_prctl() -> Any:
+    """Thread-safely resolve libc prctl in the parent process (never dlopen after fork)."""
+    global _LIBC_PRCTL
+    fn = _LIBC_PRCTL
+    if fn is not None:
+        return fn
+    if not sys.platform.startswith("linux"):
+        return None
+    with _LIBC_PRCTL_LOCK:
+        if _LIBC_PRCTL is not None:
+            return _LIBC_PRCTL
+        import ctypes
+
+        for lib_name in (None, "libc.so.6", "libc.musl-x86_64.so.1"):
+            try:
+                libc = ctypes.CDLL(lib_name)
+                prctl_fn = getattr(libc, "prctl", None)
+                if prctl_fn is None:
+                    continue
+                prctl_fn.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                ]
+                prctl_fn.restype = ctypes.c_int
+                _LIBC_PRCTL = prctl_fn
+                return _LIBC_PRCTL
+            except OSError:
+                continue
+        return None
 
 
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -167,23 +210,562 @@ def close_ssh_master(
     *,
     control_dir: Path | str | None = None,
     timeout_sec: float = 5.0,
+    cancel_event: threading.Event | None = None,
+    proc_tracker: SyncProcTracker | None = None,
 ) -> bool:
+    if cancel_event is not None and cancel_event.is_set():
+        return False
+    if timeout_sec <= 0:
+        return False
     try:
         argv = build_ssh_control_argv(ssh_target, "exit", control_dir=control_dir)
     except Exception:
         return False
     try:
-        proc = subprocess.run(
+        completed, rc, _out, _err, _reason = _run_cancellable_cmd(
             argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout_sec,
-            check=False,
+            timeout_sec=timeout_sec,
+            cancel_event=cancel_event,
+            proc_tracker=proc_tracker,
+            devnull_stdio=True,
+            reap_grace_sec=min(1.0, max(0.2, timeout_sec)),
         )
-        return proc.returncode == 0
-    except (subprocess.TimeoutExpired, OSError):
+        return completed and rc == 0
+    except OSError:
         return False
+
+
+def make_pdeathsig_preexec(parent_pid: int) -> Callable[[], None] | None:
+    """Return a Linux PR_SET_PDEATHSIG preexec_fn without calling os.setsid().
+
+    Pair this with ``start_new_session=True`` so Python creates the new session
+    and the preexec hook does not fail with EPERM from a duplicate setsid().
+    Resolves ``libc.prctl`` in the parent process before ``fork()`` so the
+    post-fork hook never calls ``dlopen()`` in a multithreaded process.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    prctl_fn = _get_linux_prctl()
+
+    def _preexec() -> None:
+        if prctl_fn is not None:
+            try:
+                prctl_fn(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+            except OSError:
+                pass
+        if os.getppid() != parent_pid:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    return _preexec
+
+
+def _read_proc_stat_fields(pid: int) -> tuple[bytes, int] | None:
+    """Return ``(state_byte, pgrp)`` for ``/proc/<pid>/stat`` on Linux, or None."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return None
+    rparen = raw.rfind(b")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 2:].split()
+    if len(fields) < 3:
+        return None
+    try:
+        return fields[0], int(fields[2])
+    except ValueError:
+        return None
+
+
+def _pgid_has_non_zombie_proc(
+    pgid: int,
+    known_pids: set[int] | None = None,
+) -> bool | None:
+    """On Linux, return True if any non-zombie /proc/<pid> belongs to ``pgid``.
+
+    When ``known_pids`` is provided, checks cached member PIDs first (O(k)
+    stat reads) and only falls back to a full ``/proc`` scan if none remain
+    active. Returns None when ``/proc`` is unavailable so callers fall back
+    to ``killpg(0)``.
+    """
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    if known_pids:
+        stale: list[int] = []
+        found = False
+        for pid in list(known_pids):
+            st = _read_proc_stat_fields(pid)
+            if st is None or st[1] != pgid or st[0] in (b"Z", b"X", b"x"):
+                stale.append(pid)
+            else:
+                found = True
+        for pid in stale:
+            known_pids.discard(pid)
+        if found:
+            return True
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return None
+    live_members: set[int] = set()
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        st = _read_proc_stat_fields(pid)
+        if st is None or st[1] != pgid or st[0] in (b"Z", b"X", b"x"):
+            continue
+        live_members.add(pid)
+    if known_pids is not None:
+        known_pids.update(live_members)
+    return bool(live_members)
+
+
+def _pgid_is_alive(pgid: int, known_pids: set[int] | None = None) -> bool:
+    if pgid <= 1 or not hasattr(os, "killpg"):
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        if known_pids is not None:
+            known_pids.clear()
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    non_zombie = _pgid_has_non_zombie_proc(pgid, known_pids=known_pids)
+    return True if non_zombie is None else non_zombie
+
+
+def _send_group_signal(proc: subprocess.Popen[Any], sig: int) -> None:
+    sent = False
+    if hasattr(os, "killpg") and proc.pid > 1:
+        try:
+            os.killpg(proc.pid, sig)
+            sent = True
+        except ProcessLookupError:
+            sent = False
+        except OSError:
+            sent = False
+    if not sent and proc.poll() is None:
+        try:
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+
+
+def terminate_session_group(
+    proc: subprocess.Popen[Any],
+    *,
+    timeout_sec: float = 1.0,
+    allow_reaped_pgid: bool = False,
+    known_pids: set[int] | None = None,
+) -> int:
+    """Terminate a child spawned with ``start_new_session=True`` AND its entire PGID.
+
+    Checks ``_pgid_is_alive(pgid)`` (ignoring zombies on Linux) after the direct
+    child exits so grandchildren that ignore or trap SIGTERM are escalated to
+    SIGKILL instead of leaking the process group. Note that when the direct
+    child is already reaped (``allow_reaped_pgid=True``), checking cached
+    ``known_pids`` shrinks the probe-to-signal window, though POSIX cannot
+    guarantee zero theoretical reuse race once the last group member exits.
+    """
+    pgid = proc.pid
+    was_alive = proc.poll() is None
+    if not was_alive and not (allow_reaped_pgid and _pgid_is_alive(pgid, known_pids=known_pids)):
+        return int(proc.returncode if proc.returncode is not None else 0)
+
+    _send_group_signal(proc, signal.SIGTERM)
+    term_deadline = time.monotonic() + max(0.05, float(timeout_sec))
+    while True:
+        rc = proc.poll()
+        pgid_alive = _pgid_is_alive(pgid, known_pids=known_pids)
+        if rc is not None and not pgid_alive:
+            return int(rc)
+        if time.monotonic() >= term_deadline:
+            break
+        time.sleep(0.02)
+
+    if proc.poll() is None or _pgid_is_alive(pgid, known_pids=known_pids):
+        _send_group_signal(proc, signal.SIGKILL)
+        kill_deadline = time.monotonic() + min(1.0, max(0.2, float(timeout_sec)))
+        while True:
+            rc = proc.poll()
+            pgid_alive = _pgid_is_alive(pgid, known_pids=known_pids)
+            if rc is not None and not pgid_alive:
+                return int(rc)
+            if time.monotonic() >= kill_deadline:
+                break
+            time.sleep(0.02)
+
+    rc = proc.poll()
+    return int(rc if rc is not None else 137)
+
+
+def call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Invoke ``fn`` passing only the keyword arguments its signature accepts."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if has_var_kw:
+        return fn(*args, **kwargs)
+    accepted = {
+        name
+        for name, p in sig.parameters.items()
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    filtered = {k: v for k, v in kwargs.items() if k in accepted}
+    return fn(*args, **filtered)
+
+
+class TrackedProc:
+    """Per-Popen handle serializing ``poll()`` and PGID termination.
+
+    Prevents PID-reuse ``killpg`` races when a cancel thread and a worker
+    thread race on the same child subprocess.
+    """
+
+    def __init__(self, proc: subprocess.Popen[Any]) -> None:
+        self.proc = proc
+        self.lock = threading.Lock()
+        self.unregistered = False
+        self._group_live_after_exit = False
+        self._ever_seen_empty = False
+        self._known_pids: set[int] = {proc.pid} if proc.pid > 1 else set()
+
+    def _group_alive_locked(self) -> bool:
+        """Probe whether direct child or any non-zombie PGID member is still alive.
+
+        Only marks ``_ever_seen_empty = True`` after an actual PGID probe
+        confirms no non-zombie members remain.
+        """
+        if self.unregistered or self._ever_seen_empty:
+            return False
+        rc = self.proc.poll()
+        if rc is None:
+            self._group_live_after_exit = True
+            return True
+        if _pgid_is_alive(self.proc.pid, known_pids=self._known_pids):
+            self._group_live_after_exit = True
+            return True
+        self._ever_seen_empty = True
+        return False
+
+    def poll(self) -> int | None:
+        with self.lock:
+            if self.proc.returncode is not None:
+                return self.proc.returncode
+            rc = self.proc.poll()
+            if rc is not None and not self._ever_seen_empty:
+                if _pgid_is_alive(self.proc.pid, known_pids=self._known_pids):
+                    self._group_live_after_exit = True
+                else:
+                    self._ever_seen_empty = True
+            return rc
+
+    def cleanup_if_alive(self, *, timeout_sec: float = 1.0) -> int | None:
+        """Terminate direct child or leftover live PGID members if still active."""
+        with self.lock:
+            if not self._group_alive_locked():
+                return self.proc.returncode
+            res = terminate_session_group(
+                self.proc,
+                timeout_sec=timeout_sec,
+                allow_reaped_pgid=self._group_live_after_exit,
+                known_pids=self._known_pids,
+            )
+            if not _pgid_is_alive(self.proc.pid, known_pids=self._known_pids):
+                self._ever_seen_empty = True
+            return res
+
+    def terminate(self, *, timeout_sec: float = 1.0) -> int | None:
+        return self.cleanup_if_alive(timeout_sec=timeout_sec)
+
+    def send_sigterm_locked(self) -> bool:
+        with self.lock:
+            if not self._group_alive_locked():
+                return False
+            _send_group_signal(self.proc, signal.SIGTERM)
+            return True
+
+    def is_alive_locked(self) -> bool:
+        with self.lock:
+            return self._group_alive_locked()
+
+    def send_sigkill_locked(self) -> bool:
+        with self.lock:
+            if not self._group_alive_locked():
+                return False
+            _send_group_signal(self.proc, signal.SIGKILL)
+            return True
+
+
+class SyncProcTracker:
+    """Thread-safe registry of live sync child subprocesses keyed by object identity.
+
+    Uses ``id(proc)`` (and identity verification on unregister) so PID reuse
+    between concurrent workers can never overwrite or drop a live entry, and
+    implements two-phase batched ``terminate_all()`` so N hung nodes share one
+    bounded SIGTERM/SIGKILL grace window instead of blocking N * grace.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[int, TrackedProc] = {}
+
+    def register(self, proc: subprocess.Popen[Any]) -> TrackedProc:
+        entry = TrackedProc(proc)
+        with self._lock:
+            self._entries[id(proc)] = entry
+        return entry
+
+    def unregister(self, proc: subprocess.Popen[Any]) -> None:
+        key = id(proc)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and entry.proc is proc:
+                self._entries.pop(key, None)
+            else:
+                entry = None
+        if entry is not None:
+            with entry.lock:
+                entry.unregistered = True
+
+    def terminate_all(self, *, timeout_sec: float = 1.0) -> int:
+        with self._lock:
+            snapshot = list(self._entries.values())
+        if not snapshot:
+            return 0
+
+        signalled: list[TrackedProc] = []
+        for entry in snapshot:
+            try:
+                if entry.send_sigterm_locked():
+                    signalled.append(entry)
+            except Exception:
+                pass
+        if not signalled:
+            return 0
+
+        term_deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        remaining = signalled
+        while remaining:
+            still_alive = [e for e in remaining if e.is_alive_locked()]
+            if not still_alive or time.monotonic() >= term_deadline:
+                remaining = still_alive
+                break
+            time.sleep(0.02)
+
+        if remaining:
+            for entry in remaining:
+                try:
+                    entry.send_sigkill_locked()
+                except Exception:
+                    pass
+            kill_deadline = time.monotonic() + min(1.0, max(0.2, float(timeout_sec)))
+            while time.monotonic() < kill_deadline:
+                if not any(e.is_alive_locked() for e in remaining):
+                    break
+                time.sleep(0.02)
+        return len(signalled)
+
+
+def _poll_proc(proc: subprocess.Popen[Any], tracked: TrackedProc | None) -> int | None:
+    return tracked.poll() if tracked is not None else proc.poll()
+
+
+def _terminate_proc(
+    proc: subprocess.Popen[Any],
+    tracked: TrackedProc | None,
+    *,
+    timeout_sec: float,
+) -> int:
+    if tracked is not None:
+        rc = tracked.terminate(timeout_sec=timeout_sec)
+        if rc is not None:
+            return int(rc)
+    return int(terminate_session_group(proc, timeout_sec=timeout_sec))
+
+
+def _close_pipe_quietly(pipe: Any) -> None:
+    if pipe is None:
+        return
+    try:
+        pipe.close()
+    except OSError:
+        pass
+
+
+def communicate_with_cancel(
+    proc: subprocess.Popen[bytes],
+    *,
+    input_bytes: bytes | None = None,
+    timeout_sec: float,
+    cancel_event: threading.Event | None = None,
+    reap_grace_sec: float = 1.0,
+    poll_sec: float = 0.05,
+    tracked: TrackedProc | None = None,
+) -> tuple[bool, int, bytes, bytes, str]:
+    """Communicate with a binary-mode POSIX Popen child with cancel + hard deadline.
+
+    Uses non-blocking ``selectors`` pipe multiplexing (POSIX/Linux). Always
+    terminates the child process group on cancellation or deadline expiry.
+    Returns ``(completed, returncode, stdout_bytes, stderr_bytes, stop_reason)``
+    where ``stop_reason`` is ``""``, ``"cancelled"``, or ``"timeout"``.
+    """
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    sel = selectors.DefaultSelector()
+    stdin_view = memoryview(input_bytes) if input_bytes else None
+    stdin_sent = 0
+
+    try:
+        if proc.stdin is not None:
+            if stdin_view is None:
+                _close_pipe_quietly(proc.stdin)
+            else:
+                try:
+                    os.set_blocking(proc.stdin.fileno(), False)
+                    sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+                except (OSError, ValueError):
+                    _close_pipe_quietly(proc.stdin)
+
+        for pipe, tag in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
+            if pipe is not None:
+                try:
+                    os.set_blocking(pipe.fileno(), False)
+                    sel.register(pipe, selectors.EVENT_READ, tag)
+                except (OSError, ValueError):
+                    _close_pipe_quietly(pipe)
+
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_proc(proc, tracked, timeout_sec=reap_grace_sec)
+                return False, -1, b"".join(out_chunks), b"".join(err_chunks), "cancelled"
+
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                _terminate_proc(proc, tracked, timeout_sec=reap_grace_sec)
+                return False, -1, b"".join(out_chunks), b"".join(err_chunks), "timeout"
+
+            if not sel.get_map():
+                rc = _poll_proc(proc, tracked)
+                if rc is not None:
+                    return True, int(rc), b"".join(out_chunks), b"".join(err_chunks), ""
+                wait_slice = min(poll_sec, max(0.005, rem))
+                if cancel_event is not None:
+                    cancel_event.wait(timeout=wait_slice)
+                else:
+                    time.sleep(wait_slice)
+                continue
+
+            events = sel.select(timeout=min(poll_sec, max(0.005, rem)))
+            for key, _mask in events:
+                tag = key.data
+                pipe = key.fileobj
+                if tag == "stdin":
+                    assert stdin_view is not None
+                    try:
+                        n = os.write(pipe.fileno(), stdin_view[stdin_sent: stdin_sent + 65536])
+                        stdin_sent += n
+                    except BlockingIOError:
+                        continue
+                    except (BrokenPipeError, OSError, ValueError):
+                        try:
+                            sel.unregister(pipe)
+                        except KeyError:
+                            pass
+                        _close_pipe_quietly(pipe)
+                        continue
+                    if stdin_sent >= len(stdin_view):
+                        try:
+                            sel.unregister(pipe)
+                        except KeyError:
+                            pass
+                        _close_pipe_quietly(pipe)
+                else:
+                    try:
+                        chunk = os.read(pipe.fileno(), 65536)
+                    except BlockingIOError:
+                        continue
+                    except (OSError, ValueError):
+                        chunk = b""
+                    if not chunk:
+                        try:
+                            sel.unregister(pipe)
+                        except KeyError:
+                            pass
+                        _close_pipe_quietly(pipe)
+                    elif tag == "stdout":
+                        out_chunks.append(chunk)
+                    else:
+                        err_chunks.append(chunk)
+    finally:
+        for key in list(sel.get_map().values()):
+            try:
+                sel.unregister(key.fileobj)
+            except KeyError:
+                pass
+        sel.close()
+        _close_pipe_quietly(proc.stdin)
+        _close_pipe_quietly(proc.stdout)
+        _close_pipe_quietly(proc.stderr)
+
+
+def _run_cancellable_cmd(
+    argv: list[str],
+    *,
+    timeout_sec: float,
+    cancel_event: threading.Event | None = None,
+    proc_tracker: SyncProcTracker | None = None,
+    devnull_stdio: bool = False,
+    reap_grace_sec: float = 1.0,
+) -> tuple[bool, int, str, str, str]:
+    """Spawn a command in its own session and wait with cancel + hard timeout."""
+    if cancel_event is not None and cancel_event.is_set():
+        return False, -1, "", "", "cancelled"
+    if timeout_sec <= 0:
+        return False, -1, "", "", "timeout"
+    preexec = make_pdeathsig_preexec(os.getpid())
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL if devnull_stdio else subprocess.PIPE,
+        stderr=subprocess.DEVNULL if devnull_stdio else subprocess.PIPE,
+        start_new_session=True,
+        preexec_fn=preexec,
+    )
+    tracked = proc_tracker.register(proc) if proc_tracker is not None else TrackedProc(proc)
+    try:
+        completed, rc, out_b, err_b, reason = communicate_with_cancel(
+            proc,
+            timeout_sec=timeout_sec,
+            cancel_event=cancel_event,
+            reap_grace_sec=reap_grace_sec,
+            tracked=tracked,
+        )
+        return (
+            completed,
+            rc,
+            out_b.decode("utf-8", errors="replace"),
+            err_b.decode("utf-8", errors="replace"),
+            reason,
+        )
+    finally:
+        tracked.cleanup_if_alive(timeout_sec=reap_grace_sec)
+        if proc_tracker is not None:
+            proc_tracker.unregister(proc)
+        else:
+            with tracked.lock:
+                tracked.unregistered = True
 
 
 def warm_ssh_master(
@@ -191,20 +773,24 @@ def warm_ssh_master(
     *,
     control_dir: Path | str | None = None,
     timeout_sec: float = 15.0,
+    cancel_event: threading.Event | None = None,
+    proc_tracker: SyncProcTracker | None = None,
 ) -> bool:
     """Establish the OpenSSH ControlMaster socket with DEVNULL stdio so it never hangs pipes."""
+    if cancel_event is not None and cancel_event.is_set():
+        return False
     argv = [*build_ssh_base_argv(ssh_target, control_dir=control_dir), "true"]
     try:
-        proc = subprocess.run(
+        completed, rc, _out, _err, _reason = _run_cancellable_cmd(
             argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout_sec,
-            check=False,
+            timeout_sec=timeout_sec,
+            cancel_event=cancel_event,
+            proc_tracker=proc_tracker,
+            devnull_stdio=True,
+            reap_grace_sec=1.0,
         )
-        return proc.returncode == 0
-    except (subprocess.TimeoutExpired, OSError):
+        return completed and rc == 0
+    except OSError:
         return False
 
 
@@ -384,43 +970,100 @@ def sync_worktree_ssh(
     control_dir: Path | str | None = None,
     timeout_sec: float = 120.0,
     excludes: tuple[str, ...] = _DEFAULT_SYNC_EXCLUDES,
+    cancel_event: threading.Event | None = None,
+    proc_tracker: SyncProcTracker | None = None,
+    reap_grace_sec: float = 1.0,
 ) -> dict[str, Any]:
     """Sync a local worktree to a remote SSH path over ControlMaster.
 
     Uses ``rsync -az --delete`` when available, falling back to streaming
-    ``tar czf -`` over the multiplexed SSH connection.
+    ``tar czf -`` over the multiplexed SSH connection. All child subprocesses
+    run in their own session (``start_new_session=True``) and their process
+    groups are terminated promptly when ``cancel_event`` is set or the deadline
+    expires.
     """
     t0 = time.monotonic()
+    deadline = t0 + max(0.0, float(timeout_sec))
     wt, dest = _validate_sync_paths(local_worktree, remote_dest)
+
+    def _cancelled_result(method: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "method": method,
+            "error": "sync cancelled after deadline",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    def _timeout_result(method: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "method": method,
+            "error": f"sync timed out after {timeout_sec:.1f}s",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    if cancel_event is not None and cancel_event.is_set():
+        return _cancelled_result("cancelled")
+
     mkdir_cmd = f"mkdir -p {shlex.quote(dest)}"
     mkdir_argv = [*build_ssh_base_argv(ssh_target, control_dir=control_dir), mkdir_cmd]
-    prep = subprocess.run(
+    mkdir_timeout = min(30.0, max(0.0, deadline - time.monotonic()))
+    completed, prep_rc, prep_out, prep_err, stop_reason = _run_cancellable_cmd(
         mkdir_argv,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=min(30.0, timeout_sec),
-        check=False,
+        timeout_sec=mkdir_timeout,
+        cancel_event=cancel_event,
+        proc_tracker=proc_tracker,
+        reap_grace_sec=reap_grace_sec,
     )
-    if prep.returncode != 0:
-        if prep.returncode == 255:
-            close_ssh_master(ssh_target, control_dir=control_dir)
-            warm_ssh_master(ssh_target, control_dir=control_dir)
-            prep = subprocess.run(
-                mkdir_argv,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=min(30.0, timeout_sec),
-                check=False,
+    if not completed:
+        return _cancelled_result("mkdir") if stop_reason == "cancelled" else _timeout_result("mkdir")
+
+    if prep_rc != 0:
+        if prep_rc == 255:
+            if cancel_event is not None and cancel_event.is_set():
+                return _cancelled_result("mkdir")
+            close_ssh_master(
+                ssh_target,
+                control_dir=control_dir,
+                timeout_sec=min(5.0, max(0.0, deadline - time.monotonic())),
+                cancel_event=cancel_event,
+                proc_tracker=proc_tracker,
             )
-        if prep.returncode != 0:
+            if cancel_event is not None and cancel_event.is_set():
+                return _cancelled_result("mkdir")
+            rem_warm = deadline - time.monotonic()
+            if rem_warm <= 0:
+                return _timeout_result("mkdir")
+            warm_ssh_master(
+                ssh_target,
+                control_dir=control_dir,
+                timeout_sec=min(15.0, rem_warm),
+                cancel_event=cancel_event,
+                proc_tracker=proc_tracker,
+            )
+            mkdir_timeout = min(30.0, max(0.0, deadline - time.monotonic()))
+            completed, prep_rc, prep_out, prep_err, stop_reason = _run_cancellable_cmd(
+                mkdir_argv,
+                timeout_sec=mkdir_timeout,
+                cancel_event=cancel_event,
+                proc_tracker=proc_tracker,
+                reap_grace_sec=reap_grace_sec,
+            )
+            if not completed:
+                return _cancelled_result("mkdir") if stop_reason == "cancelled" else _timeout_result("mkdir")
+        if prep_rc != 0:
             return {
                 "ok": False,
                 "method": "mkdir",
-                "error": (prep.stderr or prep.stdout or f"ssh mkdir failed ({prep.returncode})").strip(),
+                "error": (prep_err or prep_out or f"ssh mkdir failed ({prep_rc})").strip(),
                 "elapsed_ms": int((time.monotonic() - t0) * 1000),
             }
+
+    if cancel_event is not None and cancel_event.is_set():
+        return _cancelled_result("cancelled")
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return _timeout_result("timeout")
 
     rsync_bin = resolve_rsync_bin()
     if rsync_bin:
@@ -434,19 +1077,20 @@ def sync_worktree_ssh(
         for pat in excludes:
             cmd.extend(["--exclude", pat])
         cmd.extend([f"{wt}/", f"{ssh_target}:{dest}/"])
-        proc = subprocess.run(
+        completed, rc, out, err, stop_reason = _run_cancellable_cmd(
             cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
+            timeout_sec=rem,
+            cancel_event=cancel_event,
+            proc_tracker=proc_tracker,
+            reap_grace_sec=reap_grace_sec,
         )
+        if not completed:
+            return _cancelled_result("rsync") if stop_reason == "cancelled" else _timeout_result("rsync")
         return {
-            "ok": proc.returncode == 0,
+            "ok": rc == 0,
             "method": "rsync",
             "dest": dest,
-            "error": "" if proc.returncode == 0 else (proc.stderr or proc.stdout).strip()[:500],
+            "error": "" if rc == 0 else (err or out).strip()[:500],
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
 
@@ -458,12 +1102,16 @@ def sync_worktree_ssh(
         *build_ssh_base_argv(ssh_target, control_dir=control_dir),
         f"tar xzf - -C {shlex.quote(dest)}",
     ]
+    preexec = make_pdeathsig_preexec(os.getpid())
     tar_proc = subprocess.Popen(
         tar_cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        start_new_session=True,
+        preexec_fn=preexec,
     )
+    tar_tracked = proc_tracker.register(tar_proc) if proc_tracker is not None else TrackedProc(tar_proc)
     tar_err_chunks: list[bytes] = []
 
     def _drain_tar_stderr() -> None:
@@ -479,51 +1127,97 @@ def sync_worktree_ssh(
         except OSError:
             pass
         finally:
-            try:
-                tar_proc.stderr.close()
-            except OSError:
-                pass
+            _close_pipe_quietly(tar_proc.stderr)
 
     err_thread = threading.Thread(target=_drain_tar_stderr, daemon=True)
     err_thread.start()
+    ssh_proc: subprocess.Popen[bytes] | None = None
+    ssh_tracked: TrackedProc | None = None
+    tar_rc = -1
+    tar_stop_reason = ""
     try:
-        ssh_proc = subprocess.run(
+        ssh_proc = subprocess.Popen(
             ssh_untar_argv,
             stdin=tar_proc.stdout,
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            preexec_fn=preexec,
         )
-        if tar_proc.stdout is not None:
-            try:
-                tar_proc.stdout.close()
-            except OSError:
-                pass
-        tar_rc = tar_proc.wait(timeout=10.0)
+        ssh_tracked = proc_tracker.register(ssh_proc) if proc_tracker is not None else TrackedProc(ssh_proc)
+        # Close parent copy of pipe write end so tar receives SIGPIPE if ssh dies.
+        _close_pipe_quietly(tar_proc.stdout)
+
+        ssh_completed, ssh_rc, _ssh_out_b, ssh_err_b, stop_reason = communicate_with_cancel(
+            ssh_proc,
+            timeout_sec=max(0.0, deadline - time.monotonic()),
+            cancel_event=cancel_event,
+            reap_grace_sec=reap_grace_sec,
+            tracked=ssh_tracked,
+        )
+        if not ssh_completed:
+            _terminate_proc(tar_proc, tar_tracked, timeout_sec=reap_grace_sec)
+            err_thread.join(timeout=1.0)
+            return _cancelled_result("tar_ssh") if stop_reason == "cancelled" else _timeout_result("tar_ssh")
+
+        rem_tar = deadline - time.monotonic()
+        if rem_tar <= 0:
+            tar_stop_reason = "timeout"
+            _terminate_proc(tar_proc, tar_tracked, timeout_sec=reap_grace_sec)
+        else:
+            tar_wait_deadline = time.monotonic() + min(rem_tar, 10.0)
+            while True:
+                polled = _poll_proc(tar_proc, tar_tracked)
+                if polled is not None:
+                    tar_rc = int(polled)
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    tar_stop_reason = "cancelled"
+                    tar_rc = _terminate_proc(tar_proc, tar_tracked, timeout_sec=reap_grace_sec)
+                    break
+                if time.monotonic() >= tar_wait_deadline:
+                    tar_stop_reason = "timeout"
+                    tar_rc = _terminate_proc(tar_proc, tar_tracked, timeout_sec=reap_grace_sec)
+                    break
+                wait_slice = min(0.05, max(0.005, tar_wait_deadline - time.monotonic()))
+                if cancel_event is not None:
+                    cancel_event.wait(timeout=wait_slice)
+                else:
+                    time.sleep(wait_slice)
         err_thread.join(timeout=2.0)
     except Exception:
-        tar_proc.kill()
-        try:
-            tar_proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            pass
-        if tar_proc.stdout is not None:
-            try:
-                tar_proc.stdout.close()
-            except OSError:
-                pass
-        if tar_proc.stderr is not None:
-            try:
-                tar_proc.stderr.close()
-            except OSError:
-                pass
+        if ssh_proc is not None:
+            _terminate_proc(ssh_proc, ssh_tracked, timeout_sec=reap_grace_sec)
+        _terminate_proc(tar_proc, tar_tracked, timeout_sec=reap_grace_sec)
+        _close_pipe_quietly(tar_proc.stdout)
+        _close_pipe_quietly(tar_proc.stderr)
         err_thread.join(timeout=1.0)
         raise
+    finally:
+        if ssh_proc is not None and ssh_tracked is not None:
+            ssh_tracked.cleanup_if_alive(timeout_sec=reap_grace_sec)
+            if proc_tracker is not None:
+                proc_tracker.unregister(ssh_proc)
+            else:
+                with ssh_tracked.lock:
+                    ssh_tracked.unregistered = True
+        tar_tracked.cleanup_if_alive(timeout_sec=reap_grace_sec)
+        if proc_tracker is not None:
+            proc_tracker.unregister(tar_proc)
+        else:
+            with tar_tracked.lock:
+                tar_tracked.unregistered = True
+        _close_pipe_quietly(tar_proc.stdout)
+        _close_pipe_quietly(tar_proc.stderr)
 
+    ssh_stderr = ssh_err_b.decode("utf-8", errors="replace")
     tar_stderr = b"".join(tar_err_chunks).decode("utf-8", errors="replace")
-    ok = (tar_rc == 0) and (ssh_proc.returncode == 0)
-    err = "" if ok else ((ssh_proc.stderr or "") + "\n" + tar_stderr).strip()[:500]
+    if tar_stop_reason == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+        return _cancelled_result("tar_ssh")
+    if tar_stop_reason == "timeout":
+        return _timeout_result("tar_ssh")
+    ok = (tar_rc == 0) and (ssh_rc == 0)
+    err = "" if ok else (ssh_stderr + "\n" + tar_stderr).strip()[:500]
     return {
         "ok": ok,
         "method": "tar_ssh",

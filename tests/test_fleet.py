@@ -31,6 +31,9 @@ from server.fleet import (
     resolve_fleet_config_path,
 )
 from server.fleet_ssh import (
+    SyncProcTracker,
+    TrackedProc,
+    _pgid_is_alive,
     build_remote_pgid_launcher,
     build_remote_reap_cmd,
     build_ssh_base_argv,
@@ -38,6 +41,7 @@ from server.fleet_ssh import (
     control_socket_dir,
     parse_pgid_marker,
     sync_worktree_ssh,
+    terminate_session_group,
     warm_ssh_master,
 )
 from server.local_gpu import _pid_is_alive_non_zombie
@@ -219,32 +223,57 @@ class TestFleetConfigAndSSH(unittest.TestCase):
 
             calls: list[dict[str, Any]] = []
 
-            def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-                calls.append({"argv": list(argv), "kwargs": dict(kwargs)})
-                return subprocess.CompletedProcess(argv, 0, "", "")
+            class _FakePopen:
+                def __init__(self, argv: list[str], **kwargs: Any) -> None:
+                    calls.append({"argv": list(argv), "kwargs": dict(kwargs)})
+                    self.pid = 42424
+                    self.returncode = 0
+                    self.stdin = None
+                    self.stdout = None
+                    self.stderr = None
 
-            with mock.patch("server.fleet_ssh.subprocess.run", side_effect=fake_run):
+                def poll(self) -> int:
+                    return 0
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            with mock.patch("server.fleet_ssh.subprocess.Popen", side_effect=_FakePopen):
                 ok = warm_ssh_master("example-host", control_dir=ctrl_dir)
             self.assertTrue(ok)
             self.assertEqual(calls[0]["kwargs"].get("stdin"), subprocess.DEVNULL)
             self.assertEqual(calls[0]["kwargs"].get("stdout"), subprocess.DEVNULL)
             self.assertEqual(calls[0]["kwargs"].get("stderr"), subprocess.DEVNULL)
+            self.assertTrue(calls[0]["kwargs"].get("start_new_session"))
             self.assertEqual(calls[0]["argv"][-1], "true")
 
-            rsync_calls: list[list[str]] = []
+            rsync_calls: list[dict[str, Any]] = []
 
-            def fake_sync_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-                rsync_calls.append(list(argv))
-                return subprocess.CompletedProcess(argv, 0, "", "")
+            class _FakeSyncPopen:
+                def __init__(self, argv: list[str], **kwargs: Any) -> None:
+                    rsync_calls.append({"argv": list(argv), "kwargs": dict(kwargs)})
+                    self.pid = 42425
+                    self.returncode = 0
+                    self.stdin = None
+                    self.stdout = None
+                    self.stderr = None
+
+                def poll(self) -> int:
+                    return 0
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
 
             with (
                 mock.patch("server.fleet_ssh.resolve_rsync_bin", return_value="/usr/bin/rsync"),
-                mock.patch("server.fleet_ssh.subprocess.run", side_effect=fake_sync_run),
+                mock.patch("server.fleet_ssh.subprocess.Popen", side_effect=_FakeSyncPopen),
             ):
                 res = sync_worktree_ssh("example-host", str(wt), "/tmp/dest dir", control_dir=ctrl_dir)
             self.assertTrue(res["ok"])
             self.assertEqual(res["method"], "rsync")
-            self.assertIn("-azs", rsync_calls[1])
+            self.assertIn("-azs", rsync_calls[1]["argv"])
+            self.assertTrue(rsync_calls[0]["kwargs"].get("start_new_session"))
+            self.assertTrue(rsync_calls[1]["kwargs"].get("start_new_session"))
 
             # Traversal / control chars in dest rejected
             with self.assertRaises(ValueError):
@@ -982,6 +1011,767 @@ class TestFleetHTTPAPI(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
                 t.join(timeout=2.0)
+
+
+class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
+    def _write_cfg(self, path: Path, hosts: dict[str, Any]) -> Path:
+        path.write_text(json.dumps({"schema_version": 1, "hosts": hosts}), encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _atomic_pid_writer_py(pids_file: Path, *, ignore_sigterm_grandchild: bool = False) -> str:
+        tmp_path = pids_file.with_suffix(pids_file.suffix + ".tmp")
+        gc_code = (
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+            if ignore_sigterm_grandchild
+            else "import time; time.sleep(30)"
+        )
+        return (
+            f"grandchild = subprocess.Popen([sys.executable, '-c', {gc_code!r}])\n"
+            f"_tmp = pathlib.Path({str(tmp_path)!r})\n"
+            f"_dst = pathlib.Path({str(pids_file)!r})\n"
+            "_tmp.write_text(json.dumps({'pid': os.getpid(), 'sid': os.getsid(0), 'grandchild': grandchild.pid}))\n"
+            "os.replace(_tmp, _dst)\n"
+        )
+
+    def _wait_read_json(self, path: Path, timeout_sec: float = 5.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_sec
+        last_err: Exception | None = None
+        while time.monotonic() < deadline:
+            if path.exists():
+                try:
+                    return json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    last_err = exc
+            time.sleep(0.02)
+        self.fail(f"Timed out waiting for valid JSON at {path} (last_err={last_err})")
+
+    def _force_kill_recorded(self, path: Path) -> None:
+        if not path.exists():
+            return
+        try:
+            info = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        for key in ("grandchild", "pid"):
+            pid = info.get(key)
+            if isinstance(pid, int) and pid > 1 and _pid_is_alive_non_zombie(pid):
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+
+    def _wait_pids_dead(self, pids: list[int], timeout_sec: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if all(not _pid_is_alive_non_zombie(pid) for pid in pids):
+                return
+            time.sleep(0.05)
+        alive = [pid for pid in pids if _pid_is_alive_non_zombie(pid)]
+        self.fail(f"Leaked live processes after cancel/timeout: {alive}")
+
+    def test_sync_worktree_ssh_rsync_cancels_child_pgid_promptly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt = root / "wt"
+            wt.mkdir()
+            (wt / "a.txt").write_text("hello", encoding="utf-8")
+            pids_file = root / "rsync_pids.json"
+
+            fake_ssh = root / "fake_ssh.py"
+            fake_ssh.write_text(f"#!{sys.executable}\nimport sys; sys.exit(0)\n", encoding="utf-8")
+            fake_ssh.chmod(0o755)
+
+            fake_rsync = root / "fake_rsync.py"
+            fake_rsync.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, subprocess, sys, time\n"
+                + self._atomic_pid_writer_py(pids_file)
+                + "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            fake_rsync.chmod(0o755)
+
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "ssh-r": {
+                        "enabled": True,
+                        "transport": "ssh",
+                        "ssh_target": "mock-host",
+                        "worktree_root": "/tmp/remote_wt",
+                    }
+                },
+            )
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                ssh_control_dir=root / "ssh-ctrl",
+                ssh_master_warmer=lambda target, **kw: True,
+                reap_grace_sec=0.5,
+                register_colab_hook=False,
+            )
+
+            ext_cancel = threading.Event()
+            holder: dict[str, Any] = {}
+
+            def _run_sync() -> None:
+                holder["t0"] = time.monotonic()
+                holder["res"] = mgr.sync_worktree(
+                    worktree=str(wt),
+                    nodes=["ssh-r"],
+                    timeout_sec=30.0,
+                    cancel_event=ext_cancel,
+                )
+                holder["elapsed"] = time.monotonic() - holder["t0"]
+
+            th: threading.Thread | None = None
+            try:
+                with (
+                    mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh)),
+                    mock.patch("server.fleet_ssh.resolve_rsync_bin", return_value=str(fake_rsync)),
+                ):
+                    th = threading.Thread(target=_run_sync, daemon=True)
+                    th.start()
+                    info = self._wait_read_json(pids_file)
+                    self.assertEqual(info["pid"], info["sid"], "rsync must run in its own session")
+                    ext_cancel.set()
+                    th.join(timeout=4.0)
+                    self.assertFalse(th.is_alive(), "sync_worktree did not return promptly after cancel")
+
+                res = holder["res"]
+                self.assertFalse(res["ok"])
+                self.assertIn("cancelled", res["results"]["ssh-r"]["error"])
+                self.assertLess(holder["elapsed"], 3.0)
+                self._wait_pids_dead([info["pid"], info["grandchild"]])
+            finally:
+                ext_cancel.set()
+                if th is not None:
+                    th.join(timeout=2.0)
+                self._force_kill_recorded(pids_file)
+
+    def test_sync_worktree_ssh_tar_pipeline_cancels_both_pgids_promptly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt = root / "wt"
+            wt.mkdir()
+            (wt / "b.txt").write_text("world", encoding="utf-8")
+            pids_file = root / "tar_ssh_pids.json"
+
+            # First ssh call is mkdir (exits 0); second is tar untar (hangs with grandchild)
+            call_count = root / "ssh_count"
+            fake_ssh = root / "fake_ssh_tar.py"
+            fake_ssh.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, subprocess, sys, time\n"
+                f"cf = pathlib.Path({str(call_count)!r})\n"
+                "n = int(cf.read_text()) if cf.exists() else 0\n"
+                "cf.write_text(str(n + 1))\n"
+                "if n == 0:\n"
+                "    sys.exit(0)\n"
+                + self._atomic_pid_writer_py(pids_file)
+                + "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            fake_ssh.chmod(0o755)
+
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "ssh-tar": {
+                        "enabled": True,
+                        "transport": "ssh",
+                        "ssh_target": "mock-host",
+                        "worktree_root": "/tmp/remote_wt",
+                    }
+                },
+            )
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                ssh_control_dir=root / "ssh-ctrl",
+                ssh_master_warmer=lambda target, **kw: True,
+                reap_grace_sec=0.5,
+                register_colab_hook=False,
+            )
+
+            ext_cancel = threading.Event()
+            holder: dict[str, Any] = {}
+
+            def _run_sync() -> None:
+                holder["t0"] = time.monotonic()
+                holder["res"] = mgr.sync_worktree(
+                    worktree=str(wt),
+                    nodes=["ssh-tar"],
+                    timeout_sec=30.0,
+                    cancel_event=ext_cancel,
+                )
+                holder["elapsed"] = time.monotonic() - holder["t0"]
+
+            th: threading.Thread | None = None
+            try:
+                with (
+                    mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh)),
+                    mock.patch("server.fleet_ssh.resolve_rsync_bin", return_value=None),
+                ):
+                    th = threading.Thread(target=_run_sync, daemon=True)
+                    th.start()
+                    info = self._wait_read_json(pids_file)
+                    self.assertEqual(info["pid"], info["sid"])
+                    ext_cancel.set()
+                    th.join(timeout=4.0)
+                    self.assertFalse(th.is_alive())
+
+                res = holder["res"]
+                self.assertFalse(res["ok"])
+                self.assertIn("cancelled", res["results"]["ssh-tar"]["error"])
+                self.assertLess(holder["elapsed"], 3.0)
+                self._wait_pids_dead([info["pid"], info["grandchild"]])
+            finally:
+                ext_cancel.set()
+                if th is not None:
+                    th.join(timeout=2.0)
+                self._force_kill_recorded(pids_file)
+
+    def test_sync_worktree_colab_cancels_in_flight_snippet_and_releases_kernel_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt = root / "wt"
+            wt.mkdir()
+            (wt / "c.txt").write_text("colab-sync", encoding="utf-8")
+            pids_file = root / "colab_sync_pids.json"
+
+            fake_colab = root / "fake_colab_hang.py"
+            fake_colab.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, subprocess, sys, time\n"
+                "_ = sys.stdin.read()\n"
+                + self._atomic_pid_writer_py(pids_file)
+                + "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            fake_colab.chmod(0o755)
+
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-s": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "hang-sync",
+                        "worktree_root": "/content/wt",
+                    }
+                },
+            )
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                colab_lock_dir=root / "gpu_locks",
+                colab_bin_resolver=lambda: str(fake_colab),
+                colab_env_builder=lambda: dict(os.environ),
+                reap_grace_sec=0.5,
+                register_colab_hook=False,
+            )
+
+            ext_cancel = threading.Event()
+            holder: dict[str, Any] = {}
+
+            def _run_sync() -> None:
+                holder["t0"] = time.monotonic()
+                holder["res"] = mgr.sync_worktree(
+                    worktree=str(wt),
+                    nodes=["colab-s"],
+                    timeout_sec=30.0,
+                    cancel_event=ext_cancel,
+                )
+                holder["elapsed"] = time.monotonic() - holder["t0"]
+
+            th: threading.Thread | None = None
+            try:
+                th = threading.Thread(target=_run_sync, daemon=True)
+                th.start()
+                info = self._wait_read_json(pids_file)
+                self.assertEqual(info["pid"], info["sid"], "colab sync must run in its own session")
+
+                ext_cancel.set()
+                th.join(timeout=4.0)
+                self.assertFalse(th.is_alive(), "colab sync did not exit promptly after cancel")
+                self.assertFalse(holder["res"]["ok"])
+                self.assertIn("cancelled", holder["res"]["results"]["colab-s"]["error"])
+                self.assertLess(holder["elapsed"], 3.0)
+                self._wait_pids_dead([info["pid"], info["grandchild"]])
+
+                # Kernel mutex must be released cleanly
+                lk = mgr._get_colab_kernel_lock("hang-sync")
+                self.assertTrue(lk.acquire(timeout=0.5), "Colab kernel mutex leaked after sync cancel")
+                lk.release()
+            finally:
+                ext_cancel.set()
+                if th is not None:
+                    th.join(timeout=2.0)
+                self._force_kill_recorded(pids_file)
+
+    def test_sync_worktree_join_deadline_terminates_tracked_proc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt = root / "wt"
+            wt.mkdir()
+            (wt / "d.txt").write_text("join", encoding="utf-8")
+            pids_file = root / "tracked_pids.json"
+            unblock = threading.Event()
+
+            def stubborn_syncer(
+                ssh_target: str,
+                local_worktree: str,
+                remote_dest: str,
+                *,
+                proc_tracker: Any = None,
+                **kwargs: Any,
+            ) -> dict[str, Any]:
+                proc = subprocess.Popen(
+                    [
+                        sys.executable, "-c",
+                        "import json, os, pathlib, subprocess, sys, time\n"
+                        + self._atomic_pid_writer_py(pids_file)
+                        + "time.sleep(30)\n",
+                    ],
+                    start_new_session=True,
+                )
+                assert proc_tracker is not None
+                proc_tracker.register(proc)
+                try:
+                    # Deliberately ignore cancel_event to simulate a stalled worker
+                    unblock.wait(timeout=10.0)
+                    return {"ok": False, "error": "stubborn"}
+                finally:
+                    proc_tracker.unregister(proc)
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "ssh-stub": {
+                        "enabled": True,
+                        "transport": "ssh",
+                        "ssh_target": "mock-host",
+                        "worktree_root": "/tmp/remote_wt",
+                    }
+                },
+            )
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                ssh_control_dir=root / "ssh-ctrl",
+                ssh_master_warmer=lambda target, **kw: True,
+                ssh_syncer=stubborn_syncer,
+                reap_grace_sec=0.5,
+                register_colab_hook=False,
+            )
+            try:
+                t0 = time.monotonic()
+                res = mgr.sync_worktree(worktree=str(wt), nodes=["ssh-stub"], timeout_sec=0.6)
+                elapsed = time.monotonic() - t0
+                self.assertFalse(res["ok"])
+                self.assertIn("timed out", res["results"]["ssh-stub"]["error"])
+                self.assertLess(elapsed, 5.0)
+                info = self._wait_read_json(pids_file, timeout_sec=2.0)
+                self.assertEqual(info["pid"], info["sid"])
+                self._wait_pids_dead([info["pid"], info["grandchild"]])
+            finally:
+                unblock.set()
+                self._force_kill_recorded(pids_file)
+
+    def test_sigterm_ignoring_grandchild_escalated_to_sigkill_and_reaped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pids_file = root / "sigterm_ign.json"
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-c",
+                    "import json, os, pathlib, subprocess, sys, time\n"
+                    + self._atomic_pid_writer_py(pids_file, ignore_sigterm_grandchild=True)
+                    + "time.sleep(30)\n",
+                ],
+                start_new_session=True,
+            )
+            try:
+                info = self._wait_read_json(pids_file)
+                self.assertEqual(info["pid"], info["sid"])
+                self.assertTrue(_pid_is_alive_non_zombie(info["grandchild"]))
+                t0 = time.monotonic()
+                rc = terminate_session_group(proc, timeout_sec=0.3)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 2.5)
+                self.assertNotEqual(rc, 137, "zombie-aware PGID check should reap cleanly without returning 137")
+                self._wait_pids_dead([info["pid"], info["grandchild"]])
+                self.assertFalse(_pgid_is_alive(info["pid"]))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                self._force_kill_recorded(pids_file)
+
+    def test_direct_child_exited_leaves_sigterm_ignoring_grandchild_reaped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pids_file = root / "exited_parent.json"
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-c",
+                    "import json, os, pathlib, subprocess, sys\n"
+                    + self._atomic_pid_writer_py(pids_file, ignore_sigterm_grandchild=True)
+                    + "sys.exit(0)\n",
+                ],
+                start_new_session=True,
+            )
+            tracked = TrackedProc(proc)
+            try:
+                info = self._wait_read_json(pids_file)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and tracked.poll() is None:
+                    time.sleep(0.02)
+                self.assertEqual(tracked.poll(), 0)
+                self.assertTrue(_pid_is_alive_non_zombie(info["grandchild"]))
+                self.assertTrue(_pgid_is_alive(info["pid"]))
+
+                tracked.cleanup_if_alive(timeout_sec=0.25)
+                self._wait_pids_dead([info["grandchild"]])
+                self.assertFalse(_pgid_is_alive(info["pid"]))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                self._force_kill_recorded(pids_file)
+
+    def test_sync_proc_tracker_identity_keying_and_batched_terminate_all(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tracker = SyncProcTracker()
+            # Each child atomically writes a ready file AFTER installing SIG_IGN
+            procs: list[subprocess.Popen[Any]] = []
+            ready_files: list[Path] = []
+            try:
+                for i in range(3):
+                    rf = root / f"ready_{i}"
+                    ready_files.append(rf)
+                    ign = (
+                        "import os, pathlib, signal, time; "
+                        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                        f"t = pathlib.Path({str(rf) + '.tmp'!r}); d = pathlib.Path({str(rf)!r}); "
+                        "t.write_text('1'); os.replace(t, d); "
+                        "time.sleep(30)"
+                    )
+                    p = subprocess.Popen([sys.executable, "-c", ign], start_new_session=True)
+                    procs.append(p)
+                    tracker.register(p)
+
+                # Wait until ALL 3 children have installed SIG_IGN (no timing race!)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not all(rf.exists() for rf in ready_files):
+                    time.sleep(0.02)
+                self.assertTrue(all(rf.exists() for rf in ready_files), "children did not install SIG_IGN in time")
+
+                # A distinct object impersonating procs[0]'s PID must NOT unregister the real entry
+                class _FakeDup:
+                    pid = procs[0].pid
+
+                tracker.unregister(_FakeDup())  # type: ignore[arg-type]
+                t0 = time.monotonic()
+                killed = tracker.terminate_all(timeout_sec=0.35)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(killed, 3)
+                # Sequential 3 * 0.35s = 1.05s+ before SIGKILL; batched finishes around ~0.4-0.5s
+                self.assertLess(elapsed, 0.9, f"two-phase batched terminate_all took {elapsed:.2f}s (expected shared window)")
+                self._wait_pids_dead([p.pid for p in procs])
+            finally:
+                for p in procs:
+                    tracker.unregister(p)
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=2.0)
+
+    def test_sync_proc_tracker_kills_pre_exited_parent_leaving_sigterm_ignoring_grandchild(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pids_file = root / "pre_exited_tracker.json"
+            tracker = SyncProcTracker()
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-c",
+                    "import json, os, pathlib, subprocess, sys\n"
+                    + self._atomic_pid_writer_py(pids_file, ignore_sigterm_grandchild=True)
+                    + "sys.exit(0)\n",
+                ],
+                start_new_session=True,
+            )
+            tracked = tracker.register(proc)
+            try:
+                info = self._wait_read_json(pids_file)
+                # Wait for direct child to exit WITHOUT calling tracked.poll()!
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+                    time.sleep(0.02)
+                self.assertTrue(_pid_is_alive_non_zombie(info["grandchild"]))
+                self.assertTrue(_pgid_is_alive(info["pid"]))
+
+                killed = tracker.terminate_all(timeout_sec=0.25)
+                self.assertEqual(killed, 1, "terminate_all must probe and kill leftover PGID even when parent exited")
+                self._wait_pids_dead([info["grandchild"]])
+                self.assertFalse(_pgid_is_alive(info["pid"]))
+                # Subsequent cleanup_if_alive must stay safe and see no live group
+                tracked.cleanup_if_alive(timeout_sec=0.25)
+                self.assertFalse(_pgid_is_alive(info["pid"]))
+            finally:
+                tracker.unregister(proc)
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                self._force_kill_recorded(pids_file)
+
+    def test_sync_worktree_ssh_tar_timeout_classification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt = root / "wt"
+            wt.mkdir()
+            (wt / "t.txt").write_text("tar-timeout", encoding="utf-8")
+            fake_ssh = root / "fake_ssh_ok.py"
+            fake_ssh.write_text(f"#!{sys.executable}\nimport sys; sys.exit(0)\n", encoding="utf-8")
+            fake_ssh.chmod(0o755)
+            fake_tar = root / "fake_tar_hang.py"
+            fake_tar.write_text(f"#!{sys.executable}\nimport time; time.sleep(30)\n", encoding="utf-8")
+            fake_tar.chmod(0o755)
+
+            real_popen = subprocess.Popen
+
+            def _popen_patch(argv: list[str], *args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+                if argv and argv[0] == "tar":
+                    return real_popen([str(fake_tar)], *args, **kwargs)
+                return real_popen(argv, *args, **kwargs)
+
+            with (
+                mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh)),
+                mock.patch("server.fleet_ssh.resolve_rsync_bin", return_value=None),
+                mock.patch("server.fleet_ssh.subprocess.Popen", side_effect=_popen_patch),
+            ):
+                t0 = time.monotonic()
+                res = sync_worktree_ssh(
+                    "mock-host",
+                    str(wt),
+                    "/tmp/remote_wt",
+                    control_dir=root / "ssh-ctrl",
+                    timeout_sec=0.4,
+                    reap_grace_sec=0.3,
+                )
+                elapsed = time.monotonic() - t0
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["method"], "tar_ssh")
+            self.assertIn("timed out", res["error"])
+            self.assertLess(elapsed, 2.5)
+
+    def test_sync_colab_respects_blocked_session_lock_and_legacy_ssh_callbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt = root / "wt"
+            wt.mkdir()
+            (wt / "e.txt").write_text("compat", encoding="utf-8")
+
+            # 1) Legacy SSH callbacks (without cancel_event/proc_tracker/reap_grace_sec) still work
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "ssh-legacy": {
+                        "enabled": True,
+                        "transport": "ssh",
+                        "ssh_target": "legacy-host",
+                        "worktree_root": "/tmp/remote_wt",
+                    },
+                    "colab-locked": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "locked-sess-test",
+                        "worktree_root": "/content/wt",
+                    },
+                },
+            )
+            legacy_warmed: list[str] = []
+
+            def legacy_warmer(ssh_target: str, control_dir: Any = None) -> bool:
+                legacy_warmed.append(ssh_target)
+                return True
+
+            def legacy_syncer(
+                ssh_target: str,
+                local_worktree: str,
+                remote_dest: str,
+                control_dir: Any = None,
+                timeout_sec: float = 120.0,
+            ) -> dict[str, Any]:
+                return {"ok": True, "method": "legacy", "dest": remote_dest}
+
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                colab_lock_dir=root / "gpu_locks",
+                ssh_master_warmer=legacy_warmer,
+                ssh_syncer=legacy_syncer,
+                colab_bin_resolver=lambda: "/bin/true",
+                colab_env_builder=lambda: dict(os.environ),
+                register_colab_hook=False,
+            )
+            res_ssh = mgr.sync_worktree(worktree=str(wt), nodes=["ssh-legacy"], timeout_sec=5.0)
+            self.assertTrue(res_ssh["ok"], res_ssh)
+            self.assertEqual(legacy_warmed, ["legacy-host"])
+            self.assertEqual(res_ssh["results"]["ssh-legacy"]["method"], "legacy")
+
+            # 2) Held _get_session_lock must NOT block _sync_colab_node OR _exec_colab past timeout_sec
+            sess_lock = _get_session_lock("locked-sess-test")
+            self.assertTrue(sess_lock.acquire(timeout=1.0))
+            try:
+                t0 = time.monotonic()
+                res_colab = mgr.sync_worktree(worktree=str(wt), nodes=["colab-locked"], timeout_sec=0.3)
+                elapsed = time.monotonic() - t0
+                self.assertFalse(res_colab["ok"])
+                self.assertIn("session lock", res_colab["results"]["colab-locked"]["error"])
+                self.assertLess(elapsed, 2.0)
+
+                t1 = time.monotonic()
+                sub = mgr.submit_exec(
+                    node="colab-locked",
+                    pool="cpu_build",
+                    cmd=["echo", "blocked"],
+                    timeout_sec=1.0,
+                )
+                fin = _wait_for_job(mgr, sub["job_id"], timeout_sec=4.0)
+                elapsed_exec = time.monotonic() - t1
+                self.assertEqual(fin["status"], "timeout", fin)
+                self.assertIn("session lock", fin["error"])
+                self.assertLess(elapsed_exec, 3.0)
+            finally:
+                sess_lock.release()
+
+    def test_colab_exec_hard_client_timeout_reaps_pgid_and_releases_locks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lock_dir = root / "gpu_locks"
+            pids_file = root / "colab_exec_pids.json"
+
+            # Simulate real live colab CLI hang: ignores `--timeout 10`, spawns grandchild, stalls forever
+            fake_colab = root / "fake_colab_exec_hang.py"
+            fake_colab.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, subprocess, sys, time\n"
+                "_ = sys.stdin.read()\n"
+                + self._atomic_pid_writer_py(pids_file, ignore_sigterm_grandchild=True)
+                + "print('kernel-stalled-line', flush=True)\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            fake_colab.chmod(0o755)
+
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-hang": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "hang-l4",
+                        "gpu_index": 0,
+                    }
+                },
+            )
+            # Huge watchdog interval so this test proves _exec_colab enforces the hard client deadline itself
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                colab_lock_dir=lock_dir,
+                colab_bin_resolver=lambda: str(fake_colab),
+                colab_env_builder=lambda: dict(os.environ),
+                watchdog_interval_sec=60.0,
+                reap_grace_sec=0.5,
+                register_colab_hook=False,
+            )
+
+            try:
+                t0 = time.monotonic()
+                sub = mgr.submit_exec(
+                    node="colab-hang",
+                    pool="gpu_exec",
+                    cmd=[sys.executable, "-c", "print('never')"],
+                    label="hang-test",
+                    timeout_sec=1.0,
+                )
+                jid = sub["job_id"]
+                final = _wait_for_job(mgr, jid, timeout_sec=5.0)
+                elapsed = time.monotonic() - t0
+
+                self.assertEqual(final["status"], "timeout", final)
+                self.assertIn("timeout", final["error"])
+                self.assertLess(elapsed, 4.0)
+                info = self._wait_read_json(pids_file, timeout_sec=2.0)
+                self.assertEqual(info["pid"], info["sid"], "colab exec must run in its own session")
+                self._wait_pids_dead([info["pid"], info["grandchild"]])
+
+                # Log captured streamed line emitted before stall
+                log_resp = mgr.get_job(jid)["job"]
+                self.assertIn("kernel-stalled-line", log_resp["log_chunk"])
+
+                # Both kernel mutex AND default_gpu_lock_dir() flock must already be released
+                lk = mgr._get_colab_kernel_lock("hang-l4")
+                self.assertTrue(lk.acquire(timeout=0.5), "Colab kernel mutex leaked after timeout")
+                lk.release()
+                holder_after = _probe_colab_session_lock("hang-l4", lock_dir=lock_dir, backend_session_map={})
+                self.assertIsNone(holder_after, "Colab GPU flock leaked after timeout")
+                self.assertNotIn("hang-l4", mgr._colab_procs)
+            finally:
+                self._force_kill_recorded(pids_file)
+
+    def test_colab_exec_large_stdin_and_no_trailing_newline_exit_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_colab = root / "fake_colab_nolf.py"
+            fake_colab.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "data = sys.stdin.read()\n"
+                "assert len(data) > 100_000, f'expected large stdin, got {len(data)}'\n"
+                "sys.stdout.write('no-nl-line\\n__RP_EXIT__=0')\n"
+                "sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            fake_colab.chmod(0o755)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-big": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "big-stdin",
+                    }
+                },
+            )
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                colab_lock_dir=root / "gpu_locks",
+                colab_bin_resolver=lambda: str(fake_colab),
+                colab_env_builder=lambda: dict(os.environ),
+                register_colab_hook=False,
+            )
+            sub = mgr.submit_exec(
+                node="colab-big",
+                pool="cpu_build",
+                cmd=["echo", "ok"],
+                env={"BIG_PAYLOAD": "x" * 120_000},
+                timeout_sec=5.0,
+            )
+            final = _wait_for_job(mgr, sub["job_id"], timeout_sec=5.0)
+            self.assertEqual(final["status"], "succeeded", final)
+            self.assertEqual(final["exit_code"], 0)
+            log_resp = mgr.get_job(sub["job_id"])["job"]
+            self.assertIn("no-nl-line", log_resp["log_chunk"])
+            self.assertNotIn("__RP_EXIT__", log_resp["log_chunk"])
 
 
 if __name__ == "__main__":
