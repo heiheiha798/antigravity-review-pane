@@ -56,10 +56,12 @@ def _get_linux_prctl() -> Any:
 
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _PGID_MARKER_PREFIX = "__RP_PGID__="
+_ALREADY_STARTED_MARKER = "__RP_ALREADY_STARTED__"
 _DEFAULT_CONTROL_PERSIST_SEC = 600
 _DEFAULT_SERVER_ALIVE_INTERVAL_SEC = 15
 _DEFAULT_SERVER_ALIVE_COUNT_MAX = 3
 _DEFAULT_CONNECT_TIMEOUT_SEC = 10
+DEFAULT_COLAB_CONNECT_TIMEOUT_SEC = 20
 _DEFAULT_SYNC_EXCLUDES = (
     ".git",
     "__pycache__",
@@ -68,6 +70,111 @@ _DEFAULT_SYNC_EXCLUDES = (
     "build",
     "*.pyc",
 )
+_COLAB_ALLOWED_KEY_PREFIXES = ("ssh-ed25519", "ecdsa-sha2-")
+
+
+def build_colab_ssh_target(session: str) -> str:
+    """Return synthetic OpenSSH target for a Colab session (e.g. ``root@my-session``)."""
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "-", str(session or "").strip()).strip("-.")
+    if not clean:
+        raise ValueError("Colab session name must not be empty")
+    return f"root@{clean}"
+
+
+def _read_public_key_type(pub_path: Path) -> str:
+    try:
+        text = pub_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        return parts[0] if parts else ""
+    return ""
+
+
+def _validate_colab_keypair(priv_path: Path, pub_path: Path) -> tuple[str, str] | None:
+    if not priv_path.is_file() or not pub_path.is_file():
+        return None
+    key_type = _read_public_key_type(pub_path)
+    if key_type == _COLAB_ALLOWED_KEY_PREFIXES[0] or key_type.startswith(_COLAB_ALLOWED_KEY_PREFIXES[1]):
+        return (str(priv_path), str(pub_path))
+    return None
+
+
+def resolve_colab_ssh_identity(
+    explicit: str = "",
+    *,
+    home_dir: Path | None = None,
+) -> tuple[str, str] | None:
+    """Resolve an Ed25519/ECDSA ``(private_key, public_key)`` pair for ``colab ssh --proxy-mode``.
+
+    When ``explicit`` is provided, never silently substitutes another key if the
+    configured path is missing or uses an unsupported key type (such as RSA).
+    Otherwise probes ``~/.ssh/id_ed25519_colab`` and ``~/.ssh/id_ed25519``.
+    """
+    raw = str(explicit or "").strip()
+    if raw:
+        p = Path(raw).expanduser()
+        if p.name.endswith(".pub"):
+            pub_path = p
+            priv_path = p.with_name(p.name[: -len(".pub")])
+        else:
+            priv_path = p
+            pub_path = Path(f"{p}.pub")
+        return _validate_colab_keypair(priv_path, pub_path)
+
+    home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    ssh_dir = home / ".ssh"
+    for name in ("id_ed25519_colab", "id_ed25519"):
+        pair = _validate_colab_keypair(ssh_dir / name, ssh_dir / f"{name}.pub")
+        if pair is not None:
+            return pair
+    return None
+
+
+def build_colab_ssh_proxy_command(
+    colab_bin: str,
+    session: str,
+    pub_key: str,
+    *,
+    force: bool = True,
+) -> str:
+    """Return shell-quoted OpenSSH ProxyCommand invoking ``colab ssh --proxy-mode``."""
+    parts = [str(colab_bin), "ssh", "--proxy-mode"]
+    if force:
+        parts.append("--force")
+    parts.extend(["-s", str(session), "-i", str(pub_key)])
+    cmd = shlex.join(parts)
+    # Escape '%' so OpenSSH ProxyCommand token expansion never mangles paths or names.
+    return cmd.replace("%", "%%")
+
+
+def build_colab_ssh_options(
+    colab_bin: str,
+    session: str,
+    priv_key: str,
+    pub_key: str,
+    *,
+    force: bool = True,
+) -> list[str]:
+    """Return OpenSSH flags for multiplexing a Colab runtime via ``--proxy-mode``."""
+    proxy_cmd = build_colab_ssh_proxy_command(
+        colab_bin,
+        session,
+        pub_key,
+        force=force,
+    )
+    return [
+        "-i", str(priv_key),
+        "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR",
+        "-o", f"ProxyCommand={proxy_cmd}",
+    ]
 
 
 def safe_job_id(job_id: str) -> str:
@@ -116,11 +223,12 @@ def build_ssh_options(
     control_persist_sec: int = _DEFAULT_CONTROL_PERSIST_SEC,
     server_alive_interval_sec: int = _DEFAULT_SERVER_ALIVE_INTERVAL_SEC,
     server_alive_count_max: int = _DEFAULT_SERVER_ALIVE_COUNT_MAX,
+    extra_ssh_options: list[str] | tuple[str, ...] | None = None,
 ) -> list[str]:
     ctrl_dir = control_dir_path = control_socket_dir(control_dir)
     ctrl_path = f"{control_dir_path}/%C"
     _ = ctrl_dir
-    return [
+    opts = [
         "-o", "ControlMaster=auto",
         "-o", f"ControlPersist={int(control_persist_sec)}",
         "-o", f"ControlPath={ctrl_path}",
@@ -129,6 +237,9 @@ def build_ssh_options(
         "-o", "BatchMode=yes",
         "-o", f"ConnectTimeout={int(connect_timeout_sec)}",
     ]
+    if extra_ssh_options:
+        opts.extend(str(x) for x in extra_ssh_options)
+    return opts
 
 
 def build_ssh_base_argv(
@@ -140,6 +251,7 @@ def build_ssh_base_argv(
     server_alive_interval_sec: int = _DEFAULT_SERVER_ALIVE_INTERVAL_SEC,
     server_alive_count_max: int = _DEFAULT_SERVER_ALIVE_COUNT_MAX,
     ssh_bin: str | None = None,
+    extra_ssh_options: list[str] | tuple[str, ...] | None = None,
 ) -> list[str]:
     target = str(ssh_target or "").strip()
     if not target:
@@ -151,6 +263,7 @@ def build_ssh_base_argv(
         control_persist_sec=control_persist_sec,
         server_alive_interval_sec=server_alive_interval_sec,
         server_alive_count_max=server_alive_count_max,
+        extra_ssh_options=extra_ssh_options,
     )
     return [exe, *opts, target]
 
@@ -728,6 +841,8 @@ def _run_cancellable_cmd(
     proc_tracker: SyncProcTracker | None = None,
     devnull_stdio: bool = False,
     reap_grace_sec: float = 1.0,
+    env: dict[str, str] | None = None,
+    cleanup_pgid_on_success: bool = True,
 ) -> tuple[bool, int, str, str, str]:
     """Spawn a command in its own session and wait with cancel + hard timeout."""
     if cancel_event is not None and cancel_event.is_set():
@@ -740,10 +855,12 @@ def _run_cancellable_cmd(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL if devnull_stdio else subprocess.PIPE,
         stderr=subprocess.DEVNULL if devnull_stdio else subprocess.PIPE,
+        env=env,
         start_new_session=True,
         preexec_fn=preexec,
     )
     tracked = proc_tracker.register(proc) if proc_tracker is not None else TrackedProc(proc)
+    succeeded = False
     try:
         completed, rc, out_b, err_b, reason = communicate_with_cancel(
             proc,
@@ -752,6 +869,7 @@ def _run_cancellable_cmd(
             reap_grace_sec=reap_grace_sec,
             tracked=tracked,
         )
+        succeeded = bool(completed and rc == 0 and (cancel_event is None or not cancel_event.is_set()))
         return (
             completed,
             rc,
@@ -760,7 +878,8 @@ def _run_cancellable_cmd(
             reason,
         )
     finally:
-        tracked.cleanup_if_alive(timeout_sec=reap_grace_sec)
+        if cleanup_pgid_on_success or not succeeded:
+            tracked.cleanup_if_alive(timeout_sec=reap_grace_sec)
         if proc_tracker is not None:
             proc_tracker.unregister(proc)
         else:
@@ -773,23 +892,62 @@ def warm_ssh_master(
     *,
     control_dir: Path | str | None = None,
     timeout_sec: float = 15.0,
+    connect_timeout_sec: int = _DEFAULT_CONNECT_TIMEOUT_SEC,
     cancel_event: threading.Event | None = None,
     proc_tracker: SyncProcTracker | None = None,
+    extra_ssh_options: list[str] | tuple[str, ...] | None = None,
+    env: dict[str, str] | None = None,
 ) -> bool:
-    """Establish the OpenSSH ControlMaster socket with DEVNULL stdio so it never hangs pipes."""
+    """Establish the OpenSSH ControlMaster socket with DEVNULL stdio so it never hangs pipes.
+
+    If the first attempt fails (e.g. stale ControlMaster socket or dropped proxy),
+    cleanly closes any dead socket and retries once within the remaining timeout.
+    On success, leaves the daemonized ControlMaster process group alive.
+    """
     if cancel_event is not None and cancel_event.is_set():
         return False
-    argv = [*build_ssh_base_argv(ssh_target, control_dir=control_dir), "true"]
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    argv = [
+        *build_ssh_base_argv(
+            ssh_target,
+            control_dir=control_dir,
+            connect_timeout_sec=connect_timeout_sec,
+            extra_ssh_options=extra_ssh_options,
+        ),
+        "true",
+    ]
     try:
-        completed, rc, _out, _err, _reason = _run_cancellable_cmd(
-            argv,
-            timeout_sec=timeout_sec,
-            cancel_event=cancel_event,
-            proc_tracker=proc_tracker,
-            devnull_stdio=True,
-            reap_grace_sec=1.0,
-        )
-        return completed and rc == 0
+        for attempt in range(2):
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            completed, rc, _out, _err, _reason = _run_cancellable_cmd(
+                argv,
+                timeout_sec=rem,
+                cancel_event=cancel_event,
+                proc_tracker=proc_tracker,
+                devnull_stdio=True,
+                reap_grace_sec=1.0,
+                env=env,
+                cleanup_pgid_on_success=False,
+            )
+            if completed and rc == 0 and (cancel_event is None or not cancel_event.is_set()):
+                return True
+            if attempt == 0 and rc == 255 and (cancel_event is None or not cancel_event.is_set()):
+                rem_after = deadline - time.monotonic()
+                if rem_after > 0.5:
+                    close_ssh_master(
+                        ssh_target,
+                        control_dir=control_dir,
+                        timeout_sec=min(3.0, rem_after),
+                        cancel_event=cancel_event,
+                        proc_tracker=proc_tracker,
+                    )
+                    continue
+            return False
+        return False
     except OSError:
         return False
 
@@ -820,24 +978,38 @@ def build_remote_pgid_launcher(
     cwd: str | None = None,
     env: dict[str, str] | None = None,
     pgid_file: str | None = None,
+    started_guard: bool = False,
 ) -> str:
     """Build a POSIX shell command that runs `cmd` in its own session/PGID.
 
     Writes the remote PGID to `~/.cache/review-pane/jobs/<job_id>.pgid`, emits
     `__RP_PGID__=<pgid>` on stdout for immediate capture, forwards TERM/INT to
-    the child process group, and removes the `.pgid` file on exit.
+    the child process group, and removes the `.pgid` file on exit. When
+    ``started_guard=True``, atomically creates a ``.started`` file with
+    ``set -C`` before launching so a retry after a dropped SSH stream never
+    double-executes the command.
     """
     if not cmd:
         raise ValueError("cmd must not be empty")
     pgid_expr = remote_pgid_file_expr(job_id, pgid_file=pgid_file)
+    sid = safe_job_id(job_id)
     inner_lines = [
         f"PGID_FILE={pgid_expr}",
         'mkdir -p "$(dirname "$PGID_FILE")"',
+    ]
+    if started_guard:
+        guard_expr = f'"$(dirname "$PGID_FILE")/{sid}.started"'
+        inner_lines.extend([
+            f"STARTED_FILE={guard_expr}",
+            'find "$(dirname "$STARTED_FILE")" -maxdepth 1 -name \'*.started\' -mtime +1 -delete 2>/dev/null || true',
+            f'(set -C; printf \'%s\\n\' "$$" > "$STARTED_FILE") 2>/dev/null || {{ printf \'{_ALREADY_STARTED_MARKER}\\n\'; exit 1; }}',
+        ])
+    inner_lines.extend([
         'printf \'%s\\n\' "$$" > "$PGID_FILE"',
         f"printf '{_PGID_MARKER_PREFIX}%s\\n' \"$$\"",
         'cleanup() { rm -f "$PGID_FILE"; }',
         "trap cleanup EXIT",
-    ]
+    ])
     if cwd:
         inner_lines.append(f"cd {shlex.quote(cwd)} || exit 1")
     exec_parts: list[str] = []
@@ -909,22 +1081,67 @@ def reap_remote_pgid(
     control_dir: Path | str | None = None,
     grace_sec: float = 2.0,
     timeout_sec: float = 15.0,
+    connect_timeout_sec: int = _DEFAULT_CONNECT_TIMEOUT_SEC,
+    extra_ssh_options: list[str] | tuple[str, ...] | None = None,
+    env: dict[str, str] | None = None,
+    allow_cold_proxy: bool = True,
 ) -> dict[str, Any]:
-    """Terminate a remote process group over multiplexed SSH and remove its pgid file."""
+    """Terminate a remote process group over multiplexed SSH and remove its pgid file.
+
+    When ``allow_cold_proxy=False``, refuses to open a new connection or invoke
+    ``ProxyCommand`` (uses ``ControlMaster=no`` + ``ProxyCommand=/bin/false``)
+    and never closes/retries on ``rc == 255``. This guarantees stop/cancel and
+    orphan recovery can never auto-create a stopped Colab runtime.
+    """
     reap_script = build_remote_reap_cmd(job_id, remote_pgid=remote_pgid, grace_sec=grace_sec)
     last_err = ""
-    for attempt in range(2):
-        argv = [*build_ssh_base_argv(ssh_target, control_dir=control_dir), reap_script]
+    attempts = 2 if allow_cold_proxy else 1
+    for attempt in range(attempts):
+        if not allow_cold_proxy:
+            if check_ssh_master(
+                ssh_target,
+                control_dir=control_dir,
+                timeout_sec=min(5.0, max(0.5, float(timeout_sec))),
+            ) != "alive":
+                return {
+                    "ok": False,
+                    "returncode": -1,
+                    "output": "",
+                    "error": "ssh master not alive (cold proxy disabled)",
+                    "reaped": False,
+                }
+            ctrl_dir = control_socket_dir(control_dir)
+            argv = [
+                resolve_ssh_bin(),
+                "-o", "ControlMaster=no",
+                "-o", f"ControlPath={ctrl_dir}/%C",
+                "-o", "ProxyCommand=/bin/false",
+                "-o", "BatchMode=yes",
+                "-o", f"ConnectTimeout={int(connect_timeout_sec)}",
+                ssh_target,
+                reap_script,
+            ]
+        else:
+            argv = [
+                *build_ssh_base_argv(
+                    ssh_target,
+                    control_dir=control_dir,
+                    connect_timeout_sec=connect_timeout_sec,
+                    extra_ssh_options=extra_ssh_options,
+                ),
+                reap_script,
+            ]
         try:
             proc = subprocess.run(
                 argv,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                env=env,
                 timeout=timeout_sec,
                 check=False,
             )
-            if proc.returncode == 255 and attempt == 0:
+            if allow_cold_proxy and proc.returncode == 255 and attempt == 0:
                 close_ssh_master(ssh_target, control_dir=control_dir)
                 continue
             out = (proc.stdout or "").strip()
@@ -969,10 +1186,13 @@ def sync_worktree_ssh(
     *,
     control_dir: Path | str | None = None,
     timeout_sec: float = 120.0,
+    connect_timeout_sec: int = _DEFAULT_CONNECT_TIMEOUT_SEC,
     excludes: tuple[str, ...] = _DEFAULT_SYNC_EXCLUDES,
     cancel_event: threading.Event | None = None,
     proc_tracker: SyncProcTracker | None = None,
     reap_grace_sec: float = 1.0,
+    extra_ssh_options: list[str] | tuple[str, ...] | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Sync a local worktree to a remote SSH path over ControlMaster.
 
@@ -1006,7 +1226,15 @@ def sync_worktree_ssh(
         return _cancelled_result("cancelled")
 
     mkdir_cmd = f"mkdir -p {shlex.quote(dest)}"
-    mkdir_argv = [*build_ssh_base_argv(ssh_target, control_dir=control_dir), mkdir_cmd]
+    mkdir_argv = [
+        *build_ssh_base_argv(
+            ssh_target,
+            control_dir=control_dir,
+            connect_timeout_sec=connect_timeout_sec,
+            extra_ssh_options=extra_ssh_options,
+        ),
+        mkdir_cmd,
+    ]
     mkdir_timeout = min(30.0, max(0.0, deadline - time.monotonic()))
     completed, prep_rc, prep_out, prep_err, stop_reason = _run_cancellable_cmd(
         mkdir_argv,
@@ -1014,6 +1242,7 @@ def sync_worktree_ssh(
         cancel_event=cancel_event,
         proc_tracker=proc_tracker,
         reap_grace_sec=reap_grace_sec,
+        env=env,
     )
     if not completed:
         return _cancelled_result("mkdir") if stop_reason == "cancelled" else _timeout_result("mkdir")
@@ -1037,9 +1266,12 @@ def sync_worktree_ssh(
             warm_ssh_master(
                 ssh_target,
                 control_dir=control_dir,
-                timeout_sec=min(15.0, rem_warm),
+                timeout_sec=min(max(15.0, float(connect_timeout_sec) + 5.0), rem_warm),
+                connect_timeout_sec=connect_timeout_sec,
                 cancel_event=cancel_event,
                 proc_tracker=proc_tracker,
+                extra_ssh_options=extra_ssh_options,
+                env=env,
             )
             mkdir_timeout = min(30.0, max(0.0, deadline - time.monotonic()))
             completed, prep_rc, prep_out, prep_err, stop_reason = _run_cancellable_cmd(
@@ -1048,6 +1280,7 @@ def sync_worktree_ssh(
                 cancel_event=cancel_event,
                 proc_tracker=proc_tracker,
                 reap_grace_sec=reap_grace_sec,
+                env=env,
             )
             if not completed:
                 return _cancelled_result("mkdir") if stop_reason == "cancelled" else _timeout_result("mkdir")
@@ -1069,7 +1302,11 @@ def sync_worktree_ssh(
     if rsync_bin:
         ssh_e = shlex.join([
             resolve_ssh_bin(),
-            *build_ssh_options(control_dir=control_dir),
+            *build_ssh_options(
+                control_dir=control_dir,
+                connect_timeout_sec=connect_timeout_sec,
+                extra_ssh_options=extra_ssh_options,
+            ),
         ])
         # `-s` (--secluded-args / --protect-args) sends remote paths over the rsync
         # protocol directly so the remote shell never interprets metacharacters.
@@ -1083,6 +1320,7 @@ def sync_worktree_ssh(
             cancel_event=cancel_event,
             proc_tracker=proc_tracker,
             reap_grace_sec=reap_grace_sec,
+            env=env,
         )
         if not completed:
             return _cancelled_result("rsync") if stop_reason == "cancelled" else _timeout_result("rsync")
@@ -1099,7 +1337,12 @@ def sync_worktree_ssh(
         tar_cmd.extend(["--exclude", pat])
     tar_cmd.extend(["-C", str(wt), "."])
     ssh_untar_argv = [
-        *build_ssh_base_argv(ssh_target, control_dir=control_dir),
+        *build_ssh_base_argv(
+            ssh_target,
+            control_dir=control_dir,
+            connect_timeout_sec=connect_timeout_sec,
+            extra_ssh_options=extra_ssh_options,
+        ),
         f"tar xzf - -C {shlex.quote(dest)}",
     ]
     preexec = make_pdeathsig_preexec(os.getpid())
@@ -1141,6 +1384,7 @@ def sync_worktree_ssh(
             stdin=tar_proc.stdout,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=env,
             start_new_session=True,
             preexec_fn=preexec,
         )

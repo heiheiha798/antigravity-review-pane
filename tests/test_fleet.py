@@ -45,12 +45,17 @@ from server.fleet_ssh import (
     SyncProcTracker,
     TrackedProc,
     _pgid_is_alive,
+    build_colab_ssh_options,
+    build_colab_ssh_proxy_command,
+    build_colab_ssh_target,
     build_remote_pgid_launcher,
     build_remote_reap_cmd,
     build_ssh_base_argv,
     build_ssh_control_argv,
     control_socket_dir,
     parse_pgid_marker,
+    reap_remote_pgid,
+    resolve_colab_ssh_identity,
     sync_worktree_ssh,
     terminate_session_group,
     warm_ssh_master,
@@ -742,6 +747,7 @@ class TestFleetManagerScheduling(unittest.TestCase):
                         "enabled": True,
                         "transport": "colab",
                         "colab_session": "test-l4",
+                        "colab_transport": "exec",
                         "gpu_index": 0,
                     }
                 },
@@ -1375,6 +1381,7 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                         "enabled": True,
                         "transport": "colab",
                         "colab_session": "hang-sync",
+                        "colab_transport": "exec",
                         "worktree_root": "/content/wt",
                     }
                 },
@@ -1707,6 +1714,7 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                         "enabled": True,
                         "transport": "colab",
                         "colab_session": "locked-sess-test",
+                        "colab_transport": "exec",
                         "worktree_root": "/content/wt",
                     },
                 },
@@ -1793,6 +1801,7 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                         "enabled": True,
                         "transport": "colab",
                         "colab_session": "hang-l4",
+                        "colab_transport": "exec",
                         "gpu_index": 0,
                     }
                 },
@@ -1864,6 +1873,7 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                         "enabled": True,
                         "transport": "colab",
                         "colab_session": "big-stdin",
+                        "colab_transport": "exec",
                     }
                 },
             )
@@ -2208,6 +2218,7 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                         "enabled": True,
                         "transport": "colab",
                         "colab_session": "queue-deadline-l4",
+                        "colab_transport": "exec",
                         "gpu_index": 0,
                     }
                 },
@@ -2303,6 +2314,7 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                         "enabled": True,
                         "transport": "colab",
                         "colab_session": "retry-l4",
+                        "colab_transport": "exec",
                         "gpu_index": 0,
                     }
                 },
@@ -2574,9 +2586,10 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
 
     def test_colab_compute_remote_timeout_strictly_shorter(self) -> None:
         self.assertEqual(_compute_colab_remote_timeout(360.0), 352.0)
-        self.assertEqual(_compute_colab_remote_timeout(60.0), 54.0)
-        self.assertEqual(_compute_colab_remote_timeout(10.0), 9.0)
-        for t in (360.0, 60.0, 10.0, 5.5, 5.0, 3.0, 2.0, 1.0, 0.5, 0.2, 0.1, 0.05):
+        self.assertEqual(_compute_colab_remote_timeout(60.0), 52.0)
+        self.assertEqual(_compute_colab_remote_timeout(10.0), 8.0)
+        self.assertEqual(_compute_colab_remote_timeout(5.5), 3.5)
+        for t in (360.0, 60.0, 10.0, 5.5, 5.0, 4.0, 3.0, 2.0, 1.0, 0.5, 0.2, 0.1, 0.05):
             rt = _compute_colab_remote_timeout(t)
             self.assertGreater(rt, 0.0, f"remote_timeout must be positive for {t}")
             self.assertLess(rt, t, f"remote_timeout {rt} must be strictly shorter than {t}")
@@ -2737,6 +2750,7 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                         "enabled": True,
                         "transport": "colab",
                         "colab_session": "wd-l4",
+                        "colab_transport": "exec",
                         "gpu_index": 0,
                     }
                 },
@@ -2880,6 +2894,7 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                         "enabled": True,
                         "transport": "colab",
                         "colab_session": "st-l4",
+                        "colab_transport": "exec",
                         "gpu_index": 0,
                     }
                 },
@@ -2949,6 +2964,7 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                         "enabled": True,
                         "transport": "colab",
                         "colab_session": "budget-l4",
+                        "colab_transport": "exec",
                     }
                 },
             )
@@ -3055,6 +3071,723 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
             self.assertIn("attempt_count=0", log_m)
             self.assertIn("exec_elapsed_s=", log_m)
             self.assertIn("rc=127", log_m)
+
+    def test_colab_ssh_identity_and_proxy_argv(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            ssh_dir = home / ".ssh"
+            ssh_dir.mkdir(parents=True)
+            ctrl_dir = root / "ctrl"
+
+            def _write_key(name: str, key_type: str) -> tuple[Path, Path]:
+                priv = ssh_dir / name
+                pub = ssh_dir / f"{name}.pub"
+                priv.write_text("PRIVATE\n", encoding="utf-8")
+                pub.write_text(f"{key_type} AAAATEST test@host\n", encoding="utf-8")
+                return priv, pub
+
+            # Empty ~/.ssh -> None
+            self.assertIsNone(resolve_colab_ssh_identity("", home_dir=home))
+
+            # RSA-only key must be rejected in both explicit and auto-probe
+            rsa_priv, _rsa_pub = _write_key("id_rsa", "ssh-rsa")
+            self.assertIsNone(resolve_colab_ssh_identity(str(rsa_priv), home_dir=home))
+            self.assertIsNone(resolve_colab_ssh_identity("", home_dir=home))
+
+            # Default ~/.ssh/id_ed25519 discovered automatically
+            ed_priv, ed_pub = _write_key("id_ed25519", "ssh-ed25519")
+            self.assertEqual(resolve_colab_ssh_identity("", home_dir=home), (str(ed_priv), str(ed_pub)))
+
+            # Explicit RSA must NOT silently fall back to id_ed25519
+            self.assertIsNone(resolve_colab_ssh_identity(str(rsa_priv), home_dir=home))
+            # Explicit missing key must NOT silently fall back to id_ed25519
+            self.assertIsNone(resolve_colab_ssh_identity(str(ssh_dir / "missing_key"), home_dir=home))
+
+            # id_ed25519_colab takes precedence over id_ed25519
+            colab_priv, colab_pub = _write_key("id_ed25519_colab", "ssh-ed25519")
+            self.assertEqual(
+                resolve_colab_ssh_identity("", home_dir=home),
+                (str(colab_priv), str(colab_pub)),
+            )
+
+            # Passing .pub derives private key; ECDSA accepted
+            ec_priv, ec_pub = _write_key("custom_ecdsa", "ecdsa-sha2-nistp256")
+            self.assertEqual(
+                resolve_colab_ssh_identity(str(ec_pub), home_dir=home),
+                (str(ec_priv), str(ec_pub)),
+            )
+
+            # Target sanitization & ProxyCommand quoting + % escaping
+            self.assertEqual(build_colab_ssh_target("colab-l4"), "root@colab-l4")
+            proxy_cmd = build_colab_ssh_proxy_command(
+                "/opt/my bin/colab",
+                "sess%1",
+                "/opt/my keys/id_ed25519_colab.pub",
+                force=True,
+            )
+            self.assertIn("--proxy-mode", proxy_cmd)
+            self.assertIn("--force", proxy_cmd)
+            self.assertIn("sess%%1", proxy_cmd)
+            self.assertIn("'/opt/my bin/colab'", proxy_cmd)
+            self.assertIn("'/opt/my keys/id_ed25519_colab.pub'", proxy_cmd)
+
+            opts = build_colab_ssh_options(
+                "/usr/local/bin/colab",
+                "colab-l4",
+                str(colab_priv),
+                str(colab_pub),
+                force=True,
+            )
+            argv = build_ssh_base_argv(
+                "root@colab-l4",
+                control_dir=ctrl_dir,
+                connect_timeout_sec=20,
+                ssh_bin="/usr/bin/ssh",
+                extra_ssh_options=opts,
+            )
+            self.assertEqual(stat.S_IMODE(ctrl_dir.stat().st_mode), 0o700)
+            self.assertIn("ControlMaster=auto", argv)
+            self.assertIn("ControlPersist=600", argv)
+            self.assertIn(f"ControlPath={ctrl_dir}/%C", argv)
+            self.assertIn("ConnectTimeout=20", argv)
+            self.assertNotIn("ConnectTimeout=10", argv)
+            self.assertIn("-i", argv)
+            self.assertIn(str(colab_priv), argv)
+            self.assertIn("IdentitiesOnly=yes", argv)
+            self.assertIn("StrictHostKeyChecking=no", argv)
+            self.assertIn("UserKnownHostsFile=/dev/null", argv)
+            self.assertIn("LogLevel=ERROR", argv)
+            proxy_entries = [a for a in argv if a.startswith("ProxyCommand=")]
+            self.assertEqual(len(proxy_entries), 1)
+            self.assertIn("--proxy-mode --force -s colab-l4 -i", proxy_entries[0])
+
+    def test_colab_transport_auto_selection_and_rsa_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            ssh_dir = home / ".ssh"
+            ssh_dir.mkdir(parents=True)
+
+            rsa_priv = ssh_dir / "id_rsa"
+            rsa_pub = ssh_dir / "id_rsa.pub"
+            rsa_priv.write_text("RSA\n", encoding="utf-8")
+            rsa_pub.write_text("ssh-rsa AAAARSA test@host\n", encoding="utf-8")
+
+            ed_priv = ssh_dir / "id_ed25519_colab"
+            ed_pub = ssh_dir / "id_ed25519_colab.pub"
+            ed_priv.write_text("ED\n", encoding="utf-8")
+            ed_pub.write_text("ssh-ed25519 AAAACOLAB test@host\n", encoding="utf-8")
+
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "c-auto": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "auto-l4",
+                        "colab_transport": "auto",
+                    },
+                    "c-rsa": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "rsa-l4",
+                        "colab_transport": "auto",
+                        "ssh_identity": str(rsa_priv),
+                    },
+                    "c-exec": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "exec-l4",
+                        "colab_transport": "exec",
+                    },
+                    "c-ssh-bad": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "bad-l4",
+                        "colab_transport": "ssh",
+                        "ssh_identity": str(rsa_priv),
+                    },
+                },
+            )
+            with mock.patch.object(Path, "home", return_value=home):
+                mgr = FleetManager(
+                    config_path=cfg,
+                    data_dir=root / "data",
+                    colab_lock_dir=root / "gpu_locks",
+                    ssh_control_dir=root / "ssh-ctrl",
+                    colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                    register_colab_hook=False,
+                )
+                nodes = mgr.get_nodes_state(refresh_ssh=False)["nodes"]
+                self.assertEqual(nodes["c-auto"]["effective_colab_transport"], "ssh")
+                self.assertEqual(nodes["c-rsa"]["effective_colab_transport"], "exec")
+                self.assertEqual(nodes["c-exec"]["effective_colab_transport"], "exec")
+                self.assertEqual(nodes["c-ssh-bad"]["effective_colab_transport"], "error")
+
+                # No Ed25519 key in auto mode -> falls back to exec
+                ed_priv.unlink()
+                ed_pub.unlink()
+                nodes_no_key = mgr.get_nodes_state(refresh_ssh=False)["nodes"]
+                self.assertEqual(nodes_no_key["c-auto"]["effective_colab_transport"], "exec")
+
+                # Explicit colab_transport='ssh' with unsupported RSA key fails cleanly (rc=127)
+                sub = mgr.submit_exec(node="c-ssh-bad", pool="cpu_build", cmd=["echo", "hi"])
+                fin = _wait_for_job(mgr, sub["job_id"], timeout_sec=3.0)
+                self.assertEqual(fin["status"], "failed", fin)
+                self.assertEqual(fin["exit_code"], 127)
+                self.assertIn("ssh_identity", fin["error"])
+
+    def test_warm_ssh_master_preserves_daemon_on_success_and_retries_stale_socket(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctrl_dir = root / "ctrl"
+            daemon_pid_file = root / "daemon.pid"
+
+            # 1) Real subprocess simulating OpenSSH ControlPersist daemon staying in parent PGID:
+            #    must NOT be killed when warm_ssh_master succeeds!
+            fake_ssh_ok = root / "fake_ssh_daemon.py"
+            fake_ssh_ok.write_text(
+                f"#!{sys.executable}\n"
+                "import os, pathlib, subprocess, sys, time\n"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                f"pathlib.Path({str(daemon_pid_file)!r}).write_text(str(p.pid))\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            fake_ssh_ok.chmod(0o755)
+            daemon_pid: int | None = None
+            try:
+                with mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh_ok)):
+                    ok = warm_ssh_master("root@colab-l4", control_dir=ctrl_dir, timeout_sec=5.0)
+                self.assertTrue(ok)
+                daemon_pid = int(daemon_pid_file.read_text(encoding="utf-8").strip())
+                time.sleep(0.15)
+                self.assertTrue(
+                    _pid_is_alive_non_zombie(daemon_pid),
+                    "warm_ssh_master killed its daemonized ControlMaster process group on exit 0!",
+                )
+            finally:
+                if daemon_pid is not None and daemon_pid > 1:
+                    try:
+                        os.kill(daemon_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+            # 2) First attempt fails with rc=255 -> closes stale socket and retries once
+            calls_file = root / "warm_calls.txt"
+            fake_ssh_retry = root / "fake_ssh_retry.py"
+            fake_ssh_retry.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                f"cf = pathlib.Path({str(calls_file)!r})\n"
+                "n = len(cf.read_text().splitlines()) + 1 if cf.exists() else 1\n"
+                "cf.write_text((cf.read_text() if cf.exists() else '') + f'{n}\\n')\n"
+                "sys.exit(255 if n == 1 else 0)\n",
+                encoding="utf-8",
+            )
+            fake_ssh_retry.chmod(0o755)
+            closed_targets: list[str] = []
+            with (
+                mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh_retry)),
+                mock.patch(
+                    "server.fleet_ssh.close_ssh_master",
+                    side_effect=lambda tgt, **kw: (closed_targets.append(tgt) or True),
+                ),
+            ):
+                ok_retry = warm_ssh_master("root@colab-l4", control_dir=ctrl_dir, timeout_sec=5.0)
+            self.assertTrue(ok_retry)
+            self.assertEqual(len(calls_file.read_text().splitlines()), 2)
+            self.assertEqual(closed_targets, ["root@colab-l4"])
+
+    def test_colab_ssh_flock_cpu_concurrency_stop_hook_and_remote_reap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lock_dir = root / "gpu_locks"
+            ed_priv = root / "id_ed25519_colab"
+            ed_pub = root / "id_ed25519_colab.pub"
+            ed_priv.write_text("ED\n", encoding="utf-8")
+            ed_pub.write_text("ssh-ed25519 AAAACOLAB test@host\n", encoding="utf-8")
+
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-ssh-n": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "ssh-l4",
+                        "colab_transport": "auto",
+                        "ssh_identity": str(ed_priv),
+                        "worktree_root": "/content/wt",
+                        "gpu_index": 0,
+                    }
+                },
+            )
+            reaped_calls: list[dict[str, Any]] = []
+            warm_calls: list[dict[str, Any]] = []
+            sync_calls: list[dict[str, Any]] = []
+            master_state = {"val": "alive"}
+
+            def fake_warmer(target: str, **kw: Any) -> bool:
+                warm_calls.append({"target": target, **kw})
+                time.sleep(0.08)
+                return True
+
+            def fake_reaper(target: str, job_id: str, remote_pgid: int | None = None, **kw: Any) -> dict[str, Any]:
+                reaped_calls.append({"target": target, "job_id": job_id, "remote_pgid": remote_pgid, **kw})
+                return {"ok": True, "reaped": True}
+
+            def fake_syncer(target: str, local_wt: str, remote_dest: str, **kw: Any) -> dict[str, Any]:
+                sync_calls.append({"target": target, "local_wt": local_wt, "remote_dest": remote_dest, **kw})
+                return {"ok": True, "method": "rsync", "dest": remote_dest}
+
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                colab_lock_dir=lock_dir,
+                ssh_control_dir=root / "ssh-ctrl",
+                ssh_master_checker=lambda tgt, **kw: master_state["val"],
+                ssh_master_warmer=fake_warmer,
+                ssh_syncer=fake_syncer,
+                remote_reaper=fake_reaper,
+                colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                colab_env_builder=lambda: {**os.environ, "RP_TEST_COLAB_ENV": "1"},
+                watchdog_interval_sec=0.1,
+                register_colab_hook=True,
+            )
+            mgr.start()
+            try:
+                # 1) Two cpu_build jobs overlap concurrently WITHOUT acquiring GPU flock
+                #    or Jupyter kernel mutex, and cold warm_ssh_master runs only ONCE.
+                barrier_dir = root / "cpu_barrier"
+                barrier_dir.mkdir()
+                fake_ssh_cpu = root / "fake_ssh_cpu.py"
+                fake_ssh_cpu.write_text(
+                    f"#!{sys.executable}\n"
+                    "import pathlib, sys, time\n"
+                    "script = sys.argv[-1]\n"
+                    f"d = pathlib.Path({str(barrier_dir)!r})\n"
+                    "tag = 'a' if 'TAG_A' in script else 'b'\n"
+                    "other = 'b' if tag == 'a' else 'a'\n"
+                    "(d / tag).write_text('1')\n"
+                    "t0 = time.monotonic()\n"
+                    "while not (d / other).exists() and time.monotonic() - t0 < 4.0:\n"
+                    "    time.sleep(0.02)\n"
+                    "assert (d / other).exists(), 'colab_ssh cpu_build did not run concurrently!'\n"
+                    "print('__RP_PGID__=5151', flush=True)\n"
+                    "print(f'cpu-{tag}-ok', flush=True)\n",
+                    encoding="utf-8",
+                )
+                fake_ssh_cpu.chmod(0o755)
+                kernel_lock = mgr._get_colab_kernel_lock("ssh-l4")
+                kernel_lock.acquire()
+                try:
+                    with mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh_cpu)):
+                        c1 = mgr.submit_exec(node="colab-ssh-n", pool="cpu_build", cmd=["echo", "TAG_A"])
+                        c2 = mgr.submit_exec(node="colab-ssh-n", pool="cpu_build", cmd=["echo", "TAG_B"])
+                        j1 = _wait_for_job(mgr, c1["job_id"], timeout_sec=6.0)
+                        j2 = _wait_for_job(mgr, c2["job_id"], timeout_sec=6.0)
+                finally:
+                    kernel_lock.release()
+                self.assertEqual(j1["status"], "succeeded", j1)
+                self.assertEqual(j2["status"], "succeeded", j2)
+                self.assertEqual(len(warm_calls), 1, f"expected single ControlMaster warm, got {len(warm_calls)}")
+                self.assertEqual(warm_calls[0]["target"], "root@ssh-l4")
+                self.assertTrue(warm_calls[0].get("extra_ssh_options"))
+                self.assertEqual(warm_calls[0]["env"].get("RP_TEST_COLAB_ENV"), "1")
+                self.assertFalse((lock_dir / "ssh-l4.lock").exists())
+
+                # 2) sync_worktree routes colab_ssh through ssh_syncer with extra_ssh_options + env
+                wt = root / "wt-src"
+                wt.mkdir()
+                (wt / "a.txt").write_text("hi", encoding="utf-8")
+                sres = mgr.sync_worktree(worktree=str(wt), nodes=["colab-ssh-n"])
+                self.assertTrue(sres["ok"], sres)
+                self.assertEqual(len(sync_calls), 1)
+                self.assertEqual(sync_calls[0]["target"], "root@ssh-l4")
+                self.assertTrue(sync_calls[0].get("extra_ssh_options"))
+                self.assertEqual(sync_calls[0]["env"].get("RP_TEST_COLAB_ENV"), "1")
+
+                # 3) gpu_exec holds flock + .meta.json, strips __RP_PGID__, and cancel reaps remote PGID
+                fake_ssh_gpu = root / "fake_ssh_gpu.py"
+                fake_ssh_gpu.write_text(
+                    f"#!{sys.executable}\n"
+                    "import time\n"
+                    "print('__RP_PGID__=8888', flush=True)\n"
+                    "print('gpu-ssh-started', flush=True)\n"
+                    "time.sleep(30)\n",
+                    encoding="utf-8",
+                )
+                fake_ssh_gpu.chmod(0o755)
+                with mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh_gpu)):
+                    gsub = mgr.submit_exec(
+                        node="colab-ssh-n",
+                        pool="gpu_exec",
+                        cmd=["python3", "bench.py"],
+                        label="ssh-gpu-test",
+                    )
+                    gjid = gsub["job_id"]
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        jj = mgr.get_job(gjid)["job"]
+                        if jj.get("remote_pgid") == 8888:
+                            break
+                        time.sleep(0.05)
+                    jmid = mgr.get_job(gjid)["job"]
+                    self.assertEqual(jmid["remote_pgid"], 8888)
+                    self.assertNotIn("__RP_PGID__", jmid["log_chunk"])
+                    self.assertIn("gpu-ssh-started", jmid["log_chunk"])
+                    holder = _probe_colab_session_lock("ssh-l4", lock_dir=lock_dir, backend_session_map={})
+                    self.assertIsNotNone(holder, "colab_ssh gpu_exec must hold default_gpu_lock_dir() flock")
+                    # _get_session_lock must NOT be held while running (so stop_colab_session won't deadlock)
+                    sess_lk = _get_session_lock("ssh-l4")
+                    self.assertTrue(sess_lk.acquire(blocking=False))
+                    sess_lk.release()
+
+                    cres = mgr.cancel_job(gjid)
+                    self.assertTrue(cres["ok"])
+                    self.assertEqual(cres["status"], "cancelled")
+                    self.assertEqual(len(reaped_calls), 1)
+                    self.assertEqual(reaped_calls[0]["remote_pgid"], 8888)
+                    self.assertEqual(reaped_calls[0].get("allow_cold_proxy"), False)
+                    self.assertEqual(reaped_calls[0].get("connect_timeout_sec"), 20)
+                    self.assertTrue(reaped_calls[0].get("extra_ssh_options"))
+                    self.assertIsNone(
+                        _probe_colab_session_lock("ssh-l4", lock_dir=lock_dir, backend_session_map={})
+                    )
+
+                    # 4) Dead owner_pid triggers watchdog cancel + remote PGID reap
+                    reaped_calls.clear()
+                    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+                    osub = mgr.submit_exec(
+                        node="colab-ssh-n",
+                        pool="cpu_build",
+                        cmd=["sleep", "30"],
+                        owner_pid=sleeper.pid,
+                    )
+                    ojid = osub["job_id"]
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if mgr.get_job(ojid)["job"].get("remote_pgid") == 8888:
+                            break
+                        time.sleep(0.05)
+                    sleeper.kill()
+                    sleeper.wait(timeout=2.0)
+                    ofin = _wait_for_job(mgr, ojid, timeout_sec=5.0)
+                    self.assertEqual(ofin["status"], "cancelled", ofin)
+                    self.assertIn("owner_pid", ofin["error"])
+                    self.assertTrue(any(c["remote_pgid"] == 8888 and c.get("allow_cold_proxy") is False for c in reaped_calls))
+
+                    # 5) stop_colab_session() hook cancels cleanly and passes allow_cold_proxy=False
+                    reaped_calls.clear()
+                    master_state["val"] = "down"
+                    ssub = mgr.submit_exec(node="colab-ssh-n", pool="gpu_exec", cmd=["sleep", "30"])
+                    sjid = ssub["job_id"]
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if mgr.get_job(sjid)["job"].get("remote_pgid") == 8888:
+                            break
+                        time.sleep(0.05)
+                    cancel_fleet_jobs_for_colab_session("ssh-l4")
+                    sfin = _wait_for_job(mgr, sjid, timeout_sec=4.0)
+                    self.assertEqual(sfin["status"], "cancelled", sfin)
+                    self.assertTrue(
+                        all(c.get("allow_cold_proxy") is False for c in reaped_calls),
+                        f"stop hook must never allow cold proxy reap: {reaped_calls}",
+                    )
+            finally:
+                mgr.stop()
+
+    def test_reap_remote_pgid_guarded_no_cold_proxy_and_started_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctrl_dir = root / "ctrl"
+
+            # 1) allow_cold_proxy=False refuses to spawn ssh when master is down
+            with (
+                mock.patch("server.fleet_ssh.check_ssh_master", return_value="down"),
+                mock.patch("server.fleet_ssh.subprocess.run") as mock_run,
+            ):
+                res = reap_remote_pgid(
+                    "root@sess-a",
+                    "job-1",
+                    remote_pgid=1234,
+                    control_dir=ctrl_dir,
+                    connect_timeout_sec=20,
+                    allow_cold_proxy=False,
+                )
+            self.assertFalse(res["ok"])
+            self.assertFalse(res["reaped"])
+            mock_run.assert_not_called()
+
+            # 2) allow_cold_proxy=False pins ControlMaster=no, ProxyCommand=/bin/false, ConnectTimeout=20,
+            #    and never retries on rc=255
+            fake_proc = mock.Mock(returncode=255, stdout="", stderr="mux dead")
+            with (
+                mock.patch("server.fleet_ssh.check_ssh_master", return_value="alive"),
+                mock.patch("server.fleet_ssh.subprocess.run", return_value=fake_proc) as mock_run,
+                mock.patch("server.fleet_ssh.close_ssh_master") as mock_close,
+            ):
+                res2 = reap_remote_pgid(
+                    "root@sess-a",
+                    "job-2",
+                    remote_pgid=1234,
+                    control_dir=ctrl_dir,
+                    connect_timeout_sec=20,
+                    extra_ssh_options=["-o", "ProxyCommand=colab ssh --proxy-mode --force -s sess-a"],
+                    allow_cold_proxy=False,
+                )
+            self.assertFalse(res2["ok"])
+            self.assertEqual(mock_run.call_count, 1)
+            mock_close.assert_not_called()
+            argv = mock_run.call_args[0][0]
+            self.assertIn("ControlMaster=no", argv)
+            self.assertIn("ProxyCommand=/bin/false", argv)
+            self.assertIn("ConnectTimeout=20", argv)
+            self.assertNotIn("ProxyCommand=colab ssh --proxy-mode --force -s sess-a", argv)
+
+            # 3) Atomic started_guard prevents double execution on retry under real /bin/sh
+            run_count_file = root / "run_count.txt"
+            pgid_path = str(root / "jobs" / "job-once.pgid")
+            script = build_remote_pgid_launcher(
+                "job-once",
+                [
+                    sys.executable,
+                    "-c",
+                    f"import pathlib; p=pathlib.Path({str(run_count_file)!r}); "
+                    "p.write_text((p.read_text() if p.exists() else '') + 'x\\n'); print('ran-once')",
+                ],
+                pgid_file=pgid_path,
+                started_guard=True,
+            )
+            p1 = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, start_new_session=True, timeout=10.0)
+            self.assertEqual(p1.returncode, 0, f"stderr={p1.stderr} stdout={p1.stdout}")
+            self.assertIn("ran-once", p1.stdout)
+            p2 = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, start_new_session=True, timeout=10.0)
+            self.assertEqual(p2.returncode, 1)
+            self.assertIn("__RP_ALREADY_STARTED__", p2.stdout)
+            self.assertEqual(len(run_count_file.read_text().splitlines()), 1, "started_guard must block double execution")
+
+            # 4) sync_worktree_ssh threads connect_timeout_sec=20 into mkdir and rsync -e
+            wt = root / "wt"
+            wt.mkdir()
+            (wt / "f.txt").write_text("ok", encoding="utf-8")
+            seen_argvs: list[list[str]] = []
+
+            class _FakeSyncP:
+                def __init__(self, a: list[str], **kw: Any) -> None:
+                    seen_argvs.append(list(a))
+                    self.pid = 55555
+                    self.returncode = 0
+                    self.stdin = None
+                    self.stdout = None
+                    self.stderr = None
+
+                def poll(self) -> int:
+                    return 0
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            with (
+                mock.patch("server.fleet_ssh.resolve_rsync_bin", return_value="/usr/bin/rsync"),
+                mock.patch("server.fleet_ssh.subprocess.Popen", side_effect=_FakeSyncP),
+            ):
+                sres = sync_worktree_ssh(
+                    "root@sess-a",
+                    str(wt),
+                    "/content/dest",
+                    control_dir=ctrl_dir,
+                    connect_timeout_sec=20,
+                )
+            self.assertTrue(sres["ok"])
+            self.assertIn("ConnectTimeout=20", seen_argvs[0])
+            rsync_e_idx = seen_argvs[1].index("-e") + 1
+            self.assertIn("ConnectTimeout=20", seen_argvs[1][rsync_e_idx])
+
+            # 5) Invalid colab_session name returns error instead of raising out of get_nodes_state()
+            ed_priv = root / "id_ed25519_colab"
+            ed_pub = root / "id_ed25519_colab.pub"
+            ed_priv.write_text("ED\n", encoding="utf-8")
+            ed_pub.write_text("ssh-ed25519 AAAATEST test@host\n", encoding="utf-8")
+            bad_cfg = self._write_cfg(
+                root / "bad_sess.json",
+                {
+                    "bad-name": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "...",
+                        "colab_transport": "auto",
+                        "ssh_identity": str(ed_priv),
+                    }
+                },
+            )
+            bad_mgr = FleetManager(
+                config_path=bad_cfg,
+                data_dir=root / "bad_data",
+                colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                register_colab_hook=False,
+            )
+            bad_nodes = bad_mgr.get_nodes_state(refresh_ssh=False)["nodes"]
+            self.assertEqual(bad_nodes["bad-name"]["effective_colab_transport"], "error")
+
+            # 6) Multi-node sync_worktree: stopping session A must NOT cancel session B's sync
+            multi_cfg = self._write_cfg(
+                root / "multi_sync.json",
+                {
+                    "sess-a": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "multi-a",
+                        "colab_transport": "auto",
+                        "ssh_identity": str(ed_priv),
+                        "worktree_root": "/content/wt",
+                    },
+                    "sess-b": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "multi-b",
+                        "colab_transport": "auto",
+                        "ssh_identity": str(ed_priv),
+                        "worktree_root": "/content/wt",
+                    },
+                },
+            )
+            a_started = threading.Event()
+            b_cancel_seen = {"set": False}
+
+            def _multi_syncer(target: str, local_wt: str, remote_dest: str, **kw: Any) -> dict[str, Any]:
+                ev = kw.get("cancel_event")
+                if target == "root@multi-a":
+                    a_started.set()
+                    if ev is not None:
+                        ev.wait(timeout=3.0)
+                    return {"ok": False, "method": "rsync", "error": "cancelled"}
+                if not a_started.wait(timeout=3.0):
+                    return {"ok": False, "method": "rsync", "error": "a never started"}
+                time.sleep(0.2)
+                b_cancel_seen["set"] = bool(ev is not None and ev.is_set())
+                return {"ok": not b_cancel_seen["set"], "method": "rsync", "dest": remote_dest}
+
+            multi_mgr = FleetManager(
+                config_path=multi_cfg,
+                data_dir=root / "multi_data",
+                ssh_control_dir=ctrl_dir,
+                ssh_master_warmer=lambda tgt, **kw: True,
+                ssh_syncer=_multi_syncer,
+                colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                register_colab_hook=False,
+            )
+            sync_out: dict[str, Any] = {}
+            t_sync = threading.Thread(
+                target=lambda: sync_out.update(multi_mgr.sync_worktree(worktree=str(wt), nodes=["sess-a", "sess-b"])),
+                daemon=True,
+            )
+            t_sync.start()
+            self.assertTrue(a_started.wait(timeout=3.0))
+            multi_mgr.cancel_jobs_for_colab_session("multi-a")
+            t_sync.join(timeout=5.0)
+            self.assertFalse(b_cancel_seen["set"], "stopping multi-a leaked cancel into multi-b sync!")
+            self.assertFalse(sync_out["results"]["sess-a"]["ok"])
+            self.assertTrue(sync_out["results"]["sess-b"]["ok"])
+
+            # 7) rc=255 after __RP_ALREADY_STARTED__ triggers guarded allow_cold_proxy=False reap
+            drop_calls = root / "drop_calls.txt"
+            fake_ssh_already = root / "fake_ssh_already.py"
+            fake_ssh_already.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                f"cf = pathlib.Path({str(drop_calls)!r})\n"
+                "n = len(cf.read_text().splitlines()) + 1 if cf.exists() else 1\n"
+                "cf.write_text((cf.read_text() if cf.exists() else '') + f'{n}\\n')\n"
+                "if n == 1:\n"
+                "    sys.exit(255)\n"
+                "print('__RP_ALREADY_STARTED__', flush=True)\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_ssh_already.chmod(0o755)
+            already_reaps: list[dict[str, Any]] = []
+            already_cfg = self._write_cfg(
+                root / "already_cfg.json",
+                {
+                    "already-n": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "already-l4",
+                        "colab_transport": "auto",
+                        "ssh_identity": str(ed_priv),
+                    }
+                },
+            )
+            already_mgr = FleetManager(
+                config_path=already_cfg,
+                data_dir=root / "already_data",
+                ssh_control_dir=ctrl_dir,
+                ssh_master_warmer=lambda tgt, **kw: True,
+                remote_reaper=lambda tgt, jid, **kw: (already_reaps.append({"tgt": tgt, "jid": jid, **kw}) or {"ok": True}),
+                colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                register_colab_hook=False,
+            )
+            with mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh_already)):
+                sub_a = already_mgr.submit_exec(node="already-n", pool="cpu_build", cmd=["echo", "once"])
+                fin_a = _wait_for_job(already_mgr, sub_a["job_id"], timeout_sec=5.0)
+            self.assertEqual(fin_a["status"], "failed", fin_a)
+            self.assertIn("already started", fin_a["error"])
+            self.assertEqual(len(already_reaps), 1, f"expected guarded reap on already_started: {already_reaps}")
+            self.assertIs(already_reaps[0].get("allow_cold_proxy"), False)
+
+    def test_colab_exec_short_timeout_startup_delay_hits_remote_timeout_issue_25(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Simulate measured ~2.7s colab exec startup latency before remote Python prints __RP_START__
+            fake_colab = root / "fake_colab_slow_start.py"
+            fake_colab.write_text(
+                f"#!{sys.executable}\n"
+                "import sys, time\n"
+                "code = sys.stdin.read()\n"
+                "time.sleep(2.7)\n"
+                "ns = {'__name__': '__main__'}\n"
+                "exec(compile(code, '<mock_colab_slow>', 'exec'), ns)\n",
+                encoding="utf-8",
+            )
+            fake_colab.chmod(0o755)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-25": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "issue-25-l4",
+                        "colab_transport": "exec",
+                        "gpu_index": 0,
+                    }
+                },
+            )
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                colab_lock_dir=root / "gpu_locks",
+                colab_bin_resolver=lambda: str(fake_colab),
+                colab_env_builder=lambda: dict(os.environ),
+                watchdog_interval_sec=0.2,
+                register_colab_hook=False,
+            )
+            mgr.start()
+            try:
+                sub = mgr.submit_exec(
+                    node="colab-25",
+                    pool="gpu_exec",
+                    cmd=[sys.executable, "-c", "import time; time.sleep(60)"],
+                    timeout_sec=10.0,
+                )
+                fin = _wait_for_job(mgr, sub["job_id"], timeout_sec=18.0)
+                self.assertEqual(fin["status"], "timeout", fin)
+                self.assertEqual(fin["exit_code"], 124, fin)
+                self.assertIn("colab_remote_timeout", fin["error"], fin)
+                self.assertNotIn("colab_local_timeout", fin["error"], fin)
+            finally:
+                mgr.stop()
 
 
 if __name__ == "__main__":
