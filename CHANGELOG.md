@@ -3,6 +3,26 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.19] - 2026-12-24
+
+### New Features
+- **Live Colab GPU Telemetry & SSH Workload Occupancy Detection (`server/colab_info.py`, `server/engine.py`, `server/sidecar_http.py`, `ui/`)**:
+  - Piggybacked a read-only NVML/nvidia-smi telemetry probe (`gpu_utilization`, `gpu_memory_used_mib`, `gpu_memory_total_mib`, `active_processes`, `active_process_summary`) onto `ColabKeepaliveManager` pings and cached fresh telemetry with TTL so GPU workloads launched via `colab ssh` or background scripts accurately show as **`occupied`** with live VRAM, utilization, and process details instead of falsely showing `idle`.
+  - Added fast same-UID `/proc` detection for active local `colab ssh/exec/run` subprocesses (excluding Review Pane's own keepalive/probe PIDs) so SSH-attached sessions show as occupied immediately even before the first remote telemetry ping.
+  - Added an on-demand GPU telemetry refresh button (`↻`, `colab_probe_telemetry` / `POST /api/colab/probe`) on the Colab instances header.
+
+### Major Infrastructure Changes
+- **Keepalive Telemetry Refresh & Stop Coordination (`server/colab_info.py`, `tests/test_review_pane.py`)**:
+  - Updated `ColabKeepaliveManager` to skip pings only when a `remote_gpu` flock or direct kernel `running` field is active, so SSH/background GPU sessions continue refreshing both kernel liveness and NVML telemetry and cleanly transition back to `idle` once finished.
+  - Coordinated manual telemetry probes under per-session locks with cancellation and cache cleanup in `stop_colab_session()`.
+  - Added unit tests covering telemetry parsing, keepalive-to-occupied-to-idle transitions, TTL expiry, local `colab ssh` argv parsing, and on-demand `/api/colab/probe` probing.
+
+### Verification
+- Verified `cd ui && npm run build`, `python3 -m unittest discover -s tests -v`, independent read-only `dsh` review `VERDICT: SIGN-OFF`, and `scripts/create_release.py --tag v0.1.19 --check-versions --render-only`.
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.18] - 2026-12-24
 
 ### New Features

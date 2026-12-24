@@ -949,7 +949,8 @@ class TestColabKeepalive(unittest.TestCase):
                 self.assertEqual(kwargs["env"]["NO_COLOR"], "1")
                 self.assertEqual(kwargs["env"]["HTTPS_PROXY"], "http://127.0.0.1:7890")
                 comm_args, comm_kwargs = fake_proc.communicate.call_args
-                self.assertEqual(comm_kwargs["input"], 'print("keepalive")\n')
+                self.assertIn("__RP_COLAB_TEL__:", comm_kwargs["input"])
+                self.assertIn("nvidia-smi", comm_kwargs["input"])
                 self.assertEqual(comm_kwargs["timeout"], 45.0)
 
                 sess_state = state["sessions"]["colab-a100"]
@@ -7498,6 +7499,233 @@ class TestColabSetup(unittest.TestCase):
                 check=True,
             )
             self.assertEqual(p_check.stdout, "keyring.backends.fail.Keyring")
+
+    def test_colab_keepalive_telemetry_marks_ssh_gpu_occupied_and_transitions_back_to_idle(self) -> None:
+        from server import colab_info
+
+        colab_info.clear_colab_telemetry()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = Path(td)
+                lock_dir = cfg / "locks"
+                lock_dir.mkdir(parents=True, exist_ok=True)
+                now_ts = 1_760_000_000.0
+                stale_str = datetime.fromtimestamp(now_ts - 600).strftime("%Y-%m-%d %H:%M:%S")
+                (cfg / "sessions.json").write_text(
+                    json.dumps(
+                        {
+                            "colab-l4": {
+                                "name": "colab-l4",
+                                "accelerator": "L4",
+                                "running": None,
+                                "last_execution": ["stdin", None, stale_str],
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                fake_opts = {
+                    "available": True,
+                    "colab_bin": "/usr/local/bin/colab",
+                    "gpu_candidates": ["L4"],
+                    "gpu_sm_map": {"L4": "sm89"},
+                    "tpu_candidates": [],
+                    "supports_high_mem": True,
+                    "error": "",
+                }
+
+                # Before any telemetry probe: idle
+                with (
+                    mock.patch("server.colab_info.get_colab_cli_options", return_value=fake_opts),
+                    mock.patch("server.colab_info._probe_local_colab_cli_processes", return_value={}),
+                ):
+                    snap0 = colab_info.get_live_colab_sessions(
+                        config_dir=cfg, lock_dir=lock_dir, use_live_probes=True
+                    )
+                self.assertEqual(snap0["active_sessions"][0]["usage_status"], "idle")
+
+                # 1. Keepalive ping returns live SSH GPU benchmark telemetry -> occupied!
+                busy_payload = json.dumps(
+                    {
+                        "keepalive": True,
+                        "gpu_utilization": 98,
+                        "gpu_memory_used_mib": 12400,
+                        "gpu_memory_total_mib": 23034,
+                        "active_processes": 1,
+                        "active_process_summary": "python3(12400M)",
+                    }
+                )
+                idle_payload = json.dumps(
+                    {
+                        "keepalive": True,
+                        "gpu_utilization": 0,
+                        "gpu_memory_used_mib": 0,
+                        "gpu_memory_total_mib": 23034,
+                        "active_processes": 0,
+                    }
+                )
+                outputs = [
+                    (f"__RP_COLAB_TEL__:{busy_payload}\n", ""),
+                    (f"__RP_COLAB_TEL__:{idle_payload}\n", ""),
+                ]
+
+                def _make_proc(*args, **kwargs):
+                    p = mock.MagicMock()
+                    p.pid = 999999
+                    p.returncode = 0
+                    p.communicate.return_value = outputs.pop(0)
+                    return p
+
+                ka = colab_info.ColabKeepaliveManager(config_dir=cfg, lock_dir=lock_dir, tick_sec=0.05)
+                with (
+                    mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
+                    mock.patch("server.colab_info.get_colab_cli_options", return_value=fake_opts),
+                    mock.patch("server.colab_info.subprocess.Popen", side_effect=_make_proc) as popen_mock,
+                    mock.patch("server.colab_info._probe_local_colab_cli_processes", return_value={}),
+                ):
+                    ka.tick_once(now=now_ts)
+                    self.assertEqual(popen_mock.call_count, 1)
+
+                    with mock.patch("server.colab_info.time.time", return_value=now_ts + 10.0):
+                        snap1 = colab_info.get_live_colab_sessions(
+                            config_dir=cfg, lock_dir=lock_dir, use_live_probes=True
+                        )
+                    s1 = snap1["active_sessions"][0]
+                    self.assertEqual(s1["usage_status"], "occupied")
+                    self.assertTrue(s1["in_use"])
+                    self.assertEqual(s1["gpu_memory_used_mib"], 12400)
+                    self.assertEqual(s1["gpu_utilization"], 98)
+                    self.assertEqual(s1["active_processes"], 1)
+                    self.assertEqual(s1["busy_detail"], "python3(12400M)")
+
+                    # 2. Next keepalive tick after interval must NOT skip due to telemetry-only occupied,
+                    # and must transition back to idle when the SSH job finishes!
+                    ka.tick_once(now=now_ts + 260.0)
+                    self.assertEqual(popen_mock.call_count, 2)
+
+                    with mock.patch("server.colab_info.time.time", return_value=now_ts + 270.0):
+                        snap2 = colab_info.get_live_colab_sessions(
+                            config_dir=cfg, lock_dir=lock_dir, use_live_probes=True
+                        )
+                    s2 = snap2["active_sessions"][0]
+                    self.assertEqual(s2["usage_status"], "idle")
+                    self.assertFalse(s2["in_use"])
+
+                # 3. Local `colab ssh` argv parsing & active local CLI detection
+                self.assertEqual(
+                    colab_info._extract_colab_cli_session_from_argv(
+                        ["/venv/bin/python", "/venv/bin/colab", "ssh", "-s", "colab-l4", "--", "bash"]
+                    ),
+                    ("colab-l4", "ssh"),
+                )
+                self.assertEqual(
+                    colab_info._extract_colab_cli_session_from_argv(
+                        ["colab", "--auth", "oauth2", "exec", "--session=colab-a100"]
+                    ),
+                    ("colab-a100", "exec"),
+                )
+                self.assertIsNone(
+                    colab_info._extract_colab_cli_session_from_argv(["colab", "usage"])
+                )
+                with mock.patch(
+                    "server.colab_info._probe_local_colab_cli_processes",
+                    return_value={"colab-l4": {"pid": 424242, "subcommand": "ssh", "command": "colab ssh (PID 424242)"}},
+                ):
+                    snap_ssh = colab_info.get_live_colab_sessions(
+                        config_dir=cfg, lock_dir=lock_dir, use_live_probes=True
+                    )
+                self.assertEqual(snap_ssh["active_sessions"][0]["usage_status"], "occupied")
+                self.assertIn("colab ssh", snap_ssh["active_sessions"][0]["busy_detail"])
+
+                # 4. Fresh telemetry overrides stale zero fields in sessions.json and expires after TTL
+                (cfg / "sessions.json").write_text(
+                    json.dumps(
+                        {
+                            "colab-l4": {
+                                "name": "colab-l4",
+                                "accelerator": "L4",
+                                "running": None,
+                                "gpu_memory_used_mib": 0,
+                                "gpu_utilization": 0,
+                                "active_processes": 0,
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                colab_info.clear_colab_telemetry()
+                colab_info.record_colab_telemetry(
+                    "colab-l4",
+                    {
+                        "gpu_memory_used_mib": 12400,
+                        "gpu_memory_total_mib": 23034,
+                        "gpu_utilization": 98,
+                        "active_processes": 1,
+                        "active_process_summary": "python3(12400M)",
+                    },
+                    probed_at=now_ts,
+                    ttl_sec=120.0,
+                )
+                with (
+                    mock.patch("server.colab_info.get_colab_cli_options", return_value=fake_opts),
+                    mock.patch("server.colab_info._probe_local_colab_cli_processes", return_value={}),
+                    mock.patch("server.colab_info.time.time", return_value=now_ts + 30.0),
+                ):
+                    snap_override = colab_info.get_live_colab_sessions(
+                        config_dir=cfg, lock_dir=lock_dir, use_live_probes=True
+                    )
+                self.assertEqual(snap_override["active_sessions"][0]["usage_status"], "occupied")
+                self.assertEqual(snap_override["active_sessions"][0]["gpu_memory_used_mib"], 12400)
+                # After TTL expires (> 120s), cached telemetry is evicted
+                self.assertIsNone(colab_info.get_cached_colab_telemetry("colab-l4", now=now_ts + 125.0))
+
+                # 5. On-demand probe_colab_sessions_telemetry & POST /api/colab/probe HTTP endpoint
+                import urllib.request
+                from server.sidecar_http import create_sidecar_server
+
+                colab_info.clear_colab_telemetry()
+                probe_proc = mock.MagicMock()
+                probe_proc.pid = 888888
+                probe_proc.returncode = 0
+                probe_proc.communicate.return_value = (f"__RP_COLAB_TEL__:{busy_payload}\n", "")
+                with (
+                    mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
+                    mock.patch("server.colab_info.subprocess.Popen", return_value=probe_proc),
+                ):
+                    pr = colab_info.probe_colab_sessions_telemetry(config_dir=cfg, lock_dir=lock_dir)
+                self.assertTrue(pr["ok"], pr)
+                self.assertEqual(pr["probed"], ["colab-l4"])
+                cached = colab_info.get_cached_colab_telemetry("colab-l4")
+                self.assertIsNotNone(cached)
+                self.assertEqual(cached["gpu_memory_used_mib"], 12400)
+
+                httpd = create_sidecar_server(port=0)
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t.start()
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                try:
+                    with mock.patch(
+                        "server.engine.probe_colab_sessions_telemetry",
+                        return_value={"ok": True, "probed": ["colab-l4"], "skipped": [], "errors": {}},
+                    ) as probe_action_mock:
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/api/colab/probe",
+                            data=json.dumps({"session_name": "colab-l4"}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with opener.open(req, timeout=5) as resp:
+                            body = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(body["ok"], body)
+                    self.assertEqual(body["probed"], ["colab-l4"])
+                    probe_action_mock.assert_called_once()
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+        finally:
+            colab_info.clear_colab_telemetry()
 
 
 if __name__ == "__main__":

@@ -75,6 +75,285 @@ _KEEPALIVE_DEFAULT_INTERVAL_SECONDS = 240.0
 _KEEPALIVE_MIN_INTERVAL_SECONDS = 60.0
 _KEEPALIVE_TICK_SECONDS = 15.0
 _KEEPALIVE_MAX_LOGS = 25
+_COLAB_TELEMETRY_PREFIX = "__RP_COLAB_TEL__:"
+_COLAB_TELEMETRY_DEFAULT_TTL_SEC = 600.0
+_LOCAL_COLAB_PROC_CACHE_TTL_SEC = 1.5
+
+# Lightweight read-only NVML/nvidia-smi telemetry snippet piggybacked onto keepalive/probe execs.
+# Never creates a CUDA context or touches GPU memory; degrades cleanly on CPU-only runtimes.
+_COLAB_TELEMETRY_PROBE_CODE = (
+    "import json as _j, subprocess as _sp\n"
+    "_o = {'keepalive': True}\n"
+    "try:\n"
+    "    _g = _sp.run(['nvidia-smi', '--query-gpu=utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5, check=False)\n"
+    "    if _g.returncode == 0:\n"
+    "        _u, _m, _t = [], [], []\n"
+    "        for _ln in _g.stdout.splitlines():\n"
+    "            _p = [x.strip() for x in _ln.split(',')]\n"
+    "            if len(_p) >= 3:\n"
+    "                try:\n"
+    "                    _u.append(int(round(float(_p[0]))))\n"
+    "                except ValueError:\n"
+    "                    pass\n"
+    "                try:\n"
+    "                    _m.append(int(round(float(_p[1]))))\n"
+    "                except ValueError:\n"
+    "                    pass\n"
+    "                try:\n"
+    "                    _t.append(int(round(float(_p[2]))))\n"
+    "                except ValueError:\n"
+    "                    pass\n"
+    "        if _u: _o['gpu_utilization'] = max(_u)\n"
+    "        if _m: _o['gpu_memory_used_mib'] = sum(_m)\n"
+    "        if _t: _o['gpu_memory_total_mib'] = sum(_t)\n"
+    "    _a = _sp.run(['nvidia-smi', '--query-compute-apps=pid,process_name,used_memory', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5, check=False)\n"
+    "    if _a.returncode == 0:\n"
+    "        _apps = []\n"
+    "        for _ln in _a.stdout.splitlines():\n"
+    "            _p = [x.strip() for x in _ln.split(',')]\n"
+    "            if len(_p) >= 3 and _p[0].isdigit():\n"
+    "                _nm = _p[1].rsplit('/', 1)[-1][:48] or 'proc'\n"
+    "                try:\n"
+    "                    _mb = int(round(float(_p[2])))\n"
+    "                except ValueError:\n"
+    "                    _mb = 0\n"
+    "                _apps.append((_nm, _mb))\n"
+    "        _o['active_processes'] = len(_apps)\n"
+    "        if _apps:\n"
+    "            _o['active_process_summary'] = ', '.join(f'{n}({m}M)' if m > 0 else n for n, m in _apps[:3])\n"
+    "except Exception:\n"
+    "    pass\n"
+    f"print('{_COLAB_TELEMETRY_PREFIX}' + _j.dumps(_o, separators=(',', ':')))\n"
+)
+
+_COLAB_TELEMETRY_LOCK = threading.Lock()
+_COLAB_TELEMETRY_CACHE: dict[str, dict[str, Any]] = {}
+_PROBE_PROCS_LOCK = threading.Lock()
+_PROBE_PROCS: dict[str, subprocess.Popen[str]] = {}
+_OWN_COLAB_PIDS_LOCK = threading.Lock()
+_OWN_COLAB_PIDS: set[int] = set()
+_LOCAL_COLAB_PROC_LOCK = threading.Lock()
+_LOCAL_COLAB_PROC_CACHE: tuple[float, dict[str, dict[str, Any]]] | None = None
+
+
+def _cancel_telemetry_probe_for_session(session_name: str) -> None:
+    target = (session_name or "").strip()
+    if not target:
+        return
+    with _PROBE_PROCS_LOCK:
+        proc = _PROBE_PROCS.get(target)
+    if proc is not None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+def _register_own_colab_pid(pid: int | None) -> None:
+    if isinstance(pid, int) and pid > 1:
+        with _OWN_COLAB_PIDS_LOCK:
+            _OWN_COLAB_PIDS.add(pid)
+
+
+def _unregister_own_colab_pid(pid: int | None) -> None:
+    if isinstance(pid, int) and pid > 1:
+        with _OWN_COLAB_PIDS_LOCK:
+            _OWN_COLAB_PIDS.discard(pid)
+
+
+def _parse_colab_telemetry_stdout(stdout: str) -> dict[str, Any] | None:
+    """Extract structured NVML/nvidia-smi telemetry emitted by `_COLAB_TELEMETRY_PROBE_CODE`."""
+    if not stdout:
+        return None
+    clean = _ANSI_RE.sub("", stdout)
+    payload: dict[str, Any] | None = None
+    for line in reversed(clean.splitlines()):
+        idx = line.find(_COLAB_TELEMETRY_PREFIX)
+        if idx < 0:
+            continue
+        raw_json = line[idx + len(_COLAB_TELEMETRY_PREFIX) :].strip()
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                payload = parsed
+                break
+        except Exception:
+            continue
+    if payload is None:
+        return None
+    tel = _extract_gpu_telemetry(payload)
+    summary = str(payload.get("active_process_summary") or "").strip()[:140]
+    return {
+        **tel,
+        "active_process_summary": summary,
+    }
+
+
+def record_colab_telemetry(
+    session_name: str,
+    telemetry: dict[str, Any],
+    *,
+    probed_at: float | None = None,
+    ttl_sec: float = _COLAB_TELEMETRY_DEFAULT_TTL_SEC,
+) -> None:
+    name = (session_name or "").strip()
+    if not name or not isinstance(telemetry, dict):
+        return
+    ts = time.time() if probed_at is None else float(probed_at)
+    safe_ttl = max(60.0, float(ttl_sec))
+    entry = {
+        "gpu_memory_used_mib": _parse_optional_nonneg_int(telemetry.get("gpu_memory_used_mib")),
+        "gpu_memory_total_mib": _parse_optional_nonneg_int(telemetry.get("gpu_memory_total_mib")),
+        "gpu_utilization": _parse_optional_nonneg_int(telemetry.get("gpu_utilization")),
+        "active_processes": _parse_optional_nonneg_int(telemetry.get("active_processes")),
+        "active_process_summary": str(telemetry.get("active_process_summary") or "").strip()[:140],
+        "probed_at": ts,
+        "expires_at": ts + safe_ttl,
+    }
+    with _COLAB_TELEMETRY_LOCK:
+        _COLAB_TELEMETRY_CACHE[name] = entry
+
+
+def get_cached_colab_telemetry(session_name: str, *, now: float | None = None) -> dict[str, Any] | None:
+    name = (session_name or "").strip()
+    if not name:
+        return None
+    now_ts = time.time() if now is None else float(now)
+    with _COLAB_TELEMETRY_LOCK:
+        entry = _COLAB_TELEMETRY_CACHE.get(name)
+        if not entry:
+            return None
+        if now_ts > float(entry.get("expires_at") or 0.0):
+            _COLAB_TELEMETRY_CACHE.pop(name, None)
+            return None
+        return dict(entry)
+
+
+def clear_colab_telemetry(session_name: str | None = None) -> None:
+    with _COLAB_TELEMETRY_LOCK:
+        if session_name is None:
+            _COLAB_TELEMETRY_CACHE.clear()
+        else:
+            _COLAB_TELEMETRY_CACHE.pop((session_name or "").strip(), None)
+
+
+_COLAB_ACTIVE_SUBCOMMANDS = frozenset({"ssh", "exec", "run"})
+
+
+def _extract_colab_cli_session_from_argv(argv: list[str], *, single_session_fallback: str = "") -> tuple[str, str] | None:
+    """Return (session_name, subcommand) if argv represents an active `colab <subcmd>` process."""
+    if not argv:
+        return None
+    # Match either `colab ...` or `python .../colab ...`
+    start_idx = -1
+    for i, tok in enumerate(argv[:3]):
+        base = Path(tok).name
+        if base == "colab":
+            start_idx = i + 1
+            break
+    if start_idx < 0 or start_idx >= len(argv):
+        return None
+
+    subcmd = ""
+    session_name = ""
+    i = start_idx
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            break
+        if not subcmd:
+            if tok in ("-c", "--client-oauth-config", "--config", "--auth"):
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            subcmd = tok
+            i += 1
+            continue
+        if tok in ("-s", "--session") and i + 1 < len(argv):
+            session_name = argv[i + 1].strip()
+            i += 2
+            continue
+        if tok.startswith("--session="):
+            session_name = tok.split("=", 1)[1].strip()
+            i += 1
+            continue
+        i += 1
+
+    if subcmd not in _COLAB_ACTIVE_SUBCOMMANDS:
+        return None
+    target = session_name or single_session_fallback
+    if not target:
+        return None
+    return (target, subcmd)
+
+
+def _probe_local_colab_cli_processes(
+    *,
+    active_session_names: set[str] | None = None,
+    force: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Fast read-only /proc scan for live same-UID `colab ssh/exec/run` subprocesses."""
+    global _LOCAL_COLAB_PROC_CACHE
+    now_mono = time.monotonic()
+    with _LOCAL_COLAB_PROC_LOCK:
+        if not force and _LOCAL_COLAB_PROC_CACHE is not None and (now_mono - _LOCAL_COLAB_PROC_CACHE[0]) < _LOCAL_COLAB_PROC_CACHE_TTL_SEC:
+            return {k: dict(v) for k, v in _LOCAL_COLAB_PROC_CACHE[1].items()}
+
+    single_fallback = ""
+    if active_session_names and len(active_session_names) == 1:
+        single_fallback = next(iter(active_session_names))
+
+    my_uid = os.getuid()
+    my_pid = os.getpid()
+    with _OWN_COLAB_PIDS_LOCK:
+        own_pids = set(_OWN_COLAB_PIDS)
+
+    found: dict[str, dict[str, Any]] = {}
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            for entry in proc_root.iterdir():
+                name = entry.name
+                if not name.isdigit():
+                    continue
+                pid = int(name)
+                if pid <= 1 or pid == my_pid or pid in own_pids:
+                    continue
+                try:
+                    if entry.stat().st_uid != my_uid:
+                        continue
+                    stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                    rparen = stat_txt.rfind(")")
+                    if rparen >= 0:
+                        flds = stat_txt[rparen + 1 :].split()
+                        if flds and flds[0] == "Z":
+                            continue
+                    raw_cmd = (entry / "cmdline").read_bytes()
+                    if not raw_cmd or b"colab" not in raw_cmd:
+                        continue
+                    argv = [p.decode("utf-8", errors="ignore") for p in raw_cmd.split(b"\x00") if p]
+                except OSError:
+                    continue
+                parsed = _extract_colab_cli_session_from_argv(argv, single_session_fallback=single_fallback)
+                if not parsed:
+                    continue
+                sess_name, subcmd = parsed
+                if active_session_names is not None and sess_name not in active_session_names:
+                    continue
+                if sess_name not in found:
+                    found[sess_name] = {
+                        "pid": pid,
+                        "subcommand": subcmd,
+                        "command": f"colab {subcmd} (PID {pid})",
+                    }
+        except OSError:
+            pass
+
+    with _LOCAL_COLAB_PROC_LOCK:
+        _LOCAL_COLAB_PROC_CACHE = (now_mono, {k: dict(v) for k, v in found.items()})
+    return found
 
 _CLI_OPTS_LOCK = threading.Lock()
 _CLI_OPTS_CACHE: tuple[str, int, dict[str, Any]] | None = None
@@ -583,12 +862,32 @@ def _enrich_session_usage(
     *,
     lock_dir: Path | None,
     backend_session_map: dict[str, str],
+    cached_telemetry: dict[str, Any] | None = None,
+    local_cli_activity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attach live occupancy fields (usage_status, in_use, in_use_reason, busy_detail, lock_holder)."""
     enriched = dict(sess)
     name = str(enriched.get("name") or "").strip()
     raw_status = str(enriched.get("status") or "active").strip().lower() or "active"
     is_connected = raw_status in _ACTIVE_COLAB_STATUSES
+
+    # Merge freshly probed NVML/nvidia-smi telemetry, taking precedence over stale/zero
+    # placeholder fields in sessions.json so live GPU usage is never masked.
+    if isinstance(cached_telemetry, dict):
+        for k in (
+            "gpu_memory_used_mib",
+            "gpu_memory_total_mib",
+            "gpu_utilization",
+            "active_processes",
+        ):
+            if cached_telemetry.get(k) is not None:
+                enriched[k] = cached_telemetry[k]
+        if cached_telemetry.get("active_process_summary"):
+            enriched["active_process_summary"] = str(cached_telemetry["active_process_summary"])
+        elif cached_telemetry.get("active_processes") == 0:
+            enriched["active_process_summary"] = ""
+        if cached_telemetry.get("probed_at"):
+            enriched["telemetry_probed_at"] = float(cached_telemetry["probed_at"])
 
     lock_holder = (
         _probe_colab_session_lock(
@@ -604,6 +903,7 @@ def _enrich_session_usage(
     mem_total = enriched.get("gpu_memory_total_mib")
     gpu_util = enriched.get("gpu_utilization")
     active_procs = enriched.get("active_processes")
+    proc_summary = str(enriched.get("active_process_summary") or "").strip()
 
     in_use = False
     reasons: list[str] = []
@@ -627,11 +927,19 @@ def _enrich_session_usage(
         if not busy_detail:
             busy_detail = running_text[:140]
 
+    if isinstance(local_cli_activity, dict) and local_cli_activity.get("pid"):
+        in_use = True
+        subcmd = str(local_cli_activity.get("subcommand") or "cli")
+        lpid = local_cli_activity.get("pid")
+        reasons.append(f"local colab {subcmd} (pid {lpid})")
+        if not busy_detail:
+            busy_detail = str(local_cli_activity.get("command") or f"colab {subcmd} (PID {lpid})")[:140]
+
     if isinstance(active_procs, int) and active_procs > 0:
         in_use = True
         reasons.append(f"GPU {active_procs} active process" + ("" if active_procs == 1 else "es"))
         if not busy_detail:
-            busy_detail = f"GPU {active_procs} 个活动进程"
+            busy_detail = proc_summary[:140] if proc_summary else f"GPU {active_procs} 个活动进程"
 
     if isinstance(mem_used, (int, float)) and mem_used > COLAB_BUSY_MEM_THRESHOLD_MIB:
         in_use = True
@@ -745,12 +1053,17 @@ def get_live_colab_sessions(
     config_dir: Path | None = None,
     lock_dir: Path | str | None = None,
     backends_config: Path | str | None = None,
+    use_live_probes: bool | None = None,
 ) -> dict[str, Any]:
     """Read authoritative active Colab sessions from ~/.config/colab-cli/sessions.json
-    and enrich each session with live idle/occupied status via non-blocking remote_gpu flock + telemetry."""
+    and enrich each session with live idle/occupied status via non-blocking remote_gpu flock,
+    cached NVML telemetry (from keepalive/probe), and active local `colab ssh/exec` detection."""
     cli_opts = get_colab_cli_options(blocking=blocking_cli_probe, on_ready=on_cli_ready)
     sessions_file, active, exists, err = _read_sessions_file(config_dir)
+    live_probes_enabled = (config_dir is None) if use_live_probes is None else bool(use_live_probes)
     if not exists:
+        if live_probes_enabled:
+            clear_colab_telemetry()
         return {
             "source": str(sessions_file),
             "installed": cli_opts["available"],
@@ -773,8 +1086,22 @@ def get_live_colab_sessions(
         }
     resolved_lock_dir = default_gpu_lock_dir(lock_dir)
     backend_map = _load_colab_backend_session_map(backends_config)
+    active_names = {str(s.get("name") or "").strip() for s in active if s.get("name")}
+    local_cli_map: dict[str, dict[str, Any]] = {}
+    if live_probes_enabled:
+        local_cli_map = _probe_local_colab_cli_processes(active_session_names=active_names)
+        with _COLAB_TELEMETRY_LOCK:
+            for stale in [k for k in _COLAB_TELEMETRY_CACHE if k not in active_names]:
+                _COLAB_TELEMETRY_CACHE.pop(stale, None)
+
     enriched = [
-        _enrich_session_usage(s, lock_dir=resolved_lock_dir, backend_session_map=backend_map)
+        _enrich_session_usage(
+            s,
+            lock_dir=resolved_lock_dir,
+            backend_session_map=backend_map,
+            cached_telemetry=get_cached_colab_telemetry(str(s.get("name") or "")) if live_probes_enabled else None,
+            local_cli_activity=local_cli_map.get(str(s.get("name") or "").strip()) if live_probes_enabled else None,
+        )
         for s in active
     ]
     occupied_count = sum(1 for s in enriched if s.get("usage_status") == "occupied")
@@ -787,6 +1114,126 @@ def get_live_colab_sessions(
         "occupied_count": occupied_count,
         "idle_count": idle_count,
         "cli_options": cli_opts,
+    }
+
+
+def probe_colab_sessions_telemetry(
+    session_name: str = "",
+    *,
+    config_dir: Path | None = None,
+    lock_dir: Path | str | None = None,
+    backends_config: Path | str | None = None,
+    on_change: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Immediately probe live NVML/nvidia-smi telemetry on active Colab session(s) via `colab exec`."""
+    colab_bin = resolve_colab_bin()
+    if not colab_bin:
+        return {"ok": False, "error": "未找到 colab CLI"}
+
+    _, active, exists, err = _read_sessions_file(config_dir)
+    if err:
+        return {"ok": False, "error": err}
+    if not exists or not active:
+        return {"ok": True, "probed": [], "skipped": [], "errors": {}}
+
+    target_filter = (session_name or "").strip()
+    targets = [
+        s for s in active if str(s.get("name") or "").strip() and (not target_filter or s.get("name") == target_filter)
+    ]
+    if target_filter and not targets:
+        return {"ok": False, "error": f"未找到活跃 Colab 会话 {target_filter!r}"}
+
+    resolved_lock_dir = default_gpu_lock_dir(lock_dir)
+    backend_map = _load_colab_backend_session_map(backends_config)
+    probed: list[str] = []
+    skipped: list[str] = []
+    errors: dict[str, str] = {}
+
+    for sess in targets:
+        name = str(sess.get("name") or "").strip()
+        if not name:
+            continue
+        if _is_session_stopping(name):
+            skipped.append(name)
+            continue
+        # Never collide with a running remote_gpu flock or direct kernel job
+        lock_holder = _probe_colab_session_lock(name, lock_dir=resolved_lock_dir, backend_session_map=backend_map)
+        if lock_holder is not None or str(sess.get("running") or "").strip():
+            skipped.append(name)
+            continue
+
+        sess_lock = _get_session_lock(name)
+        if not sess_lock.acquire(blocking=False):
+            skipped.append(name)
+            continue
+
+        proc: subprocess.Popen[str] | None = None
+        probe_started_mono = time.monotonic()
+        try:
+            if _is_session_stopping(name):
+                skipped.append(name)
+                continue
+            env = build_colab_subprocess_env(config_dir=config_dir)
+            cmd = [colab_bin]
+            if config_dir is not None:
+                cmd.extend(["--config", str(Path(config_dir) / "sessions.json")])
+            cmd.extend(["exec", "-s", name, "--timeout", "25"])
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            _register_own_colab_pid(proc.pid)
+            with _PROBE_PROCS_LOCK:
+                _PROBE_PROCS[name] = proc
+            if _is_session_stopping(name):
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            try:
+                stdout_txt, stderr_txt = proc.communicate(
+                    input=_COLAB_TELEMETRY_PROBE_CODE,
+                    timeout=35.0,
+                )
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                errors[name] = "colab exec 探测超时 (35s)"
+                continue
+            if _is_session_stopping(name) or _session_stopped_at(name) >= probe_started_mono:
+                skipped.append(name)
+                continue
+            if proc.returncode == 0:
+                tel = _parse_colab_telemetry_stdout(stdout_txt or "")
+                if tel is not None:
+                    record_colab_telemetry(name, tel)
+                probed.append(name)
+            else:
+                classified = classify_colab_error(stdout_txt or "", stderr_txt or "", proc.returncode)
+                if classified["kind"] == "auth":
+                    COLAB_AUTH_MANAGER.mark_auth_error(classified["summary"])
+                errors[name] = classified["summary"] or f"exit={proc.returncode}"
+        except Exception as exc:
+            errors[name] = str(exc)[:200] or exc.__class__.__name__
+        finally:
+            if proc is not None:
+                _unregister_own_colab_pid(proc.pid)
+                with _PROBE_PROCS_LOCK:
+                    if _PROBE_PROCS.get(name) is proc:
+                        _PROBE_PROCS.pop(name, None)
+            sess_lock.release()
+
+    if on_change:
+        on_change()
+    return {
+        "ok": len(errors) == 0 or len(probed) > 0,
+        "probed": probed,
+        "skipped": skipped,
+        "errors": errors,
     }
 
 
@@ -815,6 +1262,8 @@ def stop_colab_session(session_name: str, *, config_dir: Path | None = None) -> 
         # subprocess can write the deleted entry back into sessions.json after stop.
         COLAB_POLLER.cancel_probe_for_session(name)
         COLAB_KEEPALIVE.cancel_ping_for_session(name)
+        _cancel_telemetry_probe_for_session(name)
+        clear_colab_telemetry(name)
 
         env = build_colab_subprocess_env(config_dir=config_dir)
 
@@ -1220,6 +1669,7 @@ class ColabPollerManager:
                                 text=True,
                                 env=env,
                             )
+                            _register_own_colab_pid(probe_proc.pid)
                             with self._lock:
                                 self._probe_proc = probe_proc
                                 self._probe_session = session_name
@@ -1237,6 +1687,7 @@ class ColabPollerManager:
                                 probe_proc.kill()
                                 probe_out, _ = probe_proc.communicate()
                             finally:
+                                _unregister_own_colab_pid(probe_proc.pid)
                                 with self._lock:
                                     if self._probe_proc is probe_proc:
                                         self._probe_proc = None
@@ -1523,8 +1974,11 @@ class ColabKeepaliveManager:
             prev_ping_iso = str(prev.get("last_ping_iso") or "")
             prev_ping_count = int(prev.get("ping_count") or 0)
 
-            # 1. Never interrupt a session currently running a job (e.g. remote_gpu.py)
-            if enriched_sess.get("running") or enriched_sess.get("in_use"):
+            # 1. Never interrupt a session with an active remote_gpu flock or kernel-running job.
+            # Note: SSH/background GPU workloads detected via cached telemetry or local `colab ssh`
+            # are intentionally NOT skipped so we keep both kernel liveness and NVML telemetry fresh!
+            has_direct_exec_lock = bool(enriched_sess.get("running")) or (enriched_sess.get("lock_holder") is not None)
+            if has_direct_exec_lock:
                 with self._lock:
                     self._state["sessions"][name] = {
                         "last_ping_at": prev_ping_at,
@@ -1605,6 +2059,7 @@ class ColabKeepaliveManager:
                     text=True,
                     env=env,
                 )
+                _register_own_colab_pid(proc.pid)
                 with self._lock:
                     self._ping_proc = proc
                     self._ping_session = name
@@ -1615,7 +2070,7 @@ class ColabKeepaliveManager:
                         pass
                 try:
                     stdout_txt, stderr_txt = proc.communicate(
-                        input='print("keepalive")\n',
+                        input=_COLAB_TELEMETRY_PROBE_CODE,
                         timeout=45.0,
                     )
                 except subprocess.TimeoutExpired:
@@ -1623,15 +2078,24 @@ class ColabKeepaliveManager:
                     proc.communicate()
                     raise
                 finally:
+                    _unregister_own_colab_pid(proc.pid)
                     with self._lock:
                         if self._ping_proc is proc:
                             self._ping_proc = None
                             self._ping_session = ""
 
-                if proc.returncode == 0:
+                if proc.returncode == 0 and not (_is_session_stopping(name) or _session_stopped_at(name) >= ping_started_mono):
                     ping_ts = time.time() if now is None else now_ts
                     ping_iso = datetime.fromtimestamp(ping_ts).astimezone().isoformat(timespec="seconds")
                     new_count = prev_ping_count + 1
+                    parsed_tel = _parse_colab_telemetry_stdout(stdout_txt or "")
+                    if parsed_tel is not None:
+                        record_colab_telemetry(
+                            name,
+                            parsed_tel,
+                            probed_at=ping_ts,
+                            ttl_sec=max(2.0 * interval_sec, _COLAB_TELEMETRY_DEFAULT_TTL_SEC),
+                        )
                     with self._lock:
                         self._state["sessions"][name] = {
                             "last_ping_at": ping_ts,
@@ -1643,7 +2107,13 @@ class ColabKeepaliveManager:
                         }
                         self._retry_after.pop(name, None)
                         self._state["total_pings"] = int(self._state["total_pings"]) + 1
-                        self._append_log_locked(f"保活成功：{name}（第 {new_count} 次）")
+                        tel_note = ""
+                        if parsed_tel is not None:
+                            u = parsed_tel.get("gpu_utilization")
+                            m = parsed_tel.get("gpu_memory_used_mib")
+                            if isinstance(m, int) and m > 0:
+                                tel_note = f" · {m / 1024.0:.1f}GB" + (f"/{u}%" if isinstance(u, int) else "")
+                        self._append_log_locked(f"保活成功：{name}（第 {new_count} 次{tel_note}）")
                         changed = True
                 elif _is_session_stopping(name) or _session_stopped_at(name) >= ping_started_mono:
                     # Cancelled cleanly because the user stopped this session.

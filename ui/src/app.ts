@@ -45,6 +45,7 @@ interface AppState {
   colabHighMem: boolean;
   colabPollSubmitting: boolean;
   colabKeepaliveSubmitting: boolean;
+  colabProbing: boolean;
   colabStoppingSessions: Set<string>;
   localGpuHoldingIndices: Set<number>;
   localGpuReleasingIndices: Set<number>;
@@ -90,6 +91,7 @@ const state: AppState = {
   colabHighMem: false,
   colabPollSubmitting: false,
   colabKeepaliveSubmitting: false,
+  colabProbing: false,
   colabStoppingSessions: new Set(),
   localGpuHoldingIndices: new Set(),
   localGpuReleasingIndices: new Set(),
@@ -3006,7 +3008,14 @@ function renderColabTab(): string {
     ${colabSetupPanelHtml}
     ${colabAuthPanelHtml}
     ${keepaliveHtml}
-    <div class="section-head"><span class="section-title">Colab 实例（${liveSessions.length}）</span></div>
+    <div class="section-head">
+      <span class="section-title">Colab 实例（${liveSessions.length}）</span>
+      ${
+        liveSessions.length > 0
+          ? `<div class="section-actions"><button class="btn btn-sm btn-icon" data-action="colab-probe-telemetry" title="立即探测 Colab 实例实时 GPU 显存与算力占用" ${state.colabProbing ? 'disabled' : ''}>${state.colabProbing ? '…' : '↻'}</button></div>`
+          : ''
+      }
+    </div>
     ${colabSummaryHtml}
     ${liveHtml}
     <div class="section-head"><span class="section-title">GPU 轮询申请任务</span></div>
@@ -3515,6 +3524,26 @@ function setupListeners(): void {
         showToast(`停止轮询失败：${err?.message || err}`, true);
       } finally {
         state.colabPollSubmitting = false;
+        await pollLocal(true);
+      }
+    } else if (action === 'colab-probe-telemetry') {
+      if (state.colabProbing) return;
+      state.colabProbing = true;
+      renderMain();
+      showToast('正在探测 Colab 实例实时 GPU 占用...');
+      try {
+        const res = await callTool('colab_probe_telemetry', {});
+        if (!res?.ok) {
+          const errs = res?.errors ? Object.values(res.errors).join('; ') : '';
+          showToast(`探测失败：${res?.error || errs || '未知错误'}`, true);
+        } else {
+          const n = Array.isArray(res.probed) ? res.probed.length : 0;
+          showToast(n > 0 ? `已刷新 ${n} 个 Colab 实例 GPU 状态` : '当前无可探测的空闲会话');
+        }
+      } catch (err: any) {
+        showToast(`探测失败：${err?.message || err}`, true);
+      } finally {
+        state.colabProbing = false;
         await pollLocal(true);
       }
     } else if (action === 'colab-stop' && el.dataset.session) {
