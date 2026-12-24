@@ -858,11 +858,11 @@ def build_remote_pgid_launcher(
         "RC=$?",
         'exit "$RC"',
     ])
-    inner_script = "; ".join(inner_lines)
+    inner_script = "\n".join(inner_lines)
     quoted_inner = shlex.quote(inner_script)
     return (
-        "if command -v setsid >/dev/null 2>&1; then "
-        f"exec setsid sh -c {quoted_inner}; "
+        "if command -v setsid >/dev/null 2>&1 && setsid -w true >/dev/null 2>&1; then "
+        f"exec setsid -w sh -c {quoted_inner}; "
         "else "
         f"exec sh -c {quoted_inner}; "
         "fi"
