@@ -6,6 +6,7 @@ import ctypes
 import io
 import json
 import os
+import platform
 import re
 import select
 import shutil
@@ -516,6 +517,9 @@ def _env_registry_path() -> Path:
     raw = os.environ.get("REVIEW_PANE_LOCAL_GPU_REGISTRY", "").strip()
     if raw:
         return Path(raw).expanduser()
+    data_dir = os.environ.get("REVIEW_PANE_DATA_DIR", "").strip()
+    if data_dir:
+        return Path(data_dir).expanduser() / "local_gpu_holders.json"
     return DEFAULT_REGISTRY_PATH
 
 
@@ -659,6 +663,196 @@ def _pid_uid(pid: int) -> int | None:
                     return None
             return None
     return None
+
+
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_PYTHON_BOOL_FLAGS = frozenset("BEIOPRSbdhiqstuvx")
+_HOLD_WORKER_BOOL_FLAGS = frozenset({"--hold-worker", "--control-stdin", "--standby"})
+_HOLD_WORKER_VALUE_FLAGS = frozenset({"--mib", "--ready-file"})
+_LINUX_PIDFD_OPEN_SYSCALLS: dict[str, int] = {
+    "x86_64": 434,
+    "aarch64": 434,
+    "arm64": 434,
+    "riscv64": 434,
+}
+
+
+def _read_pid_starttime(pid: int) -> int | None:
+    """Return kernel process starttime (field 22 of /proc/<pid>/stat), or None if unavailable."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rparen = stat_text.rfind(")")
+        if rparen < 0:
+            return None
+        fields = stat_text[rparen + 1 :].split()
+        if len(fields) < 20:
+            return None
+        return int(fields[19])
+    except (OSError, ValueError):
+        return None
+
+
+def _open_pidfd(pid: int) -> int | None:
+    """Open a Linux pidfd pinned to this exact process instance, or return None if unavailable."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return None
+    if hasattr(os, "pidfd_open"):
+        try:
+            return int(os.pidfd_open(pid, 0))
+        except OSError:
+            return None
+    if sys.platform.startswith("linux"):
+        sysno = _LINUX_PIDFD_OPEN_SYSCALLS.get(platform.machine().lower())
+        if sysno is not None:
+            try:
+                libc = ctypes.CDLL("libc.so.6", use_errno=True)
+                fd = int(libc.syscall(sysno, ctypes.c_int(pid), ctypes.c_uint(0)))
+                return fd if fd >= 0 else None
+            except OSError:
+                return None
+    return None
+
+
+def _pidfd_target_pid(pidfd: int) -> int | None:
+    """Return the PID referenced by pidfd from /proc/self/fdinfo/<fd>, or None if unavailable."""
+    try:
+        text = Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("Pid:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[1])
+                except ValueError:
+                    return None
+            return None
+    return None
+
+
+def _is_pidfd_alive(pidfd: int) -> bool:
+    """Return True if the process referenced by pidfd has not exited yet."""
+    try:
+        readable, _, _ = select.select([pidfd], [], [], 0.0)
+        return not bool(readable)
+    except (OSError, ValueError):
+        return False
+
+
+def _send_signal_pidfd(pidfd: int, sig: int) -> bool:
+    """Send signal strictly to the process pinned by pidfd (no PID-reuse race)."""
+    if not hasattr(signal, "pidfd_send_signal"):
+        return False
+    try:
+        signal.pidfd_send_signal(pidfd, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+
+def _read_pid_cmdline_tokens(pid: int) -> list[str] | None:
+    """Return argv tokens from /proc/<pid>/cmdline, or None if unavailable."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    return [tok.decode("utf-8", errors="replace") for tok in raw.split(b"\x00") if tok]
+
+
+def _is_hold_worker_cmdline_for_gpu(tokens: list[str] | None, gpu_index: int) -> bool:
+    """Return True iff argv strictly invokes `python -m server.local_gpu --hold-worker --gpu <gpu_index>`."""
+    if not tokens or len(tokens) < 5:
+        return False
+    exe_name = Path(tokens[0]).name
+    if not _PYTHON_BIN_RE.match(exe_name):
+        return False
+
+    # Walk Python interpreter options strictly before any script name, -c, or --.
+    mod_idx = -1
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("--", "-") or not tok.startswith("-"):
+            return False
+        if tok == "-c" or tok.startswith("-c"):
+            return False
+        if tok == "-m":
+            if i + 1 >= len(tokens) or tokens[i + 1] != "server.local_gpu":
+                return False
+            mod_idx = i + 1
+            break
+        if tok in ("-W", "-X", "--check-hash-based-pycs"):
+            i += 2
+            continue
+        if tok.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+            i += 1
+            continue
+        if tok.startswith("--"):
+            return False
+        flags = tok[1:]
+        if not flags:
+            return False
+        if flags.endswith("m") and all(ch in _PYTHON_BOOL_FLAGS for ch in flags[:-1]):
+            if i + 1 >= len(tokens) or tokens[i + 1] != "server.local_gpu":
+                return False
+            mod_idx = i + 1
+            break
+        if all(ch in _PYTHON_BOOL_FLAGS for ch in flags):
+            i += 1
+            continue
+        return False
+
+    if mod_idx < 0:
+        return False
+
+    # Parse ONLY known hold-worker flags so option values / --run / unknown flags cannot spoof matches.
+    args = tokens[mod_idx + 1 :]
+    has_hold_worker = False
+    gpu_values: list[int] = []
+    j = 0
+    while j < len(args):
+        tok = args[j]
+        if tok in _HOLD_WORKER_BOOL_FLAGS:
+            if tok == "--hold-worker":
+                has_hold_worker = True
+            j += 1
+            continue
+        if tok == "--gpu":
+            if j + 1 >= len(args):
+                return False
+            val_str = args[j + 1].strip()
+            if not val_str.isdigit():
+                return False
+            gpu_values.append(int(val_str))
+            j += 2
+            continue
+        if tok.startswith("--gpu="):
+            val_str = tok.split("=", 1)[1].strip()
+            if not val_str.isdigit():
+                return False
+            gpu_values.append(int(val_str))
+            j += 1
+            continue
+        if tok in _HOLD_WORKER_VALUE_FLAGS:
+            if j + 1 >= len(args):
+                return False
+            j += 2
+            continue
+        if any(tok.startswith(f"{flag}=") for flag in _HOLD_WORKER_VALUE_FLAGS):
+            j += 1
+            continue
+        return False
+
+    if not has_hold_worker or not gpu_values:
+        return False
+    return all(v == int(gpu_index) for v in gpu_values)
 
 
 def _gpu_has_other_user_apps(
@@ -855,6 +1049,8 @@ class LocalGPUManager:
         idle_mem_threshold_mib: int = IDLE_MEM_THRESHOLD_MIB,
         cache_ttl_sec: float = DEFAULT_CACHE_TTL_SEC,
         registry_path: str | Path | None = None,
+        state_path: str | Path | None = None,
+        data_dir: str | Path | None = None,
         spawn_timeout_sec: float = DEFAULT_SPAWN_TIMEOUT_SEC,
         terminate_timeout_sec: float = DEFAULT_TERMINATE_TIMEOUT_SEC,
         watchdog_interval_sec: float = DEFAULT_WATCHDOG_INTERVAL_SEC,
@@ -874,7 +1070,23 @@ class LocalGPUManager:
         self.default_hold_mib = max(256, int(default_hold_mib))
         self.idle_mem_threshold_mib = max(0, int(idle_mem_threshold_mib))
         self.cache_ttl_sec = max(0.0, float(cache_ttl_sec))
-        self._registry_path = Path(registry_path).expanduser() if registry_path else _env_registry_path()
+        if registry_path and state_path:
+            reg_p = Path(registry_path).expanduser().resolve()
+            st_p = Path(state_path).expanduser().resolve()
+            if reg_p != st_p:
+                raise ValueError(
+                    f"Conflicting registry_path ({registry_path}) and state_path ({state_path})"
+                )
+            self._registry_path = Path(registry_path).expanduser()
+        elif registry_path:
+            self._registry_path = Path(registry_path).expanduser()
+        elif state_path:
+            self._registry_path = Path(state_path).expanduser()
+        elif data_dir:
+            self._registry_path = Path(data_dir).expanduser() / "local_gpu_holders.json"
+        else:
+            self._registry_path = _env_registry_path()
+        self._ready_dir = self._registry_path.parent
         self.spawn_timeout_sec = max(0.5, float(spawn_timeout_sec))
         self.terminate_timeout_sec = max(0.2, float(terminate_timeout_sec))
         self.watchdog_interval_sec = max(0.01, float(watchdog_interval_sec))
@@ -922,6 +1134,198 @@ class LocalGPUManager:
 
     def _get_pid_uid(self, pid: int) -> int | None:
         return _pid_uid(pid)
+
+    def _get_pid_ppid_state(self, pid: int) -> tuple[int, str] | None:
+        return _read_pid_ppid_state(pid)
+
+    def _get_pid_cmdline_tokens(self, pid: int) -> list[str] | None:
+        return _read_pid_cmdline_tokens(pid)
+
+    def _get_pid_starttime(self, pid: int) -> int | None:
+        return _read_pid_starttime(pid)
+
+    def _open_pidfd(self, pid: int) -> int | None:
+        return _open_pidfd(pid)
+
+    def _get_pidfd_target_pid(self, pidfd: int) -> int | None:
+        return _pidfd_target_pid(pidfd)
+
+    def _is_pidfd_alive(self, pidfd: int) -> bool:
+        return _is_pidfd_alive(pidfd)
+
+    def _send_signal_pidfd(self, pidfd: int, sig: int) -> bool:
+        return _send_signal_pidfd(pidfd, sig)
+
+    def _close_pidfd(self, pidfd: int) -> None:
+        try:
+            os.close(pidfd)
+        except OSError:
+            pass
+
+    def _is_orphaned_hold_worker_pid(
+        self,
+        pid: int,
+        gpu_index: int,
+        *,
+        our_uid: int | None = None,
+        protected_pids: set[int] | None = None,
+    ) -> bool:
+        """Return True only if PID is a live same-user PPID=1 hold-worker for gpu_index and not tracked."""
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+            return False
+        if protected_pids is not None and pid in protected_pids:
+            return False
+        uid_target = self._get_our_uid() if our_uid is None else our_uid
+        start_before = self._get_pid_starttime(pid)
+        if start_before is None:
+            return False
+        if self._get_pid_uid(pid) != uid_target:
+            return False
+        stat_info = self._get_pid_ppid_state(pid)
+        if stat_info is None:
+            return False
+        ppid, state_ch = stat_info
+        if ppid != 1 or state_ch in ("Z", "X"):
+            return False
+        tokens = self._get_pid_cmdline_tokens(pid)
+        if not _is_hold_worker_cmdline_for_gpu(tokens, gpu_index):
+            return False
+        # Confirm process starttime did not change across separate /proc reads (no PID reuse).
+        return self._get_pid_starttime(pid) == start_before
+
+    def _detect_orphan_hold_pids(
+        self,
+        gpu_index: int,
+        gpu_apps: list[dict[str, Any]],
+        *,
+        our_uid: int | None = None,
+        protected_pids: set[int] | None = None,
+    ) -> list[int]:
+        """Return sorted orphan hold-worker PIDs iff ALL compute apps on the GPU are verified same-user PPID=1 orphans."""
+        if not gpu_apps:
+            return []
+        uid_target = self._get_our_uid() if our_uid is None else our_uid
+        protected = _ancestor_pids(os.getpid()) | set(protected_pids or ())
+        orphan_pids: list[int] = []
+        seen: set[int] = set()
+        for app in gpu_apps:
+            pid = app.get("pid")
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+                return []
+            if not self._is_orphaned_hold_worker_pid(
+                pid,
+                gpu_index,
+                our_uid=uid_target,
+                protected_pids=protected,
+            ):
+                return []
+            if pid not in seen:
+                seen.add(pid)
+                orphan_pids.append(pid)
+        orphan_pids.sort()
+        return orphan_pids
+
+    def _reclaim_orphan_hold_pids(
+        self,
+        gpu_index: int,
+        orphan_pids: list[int],
+        *,
+        our_uid: int,
+        protected_pids: set[int],
+        term_wait_sec: float = 2.0,
+        kill_wait_sec: float = 1.0,
+    ) -> tuple[bool, list[int], str]:
+        """Safely terminate verified same-user PPID=1 orphaned hold-worker PIDs via pidfd (SIGTERM -> 2s -> SIGKILL)."""
+        pinned: list[tuple[int, int, int]] = []  # (pid, pidfd, starttime)
+        signaled: list[int] = []
+        try:
+            # Pin every target via pidfd and verify identity before sending any signal.
+            for pid in orphan_pids:
+                pidfd = self._open_pidfd(pid)
+                if pidfd is None:
+                    return (
+                        False,
+                        sorted(set(signaled)),
+                        f"Refused to signal PID {pid} on GPU {gpu_index}: pidfd unavailable",
+                    )
+                fd_pid = self._get_pidfd_target_pid(pidfd)
+                if fd_pid is not None and fd_pid != pid:
+                    self._close_pidfd(pidfd)
+                    return (
+                        False,
+                        sorted(set(signaled)),
+                        f"Refused to signal PID {pid} on GPU {gpu_index}: pidfd target mismatch ({fd_pid})",
+                    )
+                start_ts = self._get_pid_starttime(pid)
+                if start_ts is None or not self._is_orphaned_hold_worker_pid(
+                    pid, gpu_index, our_uid=our_uid, protected_pids=protected_pids
+                ):
+                    self._close_pidfd(pidfd)
+                    return (
+                        False,
+                        sorted(set(signaled)),
+                        f"Refused to signal PID {pid} on GPU {gpu_index}: orphan verification failed",
+                    )
+                if self._get_pid_starttime(pid) != start_ts or not self._is_pidfd_alive(pidfd):
+                    self._close_pidfd(pidfd)
+                    return (
+                        False,
+                        sorted(set(signaled)),
+                        f"Refused to signal PID {pid} on GPU {gpu_index}: process identity changed during verification",
+                    )
+                pinned.append((pid, pidfd, start_ts))
+
+            for pid, pidfd, start_ts in pinned:
+                if self._get_pid_starttime(pid) != start_ts or not self._is_orphaned_hold_worker_pid(
+                    pid, gpu_index, our_uid=our_uid, protected_pids=protected_pids
+                ):
+                    return (
+                        False,
+                        sorted(set(signaled)),
+                        f"Refused to signal PID {pid} on GPU {gpu_index}: orphan verification failed",
+                    )
+                if self._send_signal_pidfd(pidfd, signal.SIGTERM):
+                    signaled.append(pid)
+
+            if signaled and term_wait_sec > 0:
+                deadline = time.monotonic() + term_wait_sec
+                while time.monotonic() < deadline:
+                    if not any(self._is_pidfd_alive(pfd) for _, pfd, _ in pinned):
+                        break
+                    time.sleep(0.05)
+
+            survivors = [(pid, pidfd, start_ts) for pid, pidfd, start_ts in pinned if self._is_pidfd_alive(pidfd)]
+            killed_hard: list[tuple[int, int]] = []
+            for pid, pidfd, start_ts in survivors:
+                if self._get_pid_starttime(pid) != start_ts or not self._is_orphaned_hold_worker_pid(
+                    pid, gpu_index, our_uid=our_uid, protected_pids=protected_pids
+                ):
+                    return (
+                        False,
+                        sorted(set(signaled)),
+                        f"Refused to SIGKILL PID {pid} on GPU {gpu_index}: orphan verification failed",
+                    )
+                if self._send_signal_pidfd(pidfd, signal.SIGKILL):
+                    killed_hard.append((pid, pidfd))
+
+            if killed_hard and kill_wait_sec > 0:
+                deadline = time.monotonic() + kill_wait_sec
+                while time.monotonic() < deadline:
+                    if not any(self._is_pidfd_alive(pfd) for _, pfd in killed_hard):
+                        break
+                    time.sleep(0.05)
+
+            still_alive = [pid for pid, pidfd, _ in pinned if self._is_pidfd_alive(pidfd)]
+            if still_alive:
+                return (
+                    False,
+                    sorted(set(signaled)),
+                    f"Failed to terminate orphaned hold-worker PID(s) {still_alive} on GPU {gpu_index}",
+                )
+            return True, sorted(set(signaled)), ""
+        finally:
+            for _, pidfd, _ in pinned:
+                self._close_pidfd(pidfd)
 
     def _normalize_lease_record(self, lid: str, raw_entry: dict[str, Any], default_idx: int = -1) -> dict[str, Any] | None:
         idx = _safe_int(raw_entry.get("gpu_index", default_idx), -1)
@@ -1560,11 +1964,11 @@ class LocalGPUManager:
         control_stdin: bool = True,
         standby: bool = False,
     ) -> tuple[int, int, subprocess.Popen[Any]]:
-        self._registry_path.parent.mkdir(parents=True, exist_ok=True)
+        self._ready_dir.mkdir(parents=True, exist_ok=True)
         ready_fd, ready_path_str = tempfile.mkstemp(
             prefix=f"gpu_hold_{gpu_index}_",
             suffix=".ready",
-            dir=str(self._registry_path.parent),
+            dir=str(self._ready_dir),
         )
         os.close(ready_fd)
         ready_path = Path(ready_path_str)
@@ -2121,7 +2525,9 @@ class LocalGPUManager:
             leases_snapshot = {k: dict(v) for k, v in self._leases.items()}
             pending_snapshot = {k: dict(v) for k, v in self._pending_reholds.items()}
             waiters_snapshot = [dict(w) for w in self._sorted_waiters_locked()]
+            managed_pids = self._get_managed_holder_pids_locked()
 
+        our_uid = self._get_our_uid()
         now_mono = time.monotonic()
         waiters_public = [self._public_waiter(w, now_mono=now_mono) for w in waiters_snapshot]
         pending_public_list = [
@@ -2145,6 +2551,7 @@ class LocalGPUManager:
                 "held_count": held_cnt,
                 "leased_count": leased_cnt,
                 "pending_rehold_count": pending_cnt,
+                "orphaned_hold_count": 0,
                 "managed_count": managed_cnt,
                 "idle_count": 0,
                 "hidden_busy_count": 0,
@@ -2169,6 +2576,7 @@ class LocalGPUManager:
         held_count = 0
         leased_count = 0
         pending_rehold_count = 0
+        orphaned_hold_count = 0
         idle_count = 0
         hidden_busy_count = 0
 
@@ -2206,7 +2614,22 @@ class LocalGPUManager:
                 and len(external_apps) == 0
                 and gpu["memory_used_mib"] <= self.idle_mem_threshold_mib
             )
-            is_other_busy = not is_held and not is_leased and not is_pending_rehold and not is_idle
+            orphan_hold_pids: list[int] = []
+            if not is_held and not is_leased and not is_pending_rehold and not is_idle and external_apps:
+                orphan_hold_pids = self._detect_orphan_hold_pids(
+                    idx,
+                    external_apps,
+                    our_uid=our_uid,
+                    protected_pids=managed_pids,
+                )
+            is_orphaned_hold = bool(orphan_hold_pids)
+            is_other_busy = (
+                not is_held
+                and not is_leased
+                and not is_pending_rehold
+                and not is_idle
+                and not is_orphaned_hold
+            )
 
             if is_held:
                 status = "held"
@@ -2217,6 +2640,9 @@ class LocalGPUManager:
             elif is_pending_rehold:
                 status = "pending_rehold"
                 pending_rehold_count += 1
+            elif is_orphaned_hold:
+                status = "orphaned_hold"
+                orphaned_hold_count += 1
             elif is_idle:
                 status = "idle"
                 idle_count += 1
@@ -2267,6 +2693,8 @@ class LocalGPUManager:
                     "is_held": is_held,
                     "is_leased": is_leased,
                     "is_pending_rehold": is_pending_rehold,
+                    "is_orphaned_hold": is_orphaned_hold,
+                    "orphan_hold_pids": orphan_hold_pids,
                     "is_idle": is_idle,
                     "is_other_busy": is_other_busy,
                     "external_app_count": len(external_apps),
@@ -2276,9 +2704,17 @@ class LocalGPUManager:
                 }
             )
 
-        status_order = {"held": 0, "leased": 1, "pending_rehold": 2, "idle": 3}
+        status_order = {"held": 0, "leased": 1, "pending_rehold": 2, "orphaned_hold": 3, "idle": 4}
         visible_gpus = sorted(
-            [g for g in classified if g["is_held"] or g["is_leased"] or g["is_pending_rehold"] or g["is_idle"]],
+            [
+                g
+                for g in classified
+                if g["is_held"]
+                or g["is_leased"]
+                or g["is_pending_rehold"]
+                or g["is_orphaned_hold"]
+                or g["is_idle"]
+            ],
             key=lambda g: (status_order.get(g["status"], 9), g["index"]),
         )
         managed_count = held_count + leased_count + pending_rehold_count
@@ -2294,6 +2730,7 @@ class LocalGPUManager:
             "held_count": held_count,
             "leased_count": leased_count,
             "pending_rehold_count": pending_rehold_count,
+            "orphaned_hold_count": orphaned_hold_count,
             "managed_count": managed_count,
             "idle_count": idle_count,
             "hidden_busy_count": hidden_busy_count,
@@ -2360,15 +2797,84 @@ class LocalGPUManager:
                 }
 
             gpu_apps = [a for a in raw_apps if a["gpu_uuid"] == target_gpu["uuid"]]
+            reclaimed_orphan_pids: list[int] = []
             if len(gpu_apps) > 0 or target_gpu["memory_used_mib"] > self.idle_mem_threshold_mib:
-                return {
-                    "ok": False,
-                    "error": (
-                        f"GPU {idx} is not idle "
-                        f"(used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
-                    ),
-                    "state": self._build_state_from_raw(ok, raw_gpus, raw_apps, err),
-                }
+                our_uid = self._get_our_uid()
+                protected_pids = _ancestor_pids(os.getpid()) | self._get_managed_holder_pids_locked()
+                orphan_pids = self._detect_orphan_hold_pids(
+                    idx,
+                    gpu_apps,
+                    our_uid=our_uid,
+                    protected_pids=protected_pids,
+                )
+                if not orphan_pids:
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"GPU {idx} is not idle "
+                            f"(used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
+                        ),
+                        "state": self._build_state_from_raw(ok, raw_gpus, raw_apps, err),
+                    }
+                reclaim_ok, reclaimed_orphan_pids, reclaim_err = self._reclaim_orphan_hold_pids(
+                    idx,
+                    orphan_pids,
+                    our_uid=our_uid,
+                    protected_pids=protected_pids,
+                )
+                if not reclaim_ok:
+                    return {
+                        "ok": False,
+                        "error": reclaim_err,
+                        "reclaimed_orphan_pids": reclaimed_orphan_pids,
+                        "state": self.get_state(force=True),
+                    }
+                # Wait briefly for the CUDA driver to release the reclaimed orphan's VRAM.
+                reclaim_deadline = time.monotonic() + max(0.2, self.drain_timeout_sec)
+                while True:
+                    ok, raw_gpus, raw_apps, err = self._get_raw_smi(force=True)
+                    if not ok:
+                        return {
+                            "ok": False,
+                            "error": err or "nvidia-smi unavailable after orphan reclaim",
+                            "reclaimed_orphan_pids": reclaimed_orphan_pids,
+                            "state": self._build_state_from_raw(ok, raw_gpus, raw_apps, err),
+                        }
+                    target_gpu = next((g for g in raw_gpus if g["index"] == idx), None)
+                    if target_gpu is None:
+                        return {
+                            "ok": False,
+                            "error": f"GPU {idx} not found after orphan reclaim",
+                            "reclaimed_orphan_pids": reclaimed_orphan_pids,
+                            "state": self._build_state_from_raw(ok, raw_gpus, raw_apps, err),
+                        }
+                    gpu_apps = [a for a in raw_apps if a["gpu_uuid"] == target_gpu["uuid"]]
+                    if len(gpu_apps) == 0 and target_gpu["memory_used_mib"] <= self.idle_mem_threshold_mib:
+                        break
+                    if gpu_apps and not self._detect_orphan_hold_pids(
+                        idx, gpu_apps, our_uid=our_uid, protected_pids=protected_pids
+                    ):
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"GPU {idx} is not idle after reclaiming orphan hold-worker "
+                                f"(used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
+                            ),
+                            "reclaimed_orphan_pids": reclaimed_orphan_pids,
+                            "state": self._build_state_from_raw(ok, raw_gpus, raw_apps, err),
+                        }
+                    remaining = reclaim_deadline - time.monotonic()
+                    if remaining <= 0:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"GPU {idx} did not return to idle after reclaiming orphan hold-worker "
+                                f"(used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
+                            ),
+                            "reclaimed_orphan_pids": reclaimed_orphan_pids,
+                            "state": self._build_state_from_raw(ok, raw_gpus, raw_apps, err),
+                        }
+                    time.sleep(min(self.drain_poll_sec, remaining))
 
             requested = int(hold_mib) if hold_mib is not None else self.default_hold_mib
             free_mib = target_gpu["memory_free_mib"]
@@ -2378,11 +2884,14 @@ class LocalGPUManager:
             try:
                 pid, actual_mib = self._spawn_or_promote_holder(idx, alloc_mib)
             except Exception as exc:
-                return {
+                err_res: dict[str, Any] = {
                     "ok": False,
                     "error": str(exc),
                     "state": self.get_state(force=True),
                 }
+                if reclaimed_orphan_pids:
+                    err_res["reclaimed_orphan_pids"] = reclaimed_orphan_pids
+                return err_res
 
             self._pending_reholds.pop(str(idx), None)
             self._holders[str(idx)] = {
@@ -2401,13 +2910,16 @@ class LocalGPUManager:
 
         if on_change:
             on_change()
-        return {
+        ok_res: dict[str, Any] = {
             "ok": True,
             "gpu_index": idx,
             "pid": pid,
             "mib": actual_mib,
             "state": state,
         }
+        if reclaimed_orphan_pids:
+            ok_res["reclaimed_orphan_pids"] = reclaimed_orphan_pids
+        return ok_res
 
     def release_gpu(
         self,
