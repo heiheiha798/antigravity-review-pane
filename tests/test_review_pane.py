@@ -7309,6 +7309,196 @@ class TestColabSetup(unittest.TestCase):
                 finally:
                     poller.stop()
 
+    def test_colab_wrapper_guards_null_keyring_and_unwraps_metadata_and_python(self) -> None:
+        from server.colab_auth import (
+            build_colab_subprocess_env,
+            ensure_colab_bin_wrapper,
+            resolve_colab_python,
+        )
+        from server.colab_setup import detect_colab_status
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            cfg_dir = fake_home / ".config" / "colab-cli"
+            runtime_dir = root / "colab-runtime"
+            venv_bin = runtime_dir / "venv" / "bin"
+            bin_dir = runtime_dir / "bin"
+            meta_dir = (
+                runtime_dir
+                / "venv"
+                / "lib"
+                / "python3.13"
+                / "site-packages"
+                / "google_colab_cli-0.8.1.dist-info"
+            )
+            fake_home.mkdir(parents=True, exist_ok=True)
+            venv_bin.mkdir(parents=True, exist_ok=True)
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            (meta_dir / "METADATA").write_text("Name: google-colab-cli\nVersion: 0.8.1\n", encoding="utf-8")
+
+            fake_py = venv_bin / "python"
+            fake_py.write_text("#!/usr/bin/env bash\necho Python 3.13.0\n", encoding="utf-8")
+            os.chmod(fake_py, 0o755)
+
+            real_colab = venv_bin / "colab"
+            real_colab.write_text(
+                f"#!{fake_py}\n"
+                "# actual script is run with bash below in wrapper test\n",
+                encoding="utf-8",
+            )
+            os.chmod(real_colab, 0o755)
+
+            # 1. Start with a legacy bare symlink at <runtime_dir>/bin/colab -> venv/bin/colab
+            wrapper_path = bin_dir / "colab"
+            os.symlink(real_colab, wrapper_path)
+            self.assertTrue(wrapper_path.is_symlink())
+
+            # ensure_colab_bin_wrapper atomically upgrades the symlink into colab-wrapper-v1
+            self.assertTrue(ensure_colab_bin_wrapper(runtime_dir=runtime_dir))
+            self.assertFalse(wrapper_path.is_symlink())
+            self.assertTrue(wrapper_path.is_file())
+            self.assertIn("colab-wrapper-v1", wrapper_path.read_text(encoding="utf-8"))
+
+            # Idempotent second call succeeds without corrupting or self-wrapping
+            self.assertTrue(ensure_colab_bin_wrapper(runtime_dir=runtime_dir))
+
+            # 2. Metadata version detection & resolve_colab_python both unwrap cleanly through wrapper
+            with (
+                mock.patch.dict(os.environ, {"COLAB_CLI_BIN": "", "PATH": "/nonexistent-empty-bin"}),
+                mock.patch("server.colab_setup.shutil.which", return_value=None),
+            ):
+                st = detect_colab_status(runtime_dir=runtime_dir, config_dir=cfg_dir, home_dir=fake_home)
+                self.assertTrue(st["installed"])
+                self.assertEqual(st["colab_version"], "0.8.1")
+            self.assertEqual(resolve_colab_python(str(wrapper_path)), str(fake_py))
+
+            # 3. Execute wrapper with a real bash target that prints PYTHON_KEYRING_BACKEND
+            real_colab.write_text(
+                "#!/usr/bin/env bash\n"
+                "printf '%s|%s' \"${PYTHON_KEYRING_BACKEND:-<unset>}\" \"$*\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(real_colab, 0o755)
+
+            base_env = {"PATH": "/usr/bin:/bin", "HOME": str(fake_home)}
+
+            # Without token.json: unset stays unset, null stays null
+            p_no_tok = subprocess.run(
+                [str(wrapper_path), "usage"],
+                capture_output=True,
+                text=True,
+                env={**base_env, "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"},
+                timeout=5.0,
+                check=True,
+            )
+            self.assertEqual(p_no_tok.stdout, "keyring.backends.null.Keyring|usage")
+
+            # With token.json: both unset and null.Keyring are rewritten to fail.Keyring!
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "token.json").write_text('{"refresh_token":"1//ok"}', encoding="utf-8")
+
+            p_null = subprocess.run(
+                [str(wrapper_path), "ssh", "-s", "colab-l4"],
+                capture_output=True,
+                text=True,
+                env={**base_env, "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"},
+                timeout=5.0,
+                check=True,
+            )
+            self.assertEqual(p_null.stdout, "keyring.backends.fail.Keyring|ssh -s colab-l4")
+
+            p_unset = subprocess.run(
+                [str(wrapper_path), "usage"],
+                capture_output=True,
+                text=True,
+                env=base_env,
+                timeout=5.0,
+                check=True,
+            )
+            self.assertEqual(p_unset.stdout, "keyring.backends.fail.Keyring|usage")
+
+            # Explicit real keyring backend is preserved untouched
+            p_real = subprocess.run(
+                [str(wrapper_path), "usage"],
+                capture_output=True,
+                text=True,
+                env={**base_env, "PYTHON_KEYRING_BACKEND": "keyring.backends.SecretService.Keyring"},
+                timeout=5.0,
+                check=True,
+            )
+            self.assertEqual(p_real.stdout, "keyring.backends.SecretService.Keyring|usage")
+
+            # 4. build_colab_subprocess_env also normalizes null.Keyring -> fail.Keyring when token.json exists
+            env_norm = build_colab_subprocess_env(
+                {"PATH": "/usr/bin", "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"},
+                config_dir=cfg_dir,
+            )
+            self.assertEqual(env_norm["PYTHON_KEYRING_BACKEND"], "keyring.backends.fail.Keyring")
+
+            env_real = build_colab_subprocess_env(
+                {"PATH": "/usr/bin", "PYTHON_KEYRING_BACKEND": "keyring.backends.SecretService.Keyring"},
+                config_dir=cfg_dir,
+            )
+            self.assertEqual(env_real["PYTHON_KEYRING_BACKEND"], "keyring.backends.SecretService.Keyring")
+
+            # 5. ensure_colab_bin_wrapper never overwrites a non-symlink unmanaged custom binary
+            custom_rt = root / "custom-rt"
+            (custom_rt / "bin").mkdir(parents=True, exist_ok=True)
+            custom_bin = custom_rt / "bin" / "colab"
+            custom_bin.write_text("#!/usr/bin/env bash\necho custom-unmanaged\n", encoding="utf-8")
+            os.chmod(custom_bin, 0o755)
+            self.assertFalse(ensure_colab_bin_wrapper(runtime_dir=custom_rt))
+            self.assertIn("custom-unmanaged", custom_bin.read_text(encoding="utf-8"))
+
+            # 6. bin/setup-colab upgrades a pre-existing legacy bare symlink into colab-wrapper-v1
+            from server.colab_setup import DEFAULT_SETUP_SCRIPT
+
+            legacy_rt = root / "legacy-rt"
+            (legacy_rt / "venv" / "bin").mkdir(parents=True, exist_ok=True)
+            (legacy_rt / "bin").mkdir(parents=True, exist_ok=True)
+            legacy_real = legacy_rt / "venv" / "bin" / "colab"
+            legacy_real.write_text(
+                "#!/usr/bin/env bash\n"
+                "if [ \"${1:-}\" = \"version\" ]; then echo '0.8.1'; exit 0; fi\n"
+                "printf '%s' \"${PYTHON_KEYRING_BACKEND:-<unset>}\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(legacy_real, 0o755)
+            legacy_link = legacy_rt / "bin" / "colab"
+            os.symlink(legacy_real, legacy_link)
+            self.assertTrue(legacy_link.is_symlink())
+
+            p_up = subprocess.run(
+                ["bash", str(DEFAULT_SETUP_SCRIPT)],
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": str(fake_home),
+                    "COLAB_RUNTIME_DIR": str(legacy_rt),
+                },
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(p_up.returncode, 0, p_up.stdout + p_up.stderr)
+            self.assertFalse(legacy_link.is_symlink())
+            self.assertIn("colab-wrapper-v1", legacy_link.read_text(encoding="utf-8"))
+            p_check = subprocess.run(
+                [str(legacy_link)],
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": str(fake_home),
+                    "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
+                },
+                timeout=5.0,
+                check=True,
+            )
+            self.assertEqual(p_check.stdout, "keyring.backends.fail.Keyring")
+
 
 if __name__ == "__main__":
     unittest.main()

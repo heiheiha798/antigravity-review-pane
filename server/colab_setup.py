@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -55,10 +56,40 @@ def _is_executable_file(path: Path) -> bool:
         return False
 
 
+COLAB_WRAPPER_MARKER = "colab-wrapper-v1"
+
+
+def unwrap_colab_wrapper_target(colab_path: Path) -> Path:
+    """If colab_path is our managed shell wrapper, return its underlying TARGET_BIN path."""
+    try:
+        resolved = colab_path.resolve()
+        if not resolved.is_file():
+            return resolved
+        head = resolved.read_bytes()[:2048].decode("utf-8", errors="ignore")
+        if COLAB_WRAPPER_MARKER not in head:
+            return resolved
+        for line in head.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("TARGET_BIN="):
+                raw_val = stripped[len("TARGET_BIN=") :].strip()
+                parts = shlex.split(raw_val)
+                if parts:
+                    target = Path(parts[0]).expanduser()
+                    if target.is_file() and target.resolve() != resolved:
+                        return target.resolve()
+                break
+        return resolved
+    except Exception:
+        try:
+            return colab_path.resolve()
+        except Exception:
+            return colab_path
+
+
 def _read_version_from_venv_metadata(colab_path: Path) -> str:
     """Fast stdlib-only check for google_colab_cli dist-info METADATA inside the same venv."""
     try:
-        resolved = colab_path.resolve()
+        resolved = unwrap_colab_wrapper_target(colab_path)
         venv_root = resolved.parent.parent
         lib_dir = venv_root / "lib"
         if not lib_dir.is_dir():

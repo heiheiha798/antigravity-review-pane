@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import threading
 import time
@@ -12,9 +13,11 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from server.colab_setup import (
+    COLAB_WRAPPER_MARKER,
     find_colab_binary,
     get_colab_config_dir,
     get_colab_runtime_dir,
+    unwrap_colab_wrapper_target,
 )
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -102,7 +105,7 @@ def _read_token_file_info(token_path: Path) -> tuple[bool, str]:
 def resolve_colab_python(colab_bin: str | None = None) -> str:
     """Resolve the Python interpreter backing the installed `colab` CLI entrypoint."""
     if colab_bin:
-        cpath = Path(colab_bin).expanduser()
+        cpath = unwrap_colab_wrapper_target(Path(colab_bin).expanduser())
         try:
             with cpath.open("r", encoding="utf-8", errors="ignore") as f:
                 first_line = f.readline().strip()
@@ -134,6 +137,108 @@ def resolve_colab_python(colab_bin: str | None = None) -> str:
     return ""
 
 
+_NULL_KEYRING_BACKENDS = frozenset(
+    {
+        "keyring.backends.null.keyring",
+        "keyring.backends.null",
+        "null.keyring",
+        "null",
+    }
+)
+
+
+def _is_null_keyring_backend(value: str | None) -> bool:
+    return (value or "").strip().lower() in _NULL_KEYRING_BACKENDS
+
+
+def _render_colab_wrapper(target_bin: Path) -> str:
+    quoted = shlex.quote(str(target_bin))
+    if not (quoted.startswith("'") and quoted.endswith("'")):
+        quoted = "'" + str(target_bin).replace("'", "'\\''") + "'"
+    return (
+        "#!/usr/bin/env bash\n"
+        f"# Managed by Antigravity Review Pane ({COLAB_WRAPPER_MARKER})\n"
+        "# Guards ~/.config/colab-cli/token.json against silent deletion by keyring.backends.null.Keyring\n"
+        "# and avoids 30s locked-keyring D-Bus waits when token.json fallback is active.\n"
+        f"TARGET_BIN={quoted}\n"
+        'TOKEN_FILE="${HOME}/.config/colab-cli/token.json"\n'
+        'if [ -f "$TOKEN_FILE" ]; then\n'
+        '  case "${PYTHON_KEYRING_BACKEND:-}" in\n'
+        '    ""|keyring.backends.null.Keyring|keyring.backends.null.keyring|keyring.backends.null|null.Keyring|null.keyring|null)\n'
+        '      export PYTHON_KEYRING_BACKEND="keyring.backends.fail.Keyring"\n'
+        "      ;;\n"
+        "  esac\n"
+        "fi\n"
+        'exec "$TARGET_BIN" "$@"\n'
+    )
+
+
+def ensure_colab_bin_wrapper(runtime_dir: Path | None = None) -> bool:
+    """Upgrade a bare symlink (or older managed wrapper) at <runtime_dir>/bin/colab into our guarded wrapper.
+
+    Returns True if the wrapper is present/upgraded, False if no safe target was found.
+    Never overwrites a non-symlink unmanaged executable file.
+    """
+    rdir = get_colab_runtime_dir(runtime_dir)
+    wrapper_path = rdir / "bin" / "colab"
+    if not wrapper_path.exists() and not wrapper_path.is_symlink():
+        return False
+
+    is_symlink = wrapper_path.is_symlink()
+    is_managed_wrapper = False
+    if not is_symlink and wrapper_path.is_file():
+        try:
+            head = wrapper_path.read_bytes()[:2048].decode("utf-8", errors="ignore")
+            is_managed_wrapper = COLAB_WRAPPER_MARKER in head
+        except OSError:
+            return False
+        if not is_managed_wrapper:
+            return False
+
+    target = unwrap_colab_wrapper_target(wrapper_path)
+    if not target.is_file() or not os.access(str(target), os.X_OK):
+        return False
+    try:
+        if not is_symlink and target.resolve() == wrapper_path.resolve():
+            return False
+    except OSError:
+        return False
+    if str(target) == str(wrapper_path):
+        return False
+
+    desired = _render_colab_wrapper(target)
+    if is_managed_wrapper:
+        try:
+            if wrapper_path.read_text(encoding="utf-8", errors="ignore") == desired:
+                return True
+        except OSError:
+            pass
+
+    wrapper_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = wrapper_path.parent / f".colab.wrapper.{os.getpid()}.tmp"
+    try:
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(desired)
+        except Exception:
+            try:
+                os.unlink(str(tmp_path))
+            except OSError:
+                pass
+            raise
+        os.chmod(str(tmp_path), 0o755)
+        os.replace(str(tmp_path), str(wrapper_path))
+        return True
+    except OSError:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        return False
+
+
 def build_colab_subprocess_env(
     base_env: Mapping[str, str] | None = None,
     *,
@@ -143,12 +248,14 @@ def build_colab_subprocess_env(
     """Build subprocess env for `colab` CLI calls.
 
     When ~/.config/colab-cli/token.json exists (headless Linux fallback where GNOME Keyring
-    is locked), pin PYTHON_KEYRING_BACKEND to keyring.backends.fail.Keyring so colab_cli
-    skips any D-Bus unlock wait and reads token.json directly without deleting it.
+    is locked), pin PYTHON_KEYRING_BACKEND to keyring.backends.fail.Keyring whenever it is
+    unset or set to `null.Keyring` (whose silent no-op `set_password()` causes colab_cli to
+    delete token.json!).
     """
     env = dict(os.environ if base_env is None else base_env)
     env["NO_COLOR"] = "1"
-    if not env.get("PYTHON_KEYRING_BACKEND"):
+    cur_backend = env.get("PYTHON_KEYRING_BACKEND", "")
+    if not cur_backend or _is_null_keyring_backend(cur_backend):
         token_path = get_colab_token_path(config_dir, home_dir=home_dir)
         # Gate on mere existence (not valid JSON) so even a corrupt/partial token.json
         # avoids a 30s D-Bus keyring unlock hang before colab_cli cleans it up.
@@ -327,12 +434,23 @@ try:
     creds = flow.credentials
     token_json = creds.to_json()
 
+    def is_null_or_fail_keyring():
+        try:
+            import keyring
+            from keyring.backends import chainer, fail, null
+            kr = keyring.get_keyring()
+            primary = kr.backends[0] if isinstance(kr, chainer.ChainerBackend) and kr.backends else kr
+            return isinstance(primary, (null.Keyring, fail.Keyring))
+        except Exception:
+            return False
+
     token_path = Path(os.environ.get("COLAB_TOKEN_PATH", colab_auth.LEGACY_TOKEN_PATH)).expanduser()
     storage = ""
     warning = ""
     keyring_locked = is_linux_keyring_locked()
+    keyring_unusable = is_null_or_fail_keyring()
 
-    if not keyring_locked:
+    if not keyring_locked and not keyring_unusable:
         try:
             colab_auth._save_token_to_keyring(token_json)
             storage = "keyring"
@@ -343,8 +461,10 @@ try:
                 warning = f"凭据已写入系统 Keyring，但清理旧文件 {token_path} 失败（{rm_exc}）"
         except Exception as exc:
             warning = f"系统 Keyring 写入失败（{exc}），已自动回退至本地凭据文件"
-    else:
+    elif keyring_locked:
         warning = "系统 Keyring 已锁定（无桌面/SSH 环境常见），已自动保存至本机 0600 凭据文件"
+    else:
+        warning = "当前 Keyring 后端不可持久化，已自动保存至本机 0600 凭据文件"
 
     if not storage:
         save_token_file(token_path, token_json)
@@ -713,6 +833,8 @@ class ColabAuthManager:
         env = dict(os.environ)
         env["NO_COLOR"] = "1"
         env["COLAB_TOKEN_PATH"] = str(get_colab_token_path(self._config_dir, home_dir=self._home_dir))
+        if _is_null_keyring_backend(env.get("PYTHON_KEYRING_BACKEND")):
+            env["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"
         if self._home_dir is not None:
             env["HOME"] = str(self._home_dir)
 
@@ -805,6 +927,11 @@ class ColabAuthManager:
                     storage = str(ev.get("storage") or "")
                     account = str(ev.get("account") or "")
                     warning = str(ev.get("warning") or "")
+                    if storage == "token_file":
+                        try:
+                            ensure_colab_bin_wrapper(self._runtime_dir)
+                        except Exception:
+                            pass
                     usage_summary = self._probe_usage_summary(colab_bin)
                     with self._lock:
                         if self._proc is not proc:

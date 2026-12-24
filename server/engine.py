@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from server.agent_registry import load_adapters, probe_adapter
-from server.colab_auth import COLAB_AUTH_MANAGER
+from server.colab_auth import COLAB_AUTH_MANAGER, ensure_colab_bin_wrapper
 from server.colab_info import (
     COLAB_KEEPALIVE,
     COLAB_POLLER,
@@ -69,10 +69,18 @@ STORE = ReviewStateStore(_DATA_DIR)
 TAILER = TranscriptTailer()
 PR_STATE_TRACKER = PRStateTracker(store=STORE)
 def _on_colab_installed() -> None:
+    try:
+        ensure_colab_bin_wrapper()
+    except Exception:
+        pass
     invalidate_colab_cli_options_cache()
     COLAB_AUTH_MANAGER.invalidate_cache()
 
 
+try:
+    ensure_colab_bin_wrapper()
+except Exception:
+    pass
 COLAB_SETUP_MANAGER.set_on_installed(_on_colab_installed)
 SELF_UPDATE_MANAGER = SelfUpdateManager(ROOT_DIR, STORE.data_dir)
 _LAST_INGESTED_GH_TS: dict[str, str] = {}
