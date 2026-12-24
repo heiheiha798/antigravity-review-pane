@@ -15,6 +15,7 @@ from server.colab_info import (
     COLAB_POLLER,
     get_live_colab_sessions,
     invalidate_colab_cli_options_cache,
+    probe_colab_sessions_telemetry,
     stop_colab_session,
 )
 from server.colab_setup import COLAB_SETUP_MANAGER
@@ -352,6 +353,8 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
                     s.get("gpu_memory_used_mib"),
                     s.get("gpu_utilization"),
                     s.get("active_processes"),
+                    s.get("active_process_summary"),
+                    s.get("telemetry_probed_at"),
                 )
                 for s in ((snap.get("colab_live") or {}).get("active_sessions") or [])
             ],
@@ -850,6 +853,13 @@ def _action_colab_stop(args: dict[str, Any]) -> dict[str, Any]:
     return res
 
 
+def _action_colab_probe_telemetry(args: dict[str, Any]) -> dict[str, Any]:
+    return probe_colab_sessions_telemetry(
+        str(args.get("session_name") or ""),
+        on_change=ENGINE.trigger_refresh,
+    )
+
+
 def _action_colab_keepalive_start(args: dict[str, Any]) -> dict[str, Any]:
     raw_interval = args.get("interval_sec")
     if raw_interval is None or raw_interval == "":
@@ -1022,6 +1032,7 @@ ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | bytes]] = {
     "colab_poll_start": _action_colab_poll_start,
     "colab_poll_stop": _action_colab_poll_stop,
     "colab_stop": _action_colab_stop,
+    "colab_probe_telemetry": _action_colab_probe_telemetry,
     "colab_keepalive_start": _action_colab_keepalive_start,
     "colab_keepalive_stop": _action_colab_keepalive_stop,
     "local_gpu_hold": _action_local_gpu_hold,

@@ -431,6 +431,12 @@ def create_sidecar_server(
                     log_perf("api/colab_keepalive_stop", (time.perf_counter() - t0) * 1000)
                     return
 
+                if parsed.path == "/api/colab/probe":
+                    result = ACTIONS["colab_probe_telemetry"](data)
+                    self._send_json(200, result)
+                    log_perf("api/colab_probe_telemetry", (time.perf_counter() - t0) * 1000)
+                    return
+
                 if parsed.path == "/api/gpu/local/hold":
                     raw_idx = data.get("gpu_index")
                     if raw_idx is None or raw_idx == "":
