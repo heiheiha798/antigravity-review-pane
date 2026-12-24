@@ -17,9 +17,17 @@ from typing import Any
 from unittest import mock
 
 from server.colab_info import (
+    _OWN_COLAB_PIDS,
+    _OWN_COLAB_PIDS_LOCK,
+    _PROBE_PROCS,
+    _PROBE_PROCS_LOCK,
+    ColabKeepaliveManager,
+    ColabPollerManager,
     _get_session_lock,
     _probe_colab_session_lock,
     cancel_fleet_jobs_for_colab_session,
+    probe_colab_sessions_telemetry,
+    _reap_colab_exec_timeout,
     register_fleet_cancel_hook,
     stop_colab_session,
 )
@@ -1772,6 +1780,304 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
             log_resp = mgr.get_job(sub["job_id"])["job"]
             self.assertIn("no-nl-line", log_resp["log_chunk"])
             self.assertNotIn("__RP_EXIT__", log_resp["log_chunk"])
+
+    def test_read_log_chunk_preserves_multibyte_utf8_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {"local-cpu": {"enabled": True, "transport": "local", "gpu_mode": "none"}},
+            )
+            mgr = FleetManager(config_path=cfg, data_dir=root / "data", register_colab_hook=False)
+
+            sample = "abc你好世界├─┤└┘🚀🔥xyz\n"
+            log_path = root / "utf8.log"
+            raw_sample = sample.encode("utf-8")
+            log_path.write_bytes(raw_sample)
+
+            for lim in range(4, 13):
+                offset = 0
+                parts: list[str] = []
+                steps = 0
+                while offset < len(raw_sample):
+                    chunk, next_off, fsize = mgr._read_log_chunk(str(log_path), offset=offset, limit=lim)
+                    self.assertEqual(fsize, len(raw_sample))
+                    self.assertGreater(next_off, offset, f"stalled at offset={offset} limit={lim}")
+                    self.assertNotIn("\ufffd", chunk, f"spurious U+FFFD at limit={lim}, offset={offset}: {chunk!r}")
+                    parts.append(chunk)
+                    offset = next_off
+                    steps += 1
+                    self.assertLessEqual(steps, len(raw_sample) + 1)
+                self.assertEqual("".join(parts), sample)
+
+            # Tiny limits (< 4) still guarantee strictly positive forward progress
+            for lim in (1, 2, 3):
+                offset = 0
+                steps = 0
+                while offset < len(raw_sample):
+                    _chunk, next_off, _fsize = mgr._read_log_chunk(str(log_path), offset=offset, limit=lim)
+                    self.assertGreater(next_off, offset, f"stalled at tiny limit={lim} offset={offset}")
+                    offset = next_off
+                    steps += 1
+                    self.assertLessEqual(steps, len(raw_sample) + 1)
+
+            # Genuinely invalid UTF-8 bytes & truncated bytes at EOF emit U+FFFD and advance cleanly
+            invalid_cases = [
+                b"ok\xff\x80\xfe\xe0\x80done",
+                b"prefix\xe4\xbd",
+                b"a\xf0\x9f\x98 b",
+                b"\xe4\xbd\x20tail",
+            ]
+            for idx, payload in enumerate(invalid_cases):
+                bad_log = root / f"bad_{idx}.log"
+                bad_log.write_bytes(payload)
+                for lim in (4, 5, 6, len(payload)):
+                    offset = 0
+                    chunks: list[str] = []
+                    steps = 0
+                    while offset < len(payload):
+                        chunk, next_off, _fsize = mgr._read_log_chunk(str(bad_log), offset=offset, limit=lim)
+                        self.assertGreater(next_off, offset, f"stalled on invalid payload {idx} limit={lim}")
+                        chunks.append(chunk)
+                        offset = next_off
+                        steps += 1
+                        self.assertLessEqual(steps, len(payload) + 1)
+                    self.assertIn("\ufffd", "".join(chunks))
+
+    def test_exec_local_releases_gpu_lease_before_terminal_status(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "local-gpu": {
+                        "enabled": True,
+                        "transport": "local",
+                        "gpu_mode": "held",
+                        "gpu_index": 0,
+                        "max_concurrent_cpu": 2,
+                    }
+                },
+            )
+            fake_gpu = _FakeGPUManager()
+            observed_in_release: list[tuple[str, str]] = []
+            orig_release = fake_gpu.release_lease
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                gpu_manager=fake_gpu,
+                register_colab_hook=False,
+            )
+
+            def _checked_release(lease_id: str, on_change: Any = None) -> dict[str, Any]:
+                with mgr._lock:
+                    for jid, rec in mgr._jobs.items():
+                        if rec.lease_id == lease_id:
+                            observed_in_release.append((jid, rec.status))
+                time.sleep(0.05)  # widen window so polling callers would catch any premature terminal status
+                return orig_release(lease_id, on_change=on_change)
+
+            fake_gpu.release_lease = _checked_release  # type: ignore[method-assign]
+
+            for exit_code, expected_status in ((0, "succeeded"), (3, "failed")):
+                sub = mgr.submit_exec(
+                    node="local-gpu",
+                    needs_gpu=True,
+                    cmd=[sys.executable, "-c", f"import sys; sys.exit({exit_code})"],
+                    label=f"order-{exit_code}",
+                )
+                jid = sub["job_id"]
+                seen_terminal_with_lease_held = False
+                deadline = time.monotonic() + 10.0
+                final_job: dict[str, Any] = {}
+                while time.monotonic() < deadline:
+                    final_job = mgr.get_job(jid)["job"]
+                    if final_job["status"] in TERMINAL_STATUSES:
+                        with fake_gpu.lock:
+                            if fake_gpu.active_leases:
+                                seen_terminal_with_lease_held = True
+                        break
+                    time.sleep(0.005)
+                self.assertEqual(final_job["status"], expected_status, final_job)
+                self.assertFalse(
+                    seen_terminal_with_lease_held,
+                    f"lease still active when caller observed terminal status for {jid}",
+                )
+
+            self.assertEqual(len(observed_in_release), 2)
+            for jid, status_during_release in observed_in_release:
+                self.assertNotIn(
+                    status_during_release,
+                    TERMINAL_STATUSES,
+                    f"job {jid} reached terminal status {status_during_release!r} before release_lease()",
+                )
+
+    def test_colab_exec_probes_and_keepalive_reap_process_group_on_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "colab-cfg"
+            cfg_dir.mkdir()
+            lock_dir = root / "gpu-locks"
+            lock_dir.mkdir()
+            sess_name = "probe-hang-l4"
+            (cfg_dir / "sessions.json").write_text(
+                json.dumps(
+                    {
+                        sess_name: {
+                            "name": sess_name,
+                            "accelerator": "L4",
+                            "status": "active",
+                            "running": None,
+                            "last_execution": None,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            real_popen = subprocess.Popen
+
+            def _make_fake_colab(pids_file: Path) -> Path:
+                script = root / f"fake_colab_{pids_file.stem}.py"
+                script.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, os, pathlib, signal, subprocess, sys, time\n"
+                    "args = sys.argv[1:]\n"
+                    "if 'new' in args or 'usage' in args:\n"
+                    "    print('ok')\n"
+                    "    sys.exit(0)\n"
+                    "if 'exec' not in args:\n"
+                    "    sys.exit(0)\n"
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    "gc = subprocess.Popen(\n"
+                    "    [sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],\n"
+                    "    stdin=subprocess.DEVNULL,\n"
+                    ")\n"
+                    f"pathlib.Path({str(pids_file)!r}).write_text(json.dumps({{'pid': os.getpid(), 'sid': os.getsid(0), 'grandchild': gc.pid}}))\n"
+                    "time.sleep(60)\n",
+                    encoding="utf-8",
+                )
+                script.chmod(0o755)
+                return script
+
+            class _ShortTimeoutPopen:
+                def __init__(self, args: list[str], **kwargs: Any) -> None:
+                    self._is_exec = isinstance(args, list) and "exec" in args
+                    if self._is_exec:
+                        observed_kwargs.append(dict(kwargs))
+                    self._proc = real_popen(args, **kwargs)
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._proc, name)
+
+                def communicate(self, input: Any = None, timeout: float | None = None) -> Any:
+                    if self._is_exec and timeout is not None:
+                        wait_deadline = time.monotonic() + 3.0
+                        while active_pids_file is not None and not active_pids_file.exists():
+                            if time.monotonic() >= wait_deadline:
+                                break
+                            time.sleep(0.02)
+                        eff_timeout = min(timeout, 0.25)
+                    else:
+                        eff_timeout = timeout
+                    return self._proc.communicate(input=input, timeout=eff_timeout)
+
+            def _assert_spawn_hardening(label: str) -> None:
+                self.assertTrue(observed_kwargs, f"{label}: expected colab exec Popen call")
+                kw = observed_kwargs[-1]
+                self.assertIs(kw.get("start_new_session"), True, f"{label}: missing start_new_session=True")
+                if sys.platform.startswith("linux"):
+                    self.assertTrue(callable(kw.get("preexec_fn")), f"{label}: missing PR_SET_PDEATHSIG preexec_fn")
+
+            def _verify_reaped(pids_file: Path, label: str) -> None:
+                info = self._wait_read_json(pids_file, timeout_sec=3.0)
+                self.assertEqual(info["pid"], info["sid"], f"{label}: colab exec must run in own session")
+                self._wait_pids_dead([info["pid"], info["grandchild"]], timeout_sec=4.0)
+                with _OWN_COLAB_PIDS_LOCK:
+                    self.assertNotIn(info["pid"], _OWN_COLAB_PIDS, f"{label}: leaked own colab PID")
+                lk = _get_session_lock(sess_name)
+                self.assertTrue(lk.acquire(blocking=False), f"{label}: session lock leaked after timeout")
+                lk.release()
+
+            # 1) probe_colab_sessions_telemetry
+            pids1 = root / "pids_telemetry.json"
+            active_pids_file: Path | None = pids1
+            colab1 = _make_fake_colab(pids1)
+            observed_kwargs: list[dict[str, Any]] = []
+            try:
+                with (
+                    mock.patch("server.colab_info.resolve_colab_bin", return_value=str(colab1)),
+                    mock.patch("server.colab_info.subprocess.Popen", side_effect=_ShortTimeoutPopen),
+                ):
+                    res = probe_colab_sessions_telemetry(sess_name, config_dir=cfg_dir, lock_dir=lock_dir)
+                self.assertIn(sess_name, res["errors"])
+                self.assertIn("超时", res["errors"][sess_name])
+                _assert_spawn_hardening("telemetry")
+                with _PROBE_PROCS_LOCK:
+                    self.assertNotIn(sess_name, _PROBE_PROCS)
+                _verify_reaped(pids1, "telemetry")
+            finally:
+                self._force_kill_recorded(pids1)
+
+            # 2) ColabPollerManager post-assign `colab exec` nvidia-smi probe
+            pids2 = root / "pids_poller.json"
+            active_pids_file = pids2
+            colab2 = _make_fake_colab(pids2)
+            observed_kwargs.clear()
+            poller = ColabPollerManager()
+            stop_ev = threading.Event()
+            poller._stop_event = stop_ev
+            try:
+                with (
+                    mock.patch("server.colab_info.subprocess.Popen", side_effect=_ShortTimeoutPopen),
+                    mock.patch("server.colab_info.build_colab_subprocess_env", return_value=dict(os.environ)),
+                ):
+                    poller._run_loop(stop_ev, str(colab2), "L4", sess_name, False, 60.0, None)
+                _assert_spawn_hardening("poller")
+                self.assertIsNone(poller._probe_proc)
+                _verify_reaped(pids2, "poller")
+            finally:
+                stop_ev.set()
+                self._force_kill_recorded(pids2)
+
+            # 3) ColabKeepaliveManager.tick_once
+            pids3 = root / "pids_keepalive.json"
+            active_pids_file = pids3
+            colab3 = _make_fake_colab(pids3)
+            observed_kwargs.clear()
+            ka = ColabKeepaliveManager(config_dir=cfg_dir, lock_dir=lock_dir, tick_sec=0.05)
+            try:
+                with (
+                    mock.patch("server.colab_info.resolve_colab_bin", return_value=str(colab3)),
+                    mock.patch("server.colab_info.subprocess.Popen", side_effect=_ShortTimeoutPopen),
+                ):
+                    state = ka.tick_once(now=1_750_000_000.0)
+                self.assertEqual(state["sessions"][sess_name]["last_status"], "error")
+                _assert_spawn_hardening("keepalive")
+                self.assertIsNone(ka._ping_proc)
+                _verify_reaped(pids3, "keepalive")
+            finally:
+                self._force_kill_recorded(pids3)
+
+            # 4) Verify _reap_colab_exec_timeout closes all pipes & waits on normal return, TimeoutExpired, and OSError
+            for outcome in ("ok", "timeout", "oserror"):
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 0  # exercise mock-safe kill fallback without touching real PGIDs
+                fake_proc.poll.return_value = None
+                fake_proc.stdin = mock.MagicMock()
+                fake_proc.stdout = mock.MagicMock()
+                fake_proc.stderr = mock.MagicMock()
+                if outcome == "ok":
+                    fake_proc.communicate.return_value = ("", "")
+                elif outcome == "timeout":
+                    fake_proc.communicate.side_effect = subprocess.TimeoutExpired(cmd="colab", timeout=1.0)
+                else:
+                    fake_proc.communicate.side_effect = OSError("broken pipe")
+                _reap_colab_exec_timeout(fake_proc, timeout_sec=0.2)
+                fake_proc.stdin.close.assert_called_once()
+                fake_proc.stdout.close.assert_called_once()
+                fake_proc.stderr.close.assert_called_once()
+                fake_proc.wait.assert_called_once_with(timeout=0.2)
 
 
 if __name__ == "__main__":
