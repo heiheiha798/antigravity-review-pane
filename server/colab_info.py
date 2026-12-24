@@ -134,6 +134,30 @@ _OWN_COLAB_PIDS_LOCK = threading.Lock()
 _OWN_COLAB_PIDS: set[int] = set()
 _LOCAL_COLAB_PROC_LOCK = threading.Lock()
 _LOCAL_COLAB_PROC_CACHE: tuple[float, dict[str, dict[str, Any]]] | None = None
+_FLEET_CANCEL_HOOK_LOCK = threading.Lock()
+_FLEET_CANCEL_HOOK: Callable[[str], None] | None = None
+
+
+def register_fleet_cancel_hook(hook: Callable[[str], None] | None) -> None:
+    """Register FleetManager cancellation hook invoked by `stop_colab_session()`."""
+    global _FLEET_CANCEL_HOOK
+    with _FLEET_CANCEL_HOOK_LOCK:
+        _FLEET_CANCEL_HOOK = hook
+
+
+def cancel_fleet_jobs_for_colab_session(session_name: str) -> None:
+    """Best-effort cancel of active Fleet jobs targeting `session_name`."""
+    target = (session_name or "").strip()
+    if not target:
+        return
+    with _FLEET_CANCEL_HOOK_LOCK:
+        hook = _FLEET_CANCEL_HOOK
+    if hook is None:
+        return
+    try:
+        hook(target)
+    except Exception:
+        pass
 
 
 def _cancel_telemetry_probe_for_session(session_name: str) -> None:
@@ -1263,6 +1287,7 @@ def stop_colab_session(session_name: str, *, config_dir: Path | None = None) -> 
         COLAB_POLLER.cancel_probe_for_session(name)
         COLAB_KEEPALIVE.cancel_ping_for_session(name)
         _cancel_telemetry_probe_for_session(name)
+        cancel_fleet_jobs_for_colab_session(name)
         clear_colab_telemetry(name)
 
         env = build_colab_subprocess_env(config_dir=config_dir)

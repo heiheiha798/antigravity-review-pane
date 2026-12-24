@@ -1,0 +1,2392 @@
+from __future__ import annotations
+
+import base64
+import collections
+import dataclasses
+import errno
+import fcntl
+import hashlib
+import io
+import json
+import math
+import os
+import shlex
+import subprocess
+import tarfile
+import threading
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from server.colab_auth import build_colab_subprocess_env
+from server.colab_info import (
+    _get_session_lock,
+    _is_session_stopping,
+    _probe_flock_lock,
+    _register_own_colab_pid,
+    _safe_lock_name,
+    _session_stopped_at,
+    _unregister_own_colab_pid,
+    default_gpu_lock_dir,
+    register_fleet_cancel_hook,
+    resolve_colab_bin,
+)
+from server.fleet_ssh import (
+    build_remote_pgid_launcher,
+    build_ssh_base_argv,
+    check_ssh_master,
+    close_ssh_master,
+    parse_pgid_marker,
+    reap_remote_pgid,
+    safe_job_id,
+    sync_worktree_ssh,
+    warm_ssh_master,
+)
+from server.local_gpu import (
+    LOCAL_GPU_MANAGER,
+    LocalGPUManager,
+    _make_linux_pdeathsig_preexec,
+    _pid_is_alive_non_zombie,
+    _terminate_process_group,
+)
+from server.state import ReviewStateStore
+
+
+VALID_POOLS = ("cpu_build", "gpu_exec")
+VALID_TRANSPORTS = ("local", "ssh", "colab")
+TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "timeout", "aborted"})
+ACTIVE_STATUSES = frozenset({"queued", "running", "orphaned_reaping"})
+MAX_WAIT_SEC = 30.0
+DEFAULT_LOG_LIMIT = 65_536
+MAX_LOG_LIMIT = 1_048_576
+DEFAULT_TIMEOUT_SEC = 900.0
+DEFAULT_SSH_STATUS_TTL_SEC = 15.0
+DEFAULT_WATCHDOG_INTERVAL_SEC = 1.0
+DEFAULT_SYNC_TIMEOUT_SEC = 120.0
+DEFAULT_COLAB_CHUNK_BYTES = 48_000
+_COLAB_EXIT_MARKER = "__RP_EXIT__="
+_DEFAULT_SYNC_EXCLUDES = (
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    "node_modules",
+    "build",
+    "*.pyc",
+)
+
+
+class FleetValidationError(ValueError):
+    """Raised on invalid /fleet/* request payloads or safety violations."""
+
+    def __init__(self, message: str, *, status_code: int = 400, reason: str = "invalid_request") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.reason = reason
+
+
+@dataclasses.dataclass
+class FleetNodeConfig:
+    node_id: str
+    enabled: bool = True
+    transport: str = "local"
+    ssh_target: str = ""
+    colab_session: str = ""
+    repo_root: str = ""
+    worktree_root: str = ""
+    python_bin: str = ""
+    cuda_home: str = ""
+    cuda_arch: str = ""
+    gpu_index: int | None = None
+    numa_node: int | None = None
+    compile_cpu_count: int | None = None
+    cpu_build_limit: int = 2
+    gpu_mode: str = "held"
+    gpu_lease_cmd: list[str] = dataclasses.field(default_factory=list)
+    env: dict[str, str] = dataclasses.field(default_factory=dict)
+    forbid_flags: list[str] = dataclasses.field(default_factory=list)
+    forbid_gpus: list[int] = dataclasses.field(default_factory=list)
+    notes: str = ""
+
+
+def resolve_fleet_config_path(explicit: Path | str | None = None) -> Path | None:
+    """Discover fleet hosts config in the approved lookup order.
+
+    1. explicit argument (if provided)
+    2. $REVIEW_PANE_FLEET_CONFIG
+    3. $BRIDGEMOE_CROSS_HW_CONFIG
+    4. ~/.config/bridgemoe/cross_hw_hosts.json
+    5. ~/.config/review-pane/fleet_hosts.json
+    """
+    candidates: list[Path] = []
+    if explicit is not None and str(explicit).strip():
+        candidates.append(Path(explicit).expanduser())
+    for env_key in ("REVIEW_PANE_FLEET_CONFIG", "BRIDGEMOE_CROSS_HW_CONFIG"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            candidates.append(Path(raw).expanduser())
+    home = Path.home()
+    candidates.append(home / ".config" / "bridgemoe" / "cross_hw_hosts.json")
+    candidates.append(home / ".config" / "review-pane" / "fleet_hosts.json")
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _parse_int_opt(raw: Any) -> int | None:
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_node_config(node_id: str, raw: dict[str, Any]) -> FleetNodeConfig | None:
+    if not isinstance(raw, dict):
+        return None
+    transport = str(raw.get("transport") or "local").strip().lower()
+    if transport not in VALID_TRANSPORTS:
+        return None
+    enabled = bool(raw.get("enabled", True))
+    lease_raw = raw.get("gpu_lease_cmd")
+    gpu_lease_cmd = (
+        [str(x) for x in lease_raw if x is not None]
+        if isinstance(lease_raw, list)
+        else []
+    )
+    raw_gpu_mode = str(raw.get("gpu_mode") or "").strip().lower()
+    if raw_gpu_mode in ("held", "dedicated"):
+        gpu_mode = raw_gpu_mode
+    else:
+        gpu_mode = "held" if gpu_lease_cmd else "dedicated"
+
+    raw_limit = _parse_int_opt(raw.get("cpu_build_limit"))
+    if raw_limit is not None and raw_limit >= 1:
+        cpu_build_limit = raw_limit
+    elif transport == "colab":
+        cpu_build_limit = 1
+    else:
+        cpu_build_limit = 2
+
+    raw_env = raw.get("env")
+    env_map: dict[str, str] = {}
+    if isinstance(raw_env, dict):
+        for k, v in raw_env.items():
+            ks = str(k).strip()
+            if ks and v is not None:
+                env_map[ks] = str(v)
+
+    forbid_flags_raw = raw.get("forbid_flags")
+    forbid_flags = (
+        [str(x).strip() for x in forbid_flags_raw if str(x).strip()]
+        if isinstance(forbid_flags_raw, list)
+        else []
+    )
+    forbid_gpus_raw = raw.get("forbid_gpus")
+    forbid_gpus: list[int] = []
+    if isinstance(forbid_gpus_raw, list):
+        for x in forbid_gpus_raw:
+            iv = _parse_int_opt(x)
+            if iv is not None and iv >= 0:
+                forbid_gpus.append(iv)
+
+    return FleetNodeConfig(
+        node_id=str(node_id).strip(),
+        enabled=enabled,
+        transport=transport,
+        ssh_target=str(raw.get("ssh_target") or "").strip(),
+        colab_session=str(raw.get("colab_session") or node_id).strip(),
+        repo_root=str(raw.get("repo_root") or "").strip(),
+        worktree_root=str(raw.get("worktree_root") or "").strip(),
+        python_bin=str(raw.get("python_bin") or "").strip(),
+        cuda_home=str(raw.get("cuda_home") or "").strip(),
+        cuda_arch=str(raw.get("cuda_arch") or "").strip(),
+        gpu_index=_parse_int_opt(raw.get("gpu_index")),
+        numa_node=_parse_int_opt(raw.get("numa_node")),
+        compile_cpu_count=_parse_int_opt(raw.get("compile_cpu_count")),
+        cpu_build_limit=cpu_build_limit,
+        gpu_mode=gpu_mode,
+        gpu_lease_cmd=gpu_lease_cmd,
+        env=env_map,
+        forbid_flags=forbid_flags,
+        forbid_gpus=forbid_gpus,
+        notes=str(raw.get("notes") or "").strip(),
+    )
+
+
+def load_fleet_config(explicit: Path | str | None = None) -> tuple[str, dict[str, FleetNodeConfig]]:
+    """Load fleet node registry. Returns ('', {}) gracefully when absent."""
+    cfg_path = resolve_fleet_config_path(explicit)
+    if cfg_path is None:
+        return "", {}
+    try:
+        payload = json.loads(cfg_path.read_text(encoding="utf-8", errors="ignore") or "{}")
+    except Exception:
+        return str(cfg_path), {}
+    if not isinstance(payload, dict):
+        return str(cfg_path), {}
+    hosts_raw = payload.get("hosts")
+    if hosts_raw is None:
+        hosts_raw = payload.get("nodes")
+    if not isinstance(hosts_raw, dict):
+        return str(cfg_path), {}
+    nodes: dict[str, FleetNodeConfig] = {}
+    for nid, entry in hosts_raw.items():
+        clean_id = str(nid).strip()
+        if not clean_id:
+            continue
+        parsed = _parse_node_config(clean_id, entry)
+        if parsed is not None:
+            nodes[clean_id] = parsed
+    return str(cfg_path), nodes
+
+
+def _expand_template(template: str, ctx: dict[str, str]) -> str:
+    out = template
+    for key, val in ctx.items():
+        token = "{" + key + "}"
+        if token in out:
+            out = out.replace(token, val)
+    return out
+
+
+def _check_forbidden_flags(tokens: list[str], forbid_flags: list[str]) -> str | None:
+    if not forbid_flags:
+        return None
+    for tok in tokens:
+        for flag in forbid_flags:
+            if tok == flag or tok.startswith(flag + "="):
+                return flag
+    return None
+
+
+def _extract_gpu_indices_from_cmd(cmd: list[str]) -> list[int]:
+    found: list[int] = []
+    i = 0
+    while i < len(cmd):
+        tok = cmd[i]
+        if tok == "--gpu" and i + 1 < len(cmd):
+            iv = _parse_int_opt(cmd[i + 1])
+            if iv is not None:
+                found.append(iv)
+            i += 2
+            continue
+        if tok.startswith("--gpu="):
+            iv = _parse_int_opt(tok.split("=", 1)[1])
+            if iv is not None:
+                found.append(iv)
+        elif tok.startswith("CUDA_VISIBLE_DEVICES="):
+            raw_val = tok.split("=", 1)[1]
+            for part in raw_val.split(","):
+                p = part.strip()
+                if p.isdigit():
+                    found.append(int(p))
+        i += 1
+    return found
+
+
+def _extract_gpu_indices_from_env(env: dict[str, str]) -> list[int]:
+    raw = str(env.get("CUDA_VISIBLE_DEVICES") or "").strip()
+    if not raw:
+        return []
+    out: list[int] = []
+    for part in raw.split(","):
+        p = part.strip()
+        if p.isdigit():
+            out.append(int(p))
+    return out
+
+
+def _build_colab_exec_python(
+    cmd: list[str],
+    *,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
+    payload = json.dumps(
+        {
+            "cmd": [str(x) for x in cmd],
+            "cwd": cwd or None,
+            "env": dict(env or {}),
+        },
+        ensure_ascii=False,
+    )
+    return (
+        "import json, os, subprocess, sys\n"
+        f"_cfg = json.loads({payload!r})\n"
+        "_env = dict(os.environ)\n"
+        "_env.update(_cfg.get('env') or {})\n"
+        "_cwd = _cfg.get('cwd') or None\n"
+        "try:\n"
+        "    _p = subprocess.Popen(_cfg['cmd'], cwd=_cwd, env=_env, "
+        "stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)\n"
+        "    for _line in _p.stdout:\n"
+        "        sys.stdout.write(_line)\n"
+        "        sys.stdout.flush()\n"
+        "    _rc = int(_p.wait())\n"
+        "except Exception as _exc:\n"
+        "    sys.stderr.write(f'fleet colab exec error: {_exc}\\n')\n"
+        "    sys.stderr.flush()\n"
+        "    _rc = 127\n"
+        f"print('{_COLAB_EXIT_MARKER}' + str(_rc), flush=True)\n"
+    )
+
+
+def _archive_worktree_bytes(
+    local_worktree: str,
+    *,
+    excludes: tuple[str, ...] = _DEFAULT_SYNC_EXCLUDES,
+) -> tuple[bytes, str]:
+    wt = Path(local_worktree).expanduser().resolve()
+    if not wt.is_dir():
+        raise ValueError(f"local worktree does not exist: {local_worktree}")
+
+    def _should_exclude(rel_posix: str) -> bool:
+        parts = rel_posix.split("/")
+        for pat in excludes:
+            if pat.startswith("*."):
+                suffix = pat[1:]
+                if parts[-1].endswith(suffix):
+                    return True
+            elif pat in parts:
+                return True
+        return False
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for root, dirs, files in os.walk(wt):
+            rel_root = Path(root).relative_to(wt).as_posix()
+            dirs[:] = sorted(
+                d for d in dirs if not _should_exclude(f"{rel_root}/{d}" if rel_root != "." else d)
+            )
+            for fname in sorted(files):
+                rel = f"{rel_root}/{fname}" if rel_root != "." else fname
+                if _should_exclude(rel):
+                    continue
+                full = Path(root) / fname
+                try:
+                    tf.add(str(full), arcname=rel, recursive=False)
+                except OSError:
+                    continue
+    data = buf.getvalue()
+    sha256 = hashlib.sha256(data).hexdigest()
+    return data, sha256
+
+
+@dataclasses.dataclass
+class _FleetJobRecord:
+    id: str
+    node: str
+    pool: str
+    status: str
+    label: str
+    cmd: list[str]
+    cwd: str
+    env: dict[str, str]
+    worktree: str
+    conversation_id: str
+    gpu_index: int | None
+    owner_pid: int | None
+    timeout_sec: float
+    colab_session: str
+    log_path: str
+    created_at: float
+    created_mono: float = dataclasses.field(default_factory=time.monotonic)
+    started_at: float | None = None
+    finished_at: float | None = None
+    exit_code: int | None = None
+    local_pid: int | None = None
+    remote_pgid: int | None = None
+    lease_id: str = ""
+    error: str = ""
+    cancel_event: threading.Event = dataclasses.field(default_factory=threading.Event)
+    updated_cond: threading.Condition = dataclasses.field(default_factory=threading.Condition)
+    log_write_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    proc: subprocess.Popen[Any] | None = None
+    cancel_reason: str = ""
+    reaped: bool = False
+
+    def to_summary_dict(self, *, now: float | None = None, queue_pos: int = 0) -> dict[str, Any]:
+        ts = time.time() if now is None else now
+        ref_start = self.started_at if self.started_at is not None else self.created_at
+        if self.finished_at is not None:
+            elapsed = max(0.0, self.finished_at - ref_start)
+        else:
+            elapsed = max(0.0, ts - ref_start)
+        return {
+            "id": self.id,
+            "node": self.node,
+            "pool": self.pool,
+            "status": self.status,
+            "label": self.label,
+            "queue_pos": queue_pos,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "elapsed_sec": round(elapsed, 2),
+            "exit_code": self.exit_code,
+            "gpu_index": self.gpu_index,
+            "owner_pid": self.owner_pid,
+            "local_pid": self.local_pid,
+            "remote_pgid": self.remote_pgid,
+            "lease_id": self.lease_id or None,
+            "colab_session": self.colab_session or None,
+            "worktree": self.worktree,
+            "conversation_id": self.conversation_id,
+            "error": self.error,
+        }
+
+
+class _NodeRuntime:
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.cpu_running: list[str] = []
+        self.cpu_queue: collections.deque[str] = collections.deque()
+        self.gpu_running_by_idx: dict[int, str] = {}
+        self.gpu_queue: collections.deque[str] = collections.deque()
+
+
+class _ColabFlockGuard:
+    """Cross-process fcntl.flock + .meta.json lease under default_gpu_lock_dir()."""
+
+    def __init__(self, lock_dir: Path, session_name: str, meta: dict[str, Any]) -> None:
+        self.lock_dir = lock_dir
+        self.session_name = session_name
+        self.meta = dict(meta)
+        safe = _safe_lock_name(session_name)
+        self.lock_path = lock_dir / f"{safe}.lock"
+        self.meta_path = lock_dir / f"{safe}.meta.json"
+        self._fd: int | None = None
+
+    def acquire_wait(
+        self,
+        *,
+        cancel_event: threading.Event,
+        deadline: float | None = None,
+        poll_sec: float = 0.1,
+    ) -> bool:
+        self.lock_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            while not cancel_event.is_set():
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                        raise
+                    if deadline is not None and time.monotonic() >= deadline:
+                        os.close(fd)
+                        return False
+                    cancel_event.wait(timeout=poll_sec)
+                    continue
+                self._fd = fd
+                self._write_meta()
+                return True
+            os.close(fd)
+            return False
+        except Exception:
+            if self._fd is None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+
+    def _write_meta(self) -> None:
+        now = time.time()
+        payload = {
+            **self.meta,
+            "backend": self.session_name,
+            "session": self.session_name,
+            "pid": os.getpid(),
+            "started_at": now,
+            "started_at_iso": datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"),
+        }
+        tmp = self.meta_path.with_name(f".{self.meta_path.name}.{os.getpid()}.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        os.replace(str(tmp), str(self.meta_path))
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        try:
+            self.meta_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+        self._fd = None
+
+
+class FleetManager:
+    """Zero-dependency Multi-Node Fleet Daemon inside review-pane's threaded sidecar."""
+
+    def __init__(
+        self,
+        *,
+        config_path: Path | str | None = None,
+        store: ReviewStateStore | None = None,
+        gpu_manager: LocalGPUManager | None = None,
+        data_dir: Path | str | None = None,
+        colab_lock_dir: Path | str | None = None,
+        ssh_control_dir: Path | str | None = None,
+        watchdog_interval_sec: float = DEFAULT_WATCHDOG_INTERVAL_SEC,
+        ssh_status_ttl_sec: float = DEFAULT_SSH_STATUS_TTL_SEC,
+        reap_grace_sec: float = 2.0,
+        remote_reaper: Callable[..., dict[str, Any]] | None = None,
+        ssh_master_checker: Callable[..., str] | None = None,
+        ssh_master_warmer: Callable[..., bool] | None = None,
+        ssh_syncer: Callable[..., dict[str, Any]] | None = None,
+        colab_bin_resolver: Callable[[], str | None] | None = None,
+        colab_env_builder: Callable[..., dict[str, str]] | None = None,
+        on_change: Callable[[], None] | None = None,
+        register_colab_hook: bool = True,
+    ) -> None:
+        self._explicit_config_path = config_path
+        self._store = store
+        self._gpu_manager = gpu_manager
+        self._explicit_data_dir = Path(data_dir).expanduser() if data_dir is not None else None
+        self._colab_lock_dir = Path(colab_lock_dir).expanduser() if colab_lock_dir is not None else None
+        self._ssh_control_dir = Path(ssh_control_dir).expanduser() if ssh_control_dir is not None else None
+        self._watchdog_interval_sec = max(0.05, float(watchdog_interval_sec))
+        self._ssh_status_ttl_sec = max(1.0, float(ssh_status_ttl_sec))
+        self._reap_grace_sec = max(0.1, float(reap_grace_sec))
+        self._remote_reaper = remote_reaper or reap_remote_pgid
+        self._ssh_master_checker = ssh_master_checker or check_ssh_master
+        self._ssh_master_warmer = ssh_master_warmer or warm_ssh_master
+        self._ssh_syncer = ssh_syncer or sync_worktree_ssh
+        self._colab_bin_resolver = colab_bin_resolver or resolve_colab_bin
+        self._colab_env_builder = colab_env_builder or build_colab_subprocess_env
+        self._on_change = on_change
+        self._register_colab_hook = register_colab_hook
+
+        self._lock = threading.Lock()
+        self._config_path = ""
+        self._nodes: dict[str, FleetNodeConfig] = {}
+        self._node_runtimes: dict[str, _NodeRuntime] = {}
+        self._jobs: dict[str, _FleetJobRecord] = {}
+        self._colab_kernel_locks: dict[str, threading.Lock] = {}
+        self._colab_procs: dict[str, dict[str, subprocess.Popen[Any]]] = {}
+        self._ssh_status_cache: dict[str, tuple[float, str]] = {}
+        self._ssh_probe_inflight: set[str] = set()
+        self._seq = 0
+        self._started = False
+        self._stop_event = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+
+        self.reload_config()
+
+    def _effective_gpu_manager(self) -> LocalGPUManager:
+        return self._gpu_manager if self._gpu_manager is not None else LOCAL_GPU_MANAGER
+
+    def _effective_colab_lock_dir(self) -> Path:
+        return default_gpu_lock_dir(self._colab_lock_dir)
+
+    def _log_dir(self) -> Path:
+        if self._explicit_data_dir is not None:
+            d = self._explicit_data_dir / "fleet_logs"
+        elif self._store is not None:
+            d = self._store.data_dir / "fleet_logs"
+        else:
+            env_dir = os.environ.get(
+                "REVIEW_PANE_DATA_DIR",
+                str(Path.home() / ".gemini" / "antigravity" / "plugin_data" / "review-pane"),
+            )
+            d = Path(env_dir).expanduser() / "fleet_logs"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def set_on_state_change(self, cb: Callable[[], None] | None) -> None:
+        self._on_change = cb
+
+    def attach_store(self, store: ReviewStateStore | None) -> None:
+        self._store = store
+
+    def _notify_change(self) -> None:
+        cb = self._on_change
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception:
+            pass
+
+    def reload_config(self) -> tuple[str, dict[str, FleetNodeConfig]]:
+        cfg_path, nodes = load_fleet_config(self._explicit_config_path)
+        with self._lock:
+            self._config_path = cfg_path
+            self._nodes = nodes
+            for nid in nodes:
+                self._node_runtimes.setdefault(nid, _NodeRuntime())
+        return cfg_path, dict(nodes)
+
+    def _get_node_runtime(self, node_id: str) -> _NodeRuntime:
+        with self._lock:
+            rt = self._node_runtimes.get(node_id)
+            if rt is None:
+                rt = _NodeRuntime()
+                self._node_runtimes[node_id] = rt
+            return rt
+
+    def _get_colab_kernel_lock(self, session_name: str) -> threading.Lock:
+        with self._lock:
+            lk = self._colab_kernel_locks.get(session_name)
+            if lk is None:
+                lk = threading.Lock()
+                self._colab_kernel_locks[session_name] = lk
+            return lk
+
+    def start(
+        self,
+        *,
+        store: ReviewStateStore | None = None,
+        on_change: Callable[[], None] | None = None,
+    ) -> None:
+        if store is not None:
+            self._store = store
+        if on_change is not None:
+            self._on_change = on_change
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+            self._stop_event.clear()
+
+        if self._register_colab_hook:
+            register_fleet_cancel_hook(self.cancel_jobs_for_colab_session)
+
+        self._recover_orphaned_jobs()
+        t = threading.Thread(target=self._watchdog_loop, name="fleet-watchdog", daemon=True)
+        self._watchdog_thread = t
+        t.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            if not self._started:
+                return
+            self._started = False
+            self._stop_event.set()
+            active_ids = [
+                jid for jid, rec in self._jobs.items() if rec.status in ACTIVE_STATUSES
+            ]
+            t = self._watchdog_thread
+            self._watchdog_thread = None
+
+        if self._register_colab_hook:
+            register_fleet_cancel_hook(None)
+
+        for jid in active_ids:
+            self.cancel_job(jid, reason="daemon shutdown")
+        if t is not None:
+            t.join(timeout=2.0)
+
+    def _persist_job(self, job: _FleetJobRecord) -> None:
+        if self._store is None:
+            return
+        self._store.upsert_fleet_job(
+            {
+                "id": job.id,
+                "node": job.node,
+                "pool": job.pool,
+                "status": job.status,
+                "label": job.label,
+                "cmd": job.cmd,
+                "cwd": job.cwd,
+                "worktree": job.worktree,
+                "conversation_id": job.conversation_id,
+                "gpu_index": job.gpu_index,
+                "owner_pid": job.owner_pid,
+                "local_pid": job.local_pid,
+                "remote_pgid": job.remote_pgid,
+                "lease_id": job.lease_id,
+                "colab_session": job.colab_session,
+                "exit_code": job.exit_code,
+                "error": job.error,
+                "log_path": job.log_path,
+                "created_at": job.created_at,
+                "started_at": job.started_at,
+                "finished_at": job.finished_at,
+            }
+        )
+
+    def _recover_orphaned_jobs(self) -> None:
+        if self._store is None:
+            return
+        stale_rows = self._store.list_active_fleet_jobs()
+        if not stale_rows:
+            return
+        now = time.time()
+        with self._lock:
+            nodes_copy = dict(self._nodes)
+
+        for row in stale_rows:
+            jid = str(row.get("id") or "")
+            node_id = str(row.get("node") or "")
+            if not jid:
+                continue
+            row["status"] = "orphaned_reaping"
+            self._store.upsert_fleet_job(row)
+
+            lease_id = str(row.get("lease_id") or "").strip()
+            if lease_id:
+                try:
+                    self._effective_gpu_manager().release_lease(
+                        lease_id,
+                        auto_reaped=True,
+                        on_change=self._on_change,
+                    )
+                except Exception:
+                    pass
+
+            # Safely reap orphaned local process group ONLY when argv matches /proc/<pid>/cmdline
+            local_pid = _parse_int_opt(row.get("local_pid"))
+            row_cmd = row.get("cmd") if isinstance(row.get("cmd"), list) else []
+            node_cfg = nodes_copy.get(node_id)
+            if (
+                local_pid
+                and local_pid > 1
+                and node_cfg is not None
+                and node_cfg.transport in ("local", "colab")
+                and row_cmd
+                and _pid_is_alive_non_zombie(local_pid)
+            ):
+                try:
+                    raw_cmdline = Path(f"/proc/{local_pid}/cmdline").read_bytes()
+                    argv_parts = [p.decode("utf-8", errors="ignore") for p in raw_cmdline.split(b"\x00") if p]
+                except OSError:
+                    argv_parts = []
+                expected_bin = os.path.basename(str(row_cmd[0]))
+                if node_cfg.transport == "colab":
+                    colab_sess_expected = str(row.get("colab_session") or node_cfg.colab_session or "").strip()
+                    has_colab_bin = bool(argv_parts) and (
+                        "colab" in os.path.basename(argv_parts[0]).lower()
+                        or (len(argv_parts) >= 2 and "colab" in os.path.basename(argv_parts[1]).lower())
+                    )
+                    is_match = has_colab_bin and bool(colab_sess_expected) and (colab_sess_expected in argv_parts)
+                else:
+                    is_match = bool(argv_parts) and os.path.basename(argv_parts[0]) == expected_bin
+                    if is_match and len(row_cmd) >= 2:
+                        is_match = len(argv_parts) >= 2 and argv_parts[1] == str(row_cmd[1])
+                if is_match:
+                    try:
+                        os.killpg(local_pid, 15)
+                        deadline_reap = time.monotonic() + 0.5
+                        while time.monotonic() < deadline_reap and _pid_is_alive_non_zombie(local_pid):
+                            time.sleep(0.05)
+                        if _pid_is_alive_non_zombie(local_pid):
+                            os.killpg(local_pid, 9)
+                    except OSError:
+                        pass
+
+            # Remove stale unheld Colab .meta.json so keepalive doesn't think a dead daemon still holds it
+            colab_sess = str(row.get("colab_session") or "").strip()
+            if colab_sess:
+                try:
+                    lock_dir = self._effective_colab_lock_dir()
+                    is_busy, _ = _probe_flock_lock(lock_dir, colab_sess)
+                    if not is_busy:
+                        (lock_dir / f"{_safe_lock_name(colab_sess)}.meta.json").unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            remote_pgid = _parse_int_opt(row.get("remote_pgid"))
+            if node_cfg is not None and node_cfg.transport == "ssh" and node_cfg.ssh_target:
+                def _reap_bg(target: str = node_cfg.ssh_target, job_id: str = jid, pgid: int | None = remote_pgid) -> None:
+                    try:
+                        self._remote_reaper(
+                            target,
+                            job_id,
+                            remote_pgid=pgid,
+                            control_dir=self._ssh_control_dir,
+                            grace_sec=self._reap_grace_sec,
+                        )
+                    except Exception:
+                        pass
+
+                threading.Thread(
+                    target=_reap_bg,
+                    name=f"fleet-reap-{safe_job_id(jid)[:16]}",
+                    daemon=True,
+                ).start()
+
+            row["status"] = "aborted"
+            row["finished_at"] = now
+            row["error"] = str(row.get("error") or "") or "aborted: orphaned by daemon restart"
+            self._store.upsert_fleet_job(row)
+
+        self._store.prune_fleet_jobs(keep=500)
+
+    def _next_job_id(self) -> str:
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        short = uuid.uuid4().hex[:6]
+        return f"job-{stamp}-{seq:04d}-{short}"
+
+    def _append_log(self, job: _FleetJobRecord, data: bytes) -> None:
+        if not data:
+            return
+        with job.log_write_lock:
+            try:
+                with open(job.log_path, "ab") as fh:
+                    fh.write(data)
+            except OSError:
+                pass
+        with job.updated_cond:
+            job.updated_cond.notify_all()
+
+    def _set_job_status(
+        self,
+        job: _FleetJobRecord,
+        status: str,
+        *,
+        error: str | None = None,
+        exit_code: int | None = None,
+        finished: bool = False,
+        started: bool = False,
+    ) -> None:
+        now = time.time()
+        with job.updated_cond:
+            job.status = status
+            if started and job.started_at is None:
+                job.started_at = now
+            if finished and job.finished_at is None:
+                job.finished_at = now
+            if error is not None:
+                job.error = error
+            if exit_code is not None:
+                job.exit_code = exit_code
+            job.updated_cond.notify_all()
+        self._persist_job(job)
+        self._notify_change()
+
+    def _probe_ssh_status_async(self, ssh_target: str) -> None:
+        with self._lock:
+            if ssh_target in self._ssh_probe_inflight:
+                return
+            self._ssh_probe_inflight.add(ssh_target)
+
+        def _worker() -> None:
+            try:
+                status = self._ssh_master_checker(ssh_target, control_dir=self._ssh_control_dir)
+                with self._lock:
+                    self._ssh_status_cache[ssh_target] = (time.monotonic(), status)
+                self._notify_change()
+            finally:
+                with self._lock:
+                    self._ssh_probe_inflight.discard(ssh_target)
+
+        threading.Thread(target=_worker, name=f"fleet-ssh-chk-{safe_job_id(ssh_target)[:16]}", daemon=True).start()
+
+    def _build_nodes_payload(self, *, refresh_ssh: bool = False, blocking_ssh: bool = False) -> dict[str, Any]:
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        with self._lock:
+            cfg_path = self._config_path
+            nodes = dict(self._nodes)
+            runtimes = dict(self._node_runtimes)
+            jobs_map = dict(self._jobs)
+            ssh_cache = dict(self._ssh_status_cache)
+
+        nodes_out: dict[str, Any] = {}
+        for nid, cfg in nodes.items():
+            ssh_master = "n/a"
+            if cfg.transport == "ssh" and cfg.ssh_target:
+                cached = ssh_cache.get(cfg.ssh_target)
+                if blocking_ssh and refresh_ssh:
+                    ssh_master = self._ssh_master_checker(cfg.ssh_target, control_dir=self._ssh_control_dir)
+                    with self._lock:
+                        self._ssh_status_cache[cfg.ssh_target] = (time.monotonic(), ssh_master)
+                elif cached is not None:
+                    ssh_master = cached[1]
+                    if refresh_ssh and (now_mono - cached[0]) >= self._ssh_status_ttl_sec:
+                        self._probe_ssh_status_async(cfg.ssh_target)
+                else:
+                    ssh_master = "unknown"
+                    if refresh_ssh:
+                        self._probe_ssh_status_async(cfg.ssh_target)
+
+            rt = runtimes.get(nid)
+            if rt is not None:
+                with rt.cond:
+                    cpu_run = list(rt.cpu_running)
+                    cpu_q = list(rt.cpu_queue)
+                    gpu_run = list(rt.gpu_running_by_idx.values())
+                    gpu_q = list(rt.gpu_queue)
+            else:
+                cpu_run, cpu_q, gpu_run, gpu_q = [], [], [], []
+
+            active_job_ids = [*cpu_run, *gpu_run, *cpu_q, *gpu_q]
+            active_jobs: list[dict[str, Any]] = []
+            for jid in active_job_ids:
+                rec = jobs_map.get(jid)
+                if rec is None:
+                    continue
+                qpos = 0
+                if rec.pool == "cpu_build" and jid in cpu_q:
+                    qpos = cpu_q.index(jid) + 1
+                elif rec.pool == "gpu_exec" and jid in gpu_q:
+                    qpos = gpu_q.index(jid) + 1
+                active_jobs.append(rec.to_summary_dict(now=now_wall, queue_pos=qpos))
+
+            holder_job_id = gpu_run[0] if gpu_run else None
+            holder_summary = None
+            if holder_job_id and holder_job_id in jobs_map:
+                holder_summary = jobs_map[holder_job_id].to_summary_dict(now=now_wall)
+
+            nodes_out[nid] = {
+                "id": nid,
+                "enabled": cfg.enabled,
+                "transport": cfg.transport,
+                "ssh_target": cfg.ssh_target or None,
+                "colab_session": cfg.colab_session if cfg.transport == "colab" else None,
+                "cuda_arch": cfg.cuda_arch or None,
+                "gpu_index": cfg.gpu_index,
+                "numa_node": cfg.numa_node,
+                "gpu_mode": cfg.gpu_mode,
+                "ssh_master": ssh_master,
+                "forbid_flags": list(cfg.forbid_flags),
+                "forbid_gpus": list(cfg.forbid_gpus),
+                "pools": {
+                    "cpu_build": {
+                        "running": len(cpu_run),
+                        "limit": cfg.cpu_build_limit,
+                        "queued": len(cpu_q),
+                        "jobs": [*cpu_run, *cpu_q],
+                    },
+                    "gpu_exec": {
+                        "running": len(gpu_run),
+                        "limit": 1,
+                        "queued": len(gpu_q),
+                        "holder": holder_summary,
+                        "jobs": [*gpu_run, *gpu_q],
+                    },
+                },
+                "active_jobs": active_jobs,
+            }
+
+        return {
+            "ok": True,
+            "config_path": cfg_path,
+            "nodes": nodes_out,
+        }
+
+    def get_nodes_state(self, *, refresh_ssh: bool = False) -> dict[str, Any]:
+        return self._build_nodes_payload(refresh_ssh=refresh_ssh, blocking_ssh=refresh_ssh)
+
+    def get_snapshot(self) -> dict[str, Any]:
+        """Fast non-blocking snapshot for UI engine polling."""
+        return self._build_nodes_payload(refresh_ssh=False, blocking_ssh=False)
+
+    def _build_env_and_cwd(
+        self,
+        node_cfg: FleetNodeConfig,
+        *,
+        cwd: str,
+        env: dict[str, str],
+        worktree: str,
+        gpu_index: int | None,
+        label: str,
+    ) -> tuple[str, dict[str, str]]:
+        """Single source of truth for template expansion used by BOTH validation and enqueue."""
+        effective_cwd = (
+            _expand_template(
+                cwd,
+                {
+                    "worktree": worktree or node_cfg.worktree_root or node_cfg.repo_root,
+                    "repo_root": node_cfg.repo_root,
+                    "cuda_home": node_cfg.cuda_home,
+                    "python_bin": node_cfg.python_bin,
+                },
+            )
+            if cwd
+            else (worktree or node_cfg.worktree_root or node_cfg.repo_root)
+        )
+        tmpl_ctx = {
+            "worktree": worktree or effective_cwd or node_cfg.repo_root,
+            "repo_root": node_cfg.repo_root,
+            "cuda_home": node_cfg.cuda_home,
+            "python_bin": node_cfg.python_bin or "python3",
+            "gpu": str(gpu_index if gpu_index is not None else 0),
+            "label": label or "job",
+            "cwd": effective_cwd,
+        }
+        merged_env: dict[str, str] = {}
+        for k, v in node_cfg.env.items():
+            merged_env[k] = _expand_template(v, tmpl_ctx)
+        for k, v in env.items():
+            merged_env[k] = _expand_template(v, tmpl_ctx)
+        return effective_cwd, merged_env
+
+    def _validate_exec_request(
+        self,
+        node_cfg: FleetNodeConfig,
+        *,
+        pool: str,
+        cmd: list[str],
+        env: dict[str, str],
+        gpu_index: int | None,
+        owner_pid: int | None,
+        worktree: str = "",
+        cwd: str = "",
+        label: str = "",
+    ) -> tuple[int | None, str, dict[str, str]]:
+        if not node_cfg.enabled:
+            raise FleetValidationError(
+                f"Node {node_cfg.node_id!r} is disabled in fleet config",
+                status_code=400,
+                reason="node_disabled",
+            )
+        if pool not in VALID_POOLS:
+            raise FleetValidationError(
+                f"Invalid pool: {pool!r}. Expected one of {VALID_POOLS}",
+                status_code=400,
+                reason="invalid_pool",
+            )
+        if not cmd:
+            raise FleetValidationError("cmd must be a non-empty list of strings", status_code=400, reason="invalid_cmd")
+        bad_flag = _check_forbidden_flags(cmd, node_cfg.forbid_flags)
+        if bad_flag:
+            raise FleetValidationError(
+                f"Forbidden flag {bad_flag!r} for node {node_cfg.node_id!r}",
+                status_code=400,
+                reason="forbidden_flag",
+            )
+        if owner_pid is not None and owner_pid <= 1:
+            raise FleetValidationError(
+                f"Invalid owner_pid: {owner_pid}",
+                status_code=400,
+                reason="invalid_pid",
+            )
+
+        # Enforce forbid_gpus across BOTH pools for explicit request args / cmd
+        if gpu_index is not None and gpu_index in node_cfg.forbid_gpus:
+            raise FleetValidationError(
+                f"GPU {gpu_index} is forbidden on node {node_cfg.node_id!r}",
+                status_code=400,
+                reason="forbidden_gpu",
+            )
+        for g in _extract_gpu_indices_from_cmd(cmd):
+            if g in node_cfg.forbid_gpus:
+                raise FleetValidationError(
+                    f"GPU {g} in cmd is forbidden on node {node_cfg.node_id!r}",
+                    status_code=400,
+                    reason="forbidden_gpu",
+                )
+
+        effective_gpu: int | None = None
+        if pool == "gpu_exec":
+            effective_gpu = gpu_index if gpu_index is not None else node_cfg.gpu_index
+            if effective_gpu is not None and effective_gpu in node_cfg.forbid_gpus:
+                raise FleetValidationError(
+                    f"GPU {effective_gpu} is forbidden on node {node_cfg.node_id!r}",
+                    status_code=400,
+                    reason="forbidden_gpu",
+                )
+
+        # Build the EXACT cwd and merged_env that _enqueue_job will execute with,
+        # so `{gpu}`, `{worktree}`, `{cwd}`, `{label}` expansion can never diverge!
+        effective_cwd, merged_env = self._build_env_and_cwd(
+            node_cfg,
+            cwd=cwd,
+            env=env,
+            worktree=worktree,
+            gpu_index=effective_gpu,
+            label=label,
+        )
+        for g in _extract_gpu_indices_from_env(env) + _extract_gpu_indices_from_env(merged_env):
+            if g in node_cfg.forbid_gpus:
+                raise FleetValidationError(
+                    f"GPU {g} in CUDA_VISIBLE_DEVICES is forbidden on node {node_cfg.node_id!r}",
+                    status_code=400,
+                    reason="forbidden_gpu",
+                )
+
+        # Validate expanded gpu_lease_cmd synchronously so violations return 400 (not 202 failure)
+        if pool == "gpu_exec" and node_cfg.transport == "ssh" and node_cfg.gpu_lease_cmd:
+            ctx = {
+                "python_bin": node_cfg.python_bin or "python3",
+                "worktree": worktree or effective_cwd or node_cfg.repo_root,
+                "repo_root": node_cfg.repo_root,
+                "cuda_home": node_cfg.cuda_home,
+                "gpu": str(effective_gpu if effective_gpu is not None else 0),
+                "label": label or "job",
+                "cwd": effective_cwd,
+            }
+            expanded_prefix = [_expand_template(tok, ctx) for tok in node_cfg.gpu_lease_cmd]
+            bad_prefix_flag = _check_forbidden_flags(expanded_prefix, node_cfg.forbid_flags)
+            if bad_prefix_flag:
+                raise FleetValidationError(
+                    f"Forbidden flag {bad_prefix_flag!r} in expanded gpu_lease_cmd for node {node_cfg.node_id!r}",
+                    status_code=400,
+                    reason="forbidden_flag",
+                )
+            for g in _extract_gpu_indices_from_cmd(expanded_prefix):
+                if g in node_cfg.forbid_gpus:
+                    raise FleetValidationError(
+                        f"GPU {g} in expanded gpu_lease_cmd is forbidden on node {node_cfg.node_id!r}",
+                        status_code=400,
+                        reason="forbidden_gpu",
+                    )
+        return effective_gpu, effective_cwd, merged_env
+
+    def _resolve_pool(self, *, pool: str | None, needs_gpu: Any) -> str:
+        clean_pool = str(pool or "").strip().lower()
+        if needs_gpu is not None and not isinstance(needs_gpu, bool):
+            raise FleetValidationError(
+                f"Invalid needs_gpu: {needs_gpu!r}. Must be a boolean",
+                status_code=400,
+                reason="invalid_pool",
+            )
+        if clean_pool and needs_gpu is not None:
+            expected = "gpu_exec" if needs_gpu else "cpu_build"
+            if clean_pool != expected:
+                raise FleetValidationError(
+                    f"Conflicting pool={clean_pool!r} and needs_gpu={needs_gpu!r}",
+                    status_code=400,
+                    reason="invalid_pool",
+                )
+            return clean_pool
+        if clean_pool:
+            if clean_pool not in VALID_POOLS:
+                raise FleetValidationError(
+                    f"Invalid pool: {clean_pool!r}. Expected one of {VALID_POOLS}",
+                    status_code=400,
+                    reason="invalid_pool",
+                )
+            return clean_pool
+        if needs_gpu is not None:
+            return "gpu_exec" if needs_gpu else "cpu_build"
+        return "cpu_build"
+
+    def submit_exec(
+        self,
+        *,
+        node: str | None = None,
+        nodes: list[str] | None = None,
+        pool: str | None = None,
+        needs_gpu: bool | None = None,
+        cmd: list[str] | str,
+        cwd: str = "",
+        env: dict[str, Any] | None = None,
+        gpu_index: int | None = None,
+        label: str = "",
+        worktree: str = "",
+        conversation_id: str = "",
+        owner_pid: int | None = None,
+        timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+        wait_sec: float = 0.0,
+    ) -> dict[str, Any]:
+        target_nodes: list[str] = []
+        if node and str(node).strip():
+            target_nodes.append(str(node).strip())
+        if nodes:
+            for item in nodes:
+                s = str(item or "").strip()
+                if s and s not in target_nodes:
+                    target_nodes.append(s)
+        if not target_nodes:
+            raise FleetValidationError("Missing target node", status_code=400, reason="missing_node")
+
+        resolved_pool = self._resolve_pool(pool=pool, needs_gpu=needs_gpu)
+        if isinstance(cmd, str):
+            cmd_list = shlex.split(cmd) if cmd.strip() else []
+        elif isinstance(cmd, list):
+            cmd_list = [str(x) for x in cmd if x is not None]
+        else:
+            cmd_list = []
+
+        env_map: dict[str, str] = {}
+        if isinstance(env, dict):
+            for k, v in env.items():
+                ks = str(k).strip()
+                if ks and v is not None:
+                    env_map[ks] = str(v)
+
+        owner_pid_int: int | None = None
+        if owner_pid is not None and str(owner_pid).strip() != "":
+            try:
+                owner_pid_int = int(owner_pid)
+            except (TypeError, ValueError) as exc:
+                raise FleetValidationError(f"Invalid owner_pid: {owner_pid!r}") from exc
+
+        gpu_idx_int: int | None = None
+        if gpu_index is not None and str(gpu_index).strip() != "":
+            try:
+                gpu_idx_int = int(gpu_index)
+            except (TypeError, ValueError) as exc:
+                raise FleetValidationError(f"Invalid gpu_index: {gpu_index!r}") from exc
+
+        try:
+            timeout_f = float(timeout_sec)
+        except (TypeError, ValueError) as exc:
+            raise FleetValidationError(f"Invalid timeout_sec: {timeout_sec!r}") from exc
+        if not math.isfinite(timeout_f) or timeout_f <= 0:
+            raise FleetValidationError(f"timeout_sec must be a finite positive number: {timeout_sec!r}")
+        timeout_f = max(1.0, timeout_f)
+
+        try:
+            wait_f = float(wait_sec)
+        except (TypeError, ValueError) as exc:
+            raise FleetValidationError(f"Invalid wait_sec: {wait_sec!r}") from exc
+        if not math.isfinite(wait_f):
+            raise FleetValidationError(f"wait_sec must be finite: {wait_sec!r}")
+        wait_f = max(0.0, min(wait_f, MAX_WAIT_SEC))
+
+        with self._lock:
+            node_cfgs: list[FleetNodeConfig] = []
+            for nid in target_nodes:
+                cfg = self._nodes.get(nid)
+                if cfg is None:
+                    raise FleetValidationError(
+                        f"Unknown fleet node: {nid!r}",
+                        status_code=404,
+                        reason="unknown_node",
+                    )
+                node_cfgs.append(cfg)
+
+        # Validate all target nodes before enqueuing any job.
+        prepared: dict[str, tuple[int | None, str, dict[str, str]]] = {}
+        for cfg in node_cfgs:
+            prepared[cfg.node_id] = self._validate_exec_request(
+                cfg,
+                pool=resolved_pool,
+                cmd=cmd_list,
+                env=env_map,
+                gpu_index=gpu_idx_int,
+                owner_pid=owner_pid_int,
+                worktree=str(worktree or "").strip(),
+                cwd=str(cwd or "").strip(),
+                label=str(label or "").strip(),
+            )
+
+        records: list[tuple[_FleetJobRecord, int]] = []
+        for cfg in node_cfgs:
+            eff_gpu, eff_cwd, merged_env = prepared[cfg.node_id]
+            rec, qpos = self._enqueue_job(
+                cfg,
+                pool=resolved_pool,
+                cmd=cmd_list,
+                cwd=eff_cwd,
+                env=merged_env,
+                gpu_index=eff_gpu,
+                label=str(label or "").strip(),
+                worktree=str(worktree or "").strip(),
+                conversation_id=str(conversation_id or "").strip(),
+                owner_pid=owner_pid_int,
+                timeout_sec=timeout_f,
+                pre_expanded=True,
+            )
+            records.append((rec, qpos))
+
+        if len(records) == 1:
+            rec, qpos = records[0]
+            if wait_f > 0:
+                deadline = time.monotonic() + wait_f
+                with rec.updated_cond:
+                    while rec.status not in TERMINAL_STATUSES:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        rec.updated_cond.wait(timeout=rem)
+            finished = rec.status in TERMINAL_STATUSES
+            return {
+                "ok": True,
+                "job_id": rec.id,
+                "node": rec.node,
+                "pool": rec.pool,
+                "status": rec.status,
+                "queue_pos": 0 if rec.status != "queued" else qpos,
+                "exit_code": rec.exit_code,
+                "_http_status": 200 if finished else 202,
+            }
+
+        return {
+            "ok": True,
+            "job_id": records[0][0].id,
+            "job_ids": {rec.node: rec.id for rec, _ in records},
+            "jobs": [
+                {
+                    "job_id": rec.id,
+                    "node": rec.node,
+                    "pool": rec.pool,
+                    "status": rec.status,
+                    "queue_pos": qpos,
+                }
+                for rec, qpos in records
+            ],
+            "_http_status": 202,
+        }
+
+    def _enqueue_job(
+        self,
+        cfg: FleetNodeConfig,
+        *,
+        pool: str,
+        cmd: list[str],
+        cwd: str,
+        env: dict[str, str],
+        gpu_index: int | None,
+        label: str,
+        worktree: str,
+        conversation_id: str,
+        owner_pid: int | None,
+        timeout_sec: float,
+        pre_expanded: bool = False,
+    ) -> tuple[_FleetJobRecord, int]:
+        job_id = self._next_job_id()
+        log_path = str(self._log_dir() / f"{safe_job_id(job_id)}.log")
+        # Create empty log file up front so tailing immediately succeeds.
+        try:
+            Path(log_path).touch(exist_ok=True)
+        except OSError:
+            pass
+
+        if pre_expanded:
+            effective_cwd = cwd
+            merged_env = dict(env)
+        else:
+            effective_cwd, merged_env = self._build_env_and_cwd(
+                cfg,
+                cwd=cwd,
+                env=env,
+                worktree=worktree,
+                gpu_index=gpu_index,
+                label=label or job_id,
+            )
+
+        rec = _FleetJobRecord(
+            id=job_id,
+            node=cfg.node_id,
+            pool=pool,
+            status="queued",
+            label=label or job_id,
+            cmd=list(cmd),
+            cwd=effective_cwd,
+            env=merged_env,
+            worktree=worktree,
+            conversation_id=conversation_id,
+            gpu_index=gpu_index,
+            owner_pid=owner_pid,
+            timeout_sec=timeout_sec,
+            colab_session=cfg.colab_session if cfg.transport == "colab" else "",
+            log_path=log_path,
+            created_at=time.time(),
+        )
+        with self._lock:
+            self._jobs[job_id] = rec
+        rt = self._get_node_runtime(cfg.node_id)
+        with rt.cond:
+            if pool == "cpu_build":
+                rt.cpu_queue.append(job_id)
+                qpos = len(rt.cpu_queue)
+            else:
+                rt.gpu_queue.append(job_id)
+                qpos = len(rt.gpu_queue)
+        self._persist_job(rec)
+        self._notify_change()
+
+        threading.Thread(
+            target=self._run_job_thread,
+            args=(cfg, rec),
+            name=f"fleet-{safe_job_id(job_id)[:20]}",
+            daemon=True,
+        ).start()
+        return rec, qpos
+
+    def _acquire_pool_slot(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> bool:
+        rt = self._get_node_runtime(cfg.node_id)
+        gpu_slot_key = int(job.gpu_index) if job.gpu_index is not None else -1
+        deadline = time.monotonic() + max(0.0, job.timeout_sec)
+        with rt.cond:
+            while not job.cancel_event.is_set():
+                if time.monotonic() >= deadline:
+                    with job.updated_cond:
+                        if not job.cancel_reason:
+                            job.cancel_reason = f"timeout waiting in queue after {job.timeout_sec:.1f}s"
+                        job.cancel_event.set()
+                    break
+                if job.pool == "cpu_build":
+                    if (
+                        len(rt.cpu_running) < cfg.cpu_build_limit
+                        and rt.cpu_queue
+                        and rt.cpu_queue[0] == job.id
+                    ):
+                        rt.cpu_queue.popleft()
+                        rt.cpu_running.append(job.id)
+                        return True
+                else:
+                    if (
+                        gpu_slot_key not in rt.gpu_running_by_idx
+                        and rt.gpu_queue
+                        and rt.gpu_queue[0] == job.id
+                    ):
+                        rt.gpu_queue.popleft()
+                        rt.gpu_running_by_idx[gpu_slot_key] = job.id
+                        return True
+                    # Allow a waiter for a *different* GPU index to proceed if nobody ahead wants it.
+                    if gpu_slot_key not in rt.gpu_running_by_idx and job.id in rt.gpu_queue:
+                        idx_in_q = list(rt.gpu_queue).index(job.id)
+                        blocked_by_same_gpu = False
+                        for earlier_id in list(rt.gpu_queue)[:idx_in_q]:
+                            earlier_rec = self._jobs.get(earlier_id)
+                            if earlier_rec is None:
+                                continue
+                            earlier_slot = int(earlier_rec.gpu_index) if earlier_rec.gpu_index is not None else -1
+                            if earlier_slot == gpu_slot_key:
+                                blocked_by_same_gpu = True
+                                break
+                        if not blocked_by_same_gpu:
+                            rt.gpu_queue.remove(job.id)
+                            rt.gpu_running_by_idx[gpu_slot_key] = job.id
+                            return True
+                rt.cond.wait(timeout=0.1)
+
+            # Cancelled or timed out while queued
+            try:
+                if job.pool == "cpu_build":
+                    rt.cpu_queue.remove(job.id)
+                else:
+                    rt.gpu_queue.remove(job.id)
+            except ValueError:
+                pass
+            rt.cond.notify_all()
+            return False
+
+    def _release_pool_slot(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> None:
+        rt = self._get_node_runtime(cfg.node_id)
+        gpu_slot_key = int(job.gpu_index) if job.gpu_index is not None else -1
+        with rt.cond:
+            if job.pool == "cpu_build":
+                if job.id in rt.cpu_running:
+                    rt.cpu_running.remove(job.id)
+            else:
+                if rt.gpu_running_by_idx.get(gpu_slot_key) == job.id:
+                    rt.gpu_running_by_idx.pop(gpu_slot_key, None)
+            rt.cond.notify_all()
+
+    def _stream_proc_output(
+        self,
+        job: _FleetJobRecord,
+        proc: subprocess.Popen[bytes],
+        *,
+        strip_pgid_marker: bool = False,
+        strip_exit_marker: bool = False,
+    ) -> int | None:
+        parsed_exit: int | None = None
+        stdout = proc.stdout
+        if stdout is None:
+            return None
+        while True:
+            line = stdout.readline()
+            if not line:
+                break
+            text_line = line.decode("utf-8", errors="replace")
+            if strip_pgid_marker:
+                pgid = parse_pgid_marker(text_line)
+                if pgid is not None:
+                    with job.updated_cond:
+                        job.remote_pgid = pgid
+                    self._persist_job(job)
+                    continue
+            if strip_exit_marker and text_line.strip().startswith(_COLAB_EXIT_MARKER):
+                raw_rc = text_line.strip()[len(_COLAB_EXIT_MARKER):].strip()
+                if raw_rc.lstrip("-").isdigit():
+                    parsed_exit = int(raw_rc)
+                continue
+            self._append_log(job, line)
+        return parsed_exit
+
+    def _run_job_thread(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> None:
+        acquired = False
+        try:
+            acquired = self._acquire_pool_slot(cfg, job)
+            if not acquired:
+                reason = job.cancel_reason or "cancelled while queued"
+                status = "timeout" if reason.startswith("timeout") else "cancelled"
+                self._set_job_status(job, status, error=reason, finished=True)
+                return
+
+            self._set_job_status(job, "running", started=True)
+            if cfg.transport == "local":
+                self._exec_local(cfg, job)
+            elif cfg.transport == "ssh":
+                self._exec_ssh(cfg, job)
+            elif cfg.transport == "colab":
+                self._exec_colab(cfg, job)
+            else:
+                self._set_job_status(
+                    job,
+                    "failed",
+                    error=f"Unsupported transport: {cfg.transport}",
+                    exit_code=127,
+                    finished=True,
+                )
+        except Exception as exc:
+            if job.status not in TERMINAL_STATUSES:
+                self._set_job_status(
+                    job,
+                    "failed",
+                    error=str(exc),
+                    exit_code=1,
+                    finished=True,
+                )
+        finally:
+            if acquired:
+                self._release_pool_slot(cfg, job)
+
+    def _exec_local(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> None:
+        lease_id = ""
+        gpu_mgr = self._effective_gpu_manager()
+        try:
+            if job.pool == "gpu_exec" and cfg.gpu_mode == "held":
+                deadline = time.monotonic() + job.timeout_sec
+                while not job.cancel_event.is_set():
+                    res = gpu_mgr.acquire_lease(
+                        gpu_index=job.gpu_index,
+                        owner_pid=os.getpid(),
+                        label=job.label,
+                        worktree=job.worktree,
+                        held_only=True,
+                        rehold_on_release=True,
+                        on_change=self._on_change,
+                    )
+                    if res.get("ok"):
+                        lease_id = str(res.get("lease_id") or "")
+                        with job.updated_cond:
+                            job.lease_id = lease_id
+                        self._persist_job(job)
+                        break
+                    reason = str(res.get("reason") or "")
+                    if reason not in ("busy", "no_held_gpu", "numa_busy"):
+                        self._set_job_status(
+                            job,
+                            "failed",
+                            error=str(res.get("error") or f"GPU lease acquire failed: {reason}"),
+                            exit_code=1,
+                            finished=True,
+                        )
+                        return
+                    if time.monotonic() >= deadline:
+                        self._set_job_status(
+                            job,
+                            "timeout",
+                            error=f"timeout waiting for local GPU lease ({reason})",
+                            finished=True,
+                        )
+                        return
+                    job.cancel_event.wait(timeout=0.2)
+
+                if job.cancel_event.is_set():
+                    reason = job.cancel_reason or "cancelled"
+                    status = "timeout" if reason.startswith("timeout") else "cancelled"
+                    self._set_job_status(job, status, error=reason, finished=True)
+                    return
+
+            env = dict(os.environ)
+            env.update(job.env)
+            if job.pool == "gpu_exec" and job.gpu_index is not None:
+                env.setdefault("CUDA_VISIBLE_DEVICES", str(job.gpu_index))
+            cwd = job.cwd if (job.cwd and os.path.isdir(job.cwd)) else None
+            preexec = _make_linux_pdeathsig_preexec(os.getpid()) if os.name == "posix" else None
+            proc = subprocess.Popen(
+                job.cmd,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                preexec_fn=preexec,
+            )
+            with job.updated_cond:
+                job.proc = proc
+                job.local_pid = proc.pid
+            self._persist_job(job)
+
+            if job.cancel_event.is_set():
+                _terminate_process_group(proc, timeout_sec=self._reap_grace_sec)
+                job.reaped = True
+
+            self._stream_proc_output(job, proc)
+            rc = proc.wait()
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            with job.updated_cond:
+                job.proc = None
+
+            if job.cancel_event.is_set():
+                reason = job.cancel_reason or "cancelled"
+                status = "timeout" if reason.startswith("timeout") else "cancelled"
+                self._set_job_status(job, status, error=reason, exit_code=rc, finished=True)
+            elif rc == 0:
+                self._set_job_status(job, "succeeded", exit_code=0, finished=True)
+            else:
+                self._set_job_status(job, "failed", exit_code=rc, finished=True)
+        finally:
+            with job.updated_cond:
+                cur_proc = job.proc
+                job.proc = None
+            if cur_proc is not None and cur_proc.stdout is not None:
+                try:
+                    cur_proc.stdout.close()
+                except OSError:
+                    pass
+            if lease_id:
+                try:
+                    gpu_mgr.release_lease(lease_id, on_change=self._on_change)
+                except Exception:
+                    pass
+
+    def _expand_remote_cmd(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> list[str]:
+        if job.pool != "gpu_exec" or not cfg.gpu_lease_cmd:
+            return list(job.cmd)
+        ctx = {
+            "python_bin": cfg.python_bin or "python3",
+            "worktree": job.worktree or job.cwd or cfg.repo_root,
+            "repo_root": cfg.repo_root,
+            "cuda_home": cfg.cuda_home,
+            "gpu": str(job.gpu_index if job.gpu_index is not None else 0),
+            "label": job.label or job.id,
+            "cwd": job.cwd,
+        }
+        prefix = [_expand_template(tok, ctx) for tok in cfg.gpu_lease_cmd]
+        bad_flag = _check_forbidden_flags(prefix, cfg.forbid_flags)
+        if bad_flag:
+            raise FleetValidationError(
+                f"Forbidden flag {bad_flag!r} in expanded gpu_lease_cmd for node {cfg.node_id!r}",
+                status_code=400,
+                reason="forbidden_flag",
+            )
+        for g in _extract_gpu_indices_from_cmd(prefix):
+            if g in cfg.forbid_gpus:
+                raise FleetValidationError(
+                    f"GPU {g} in expanded gpu_lease_cmd is forbidden on node {cfg.node_id!r}",
+                    status_code=400,
+                    reason="forbidden_gpu",
+                )
+        return [*prefix, *job.cmd]
+
+    def _ensure_ssh_master(self, ssh_target: str) -> None:
+        """Warm ControlMaster with DEVNULL stdio so piped job/sync subprocesses never become the master."""
+        with self._lock:
+            cached = self._ssh_status_cache.get(ssh_target)
+        if cached is not None and cached[1] == "alive" and (time.monotonic() - cached[0]) < self._ssh_status_ttl_sec:
+            return
+        try:
+            ok = bool(self._ssh_master_warmer(ssh_target, control_dir=self._ssh_control_dir))
+            with self._lock:
+                self._ssh_status_cache[ssh_target] = (time.monotonic(), "alive" if ok else "down")
+        except Exception:
+            pass
+
+    def _exec_ssh(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> None:
+        if not cfg.ssh_target:
+            self._set_job_status(
+                job,
+                "failed",
+                error=f"SSH node {cfg.node_id!r} missing ssh_target",
+                exit_code=127,
+                finished=True,
+            )
+            return
+
+        full_cmd = self._expand_remote_cmd(cfg, job)
+        remote_script = build_remote_pgid_launcher(
+            job.id,
+            full_cmd,
+            cwd=job.cwd or None,
+            env=job.env or None,
+        )
+        rc = 1
+        for attempt in range(2):
+            if job.cancel_event.is_set():
+                break
+            self._ensure_ssh_master(cfg.ssh_target)
+            argv = [
+                *build_ssh_base_argv(cfg.ssh_target, control_dir=self._ssh_control_dir),
+                remote_script,
+            ]
+            preexec = _make_linux_pdeathsig_preexec(os.getpid()) if os.name == "posix" else None
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                preexec_fn=preexec,
+            )
+            with job.updated_cond:
+                job.proc = proc
+                job.local_pid = proc.pid
+            self._persist_job(job)
+
+            if job.cancel_event.is_set():
+                _terminate_process_group(proc, timeout_sec=self._reap_grace_sec)
+                job.reaped = True
+
+            self._stream_proc_output(job, proc, strip_pgid_marker=True)
+            rc = proc.wait()
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            with job.updated_cond:
+                job.proc = None
+
+            if rc == 255 and attempt == 0 and not job.cancel_event.is_set():
+                close_ssh_master(cfg.ssh_target, control_dir=self._ssh_control_dir)
+                with self._lock:
+                    self._ssh_status_cache.pop(cfg.ssh_target, None)
+                continue
+            break
+
+        with self._lock:
+            self._ssh_status_cache[cfg.ssh_target] = (
+                time.monotonic(),
+                "down" if rc == 255 else "alive",
+            )
+
+        if job.cancel_event.is_set():
+            reason = job.cancel_reason or "cancelled"
+            status = "timeout" if reason.startswith("timeout") else "cancelled"
+            self._set_job_status(job, status, error=reason, exit_code=rc, finished=True)
+        elif rc == 0:
+            self._set_job_status(job, "succeeded", exit_code=0, finished=True)
+        else:
+            self._set_job_status(job, "failed", exit_code=rc, finished=True)
+
+    def _exec_colab(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> None:
+        session = cfg.colab_session or cfg.node_id
+        colab_bin = self._colab_bin_resolver()
+        if not colab_bin:
+            self._set_job_status(
+                job,
+                "failed",
+                error="colab CLI not found",
+                exit_code=127,
+                finished=True,
+            )
+            return
+
+        flock_guard: _ColabFlockGuard | None = None
+        kernel_lock = self._get_colab_kernel_lock(session)
+        kernel_acquired = False
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            # 1. For gpu_exec, hold cross-process flock + .meta.json under default_gpu_lock_dir()
+            #    so ColabKeepaliveManager skips this session in <1ms without deadlocking stop_colab_session().
+            if job.pool == "gpu_exec":
+                flock_guard = _ColabFlockGuard(
+                    self._effective_colab_lock_dir(),
+                    session,
+                    {
+                        "command": " ".join(job.cmd)[:240],
+                        "label": job.label,
+                        "worktree": job.worktree,
+                        "job_id": job.id,
+                    },
+                )
+                ok = flock_guard.acquire_wait(
+                    cancel_event=job.cancel_event,
+                    deadline=time.monotonic() + job.timeout_sec,
+                )
+                if not ok:
+                    reason = job.cancel_reason or "timeout waiting for Colab GPU flock"
+                    status = "cancelled" if job.cancel_event.is_set() else "timeout"
+                    self._set_job_status(job, status, error=reason, finished=True)
+                    return
+
+            # 2. Serialize all `colab exec` invocations per session via the Jupyter kernel mutex.
+            deadline = time.monotonic() + job.timeout_sec
+            while not job.cancel_event.is_set():
+                if kernel_lock.acquire(timeout=0.1):
+                    kernel_acquired = True
+                    break
+                if time.monotonic() >= deadline:
+                    self._set_job_status(
+                        job,
+                        "timeout",
+                        error=f"timeout waiting for Colab kernel mutex ({session})",
+                        finished=True,
+                    )
+                    return
+            if not kernel_acquired:
+                reason = job.cancel_reason or "cancelled"
+                status = "timeout" if reason.startswith("timeout") else "cancelled"
+                self._set_job_status(job, status, error=reason, finished=True)
+                return
+
+            py_code = _build_colab_exec_python(job.cmd, cwd=job.cwd or None, env=job.env or None)
+            colab_env = self._colab_env_builder()
+            timeout_arg = str(max(10, int(round(job.timeout_sec))))
+            argv = [colab_bin, "exec", "-s", session, "--timeout", timeout_arg]
+
+            # 3. Briefly hold _get_session_lock(session) ONLY to check stopping/stopped state & spawn proc.
+            with _get_session_lock(session):
+                stopped_at = _session_stopped_at(session)
+                if _is_session_stopping(session) or stopped_at >= job.created_mono or job.cancel_event.is_set():
+                    reason = job.cancel_reason or f"Colab session {session} is stopping or stopped"
+                    self._set_job_status(job, "cancelled", error=reason, finished=True)
+                    return
+                preexec = _make_linux_pdeathsig_preexec(os.getpid()) if os.name == "posix" else None
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    env=colab_env,
+                    preexec_fn=preexec,
+                )
+                _register_own_colab_pid(proc.pid)
+                with job.updated_cond:
+                    job.proc = proc
+                    job.local_pid = proc.pid
+                with self._lock:
+                    self._colab_procs.setdefault(session, {})[job.id] = proc
+            self._persist_job(job)
+
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write(py_code.encode("utf-8"))
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+            if job.cancel_event.is_set():
+                _terminate_process_group(proc, timeout_sec=self._reap_grace_sec)
+                job.reaped = True
+
+            parsed_exit = self._stream_proc_output(job, proc, strip_exit_marker=True)
+            cli_rc = proc.wait()
+            rc = parsed_exit if parsed_exit is not None else cli_rc
+
+            if job.cancel_event.is_set():
+                reason = job.cancel_reason or "cancelled"
+                status = "timeout" if reason.startswith("timeout") else "cancelled"
+                self._set_job_status(job, status, error=reason, exit_code=rc, finished=True)
+            elif rc == 0:
+                self._set_job_status(job, "succeeded", exit_code=0, finished=True)
+            else:
+                self._set_job_status(job, "failed", exit_code=rc, finished=True)
+        finally:
+            if proc is not None:
+                _unregister_own_colab_pid(proc.pid)
+                for pipe in (proc.stdin, proc.stdout):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                with self._lock:
+                    sess_map = self._colab_procs.get(session)
+                    if sess_map is not None:
+                        sess_map.pop(job.id, None)
+                        if not sess_map:
+                            self._colab_procs.pop(session, None)
+            with job.updated_cond:
+                job.proc = None
+            if kernel_acquired:
+                kernel_lock.release()
+            if flock_guard is not None:
+                flock_guard.release()
+
+    def cancel_job(self, job_id: str, *, reason: str = "cancelled by client") -> dict[str, Any]:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            cfg = self._nodes.get(rec.node) if rec is not None else None
+        if rec is None:
+            stored = self._store.get_fleet_job(job_id) if self._store is not None else None
+            if stored is None:
+                return {"ok": False, "error": f"Job {job_id!r} not found", "_http_status": 404}
+            return {
+                "ok": True,
+                "job_id": job_id,
+                "status": stored.get("status"),
+                "reaped": True,
+            }
+
+        with rec.updated_cond:
+            if rec.status in TERMINAL_STATUSES:
+                return {
+                    "ok": True,
+                    "job_id": job_id,
+                    "status": rec.status,
+                    "reaped": True,
+                }
+            if not rec.cancel_reason:
+                rec.cancel_reason = reason
+            rec.cancel_event.set()
+            proc = rec.proc
+            remote_pgid = rec.remote_pgid
+            rec.updated_cond.notify_all()
+
+        reaped_remote = False
+        if cfg is not None and cfg.transport == "ssh" and cfg.ssh_target:
+            try:
+                res = self._remote_reaper(
+                    cfg.ssh_target,
+                    job_id,
+                    remote_pgid=remote_pgid,
+                    control_dir=self._ssh_control_dir,
+                    grace_sec=self._reap_grace_sec,
+                )
+                reaped_remote = bool(res.get("ok"))
+            except Exception:
+                pass
+
+        reaped_local = False
+        if proc is not None:
+            try:
+                _terminate_process_group(proc, timeout_sec=self._reap_grace_sec)
+                reaped_local = True
+            except Exception:
+                pass
+            rec.reaped = True
+
+        # Wait briefly for worker thread to finish state transition & lease release.
+        deadline = time.monotonic() + max(1.0, self._reap_grace_sec + 1.0)
+        with rec.updated_cond:
+            while rec.status not in TERMINAL_STATUSES:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                rec.updated_cond.wait(timeout=rem)
+
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "status": rec.status,
+            "reaped": bool(reaped_local or reaped_remote or rec.reaped or rec.status in TERMINAL_STATUSES),
+        }
+
+    def cancel_jobs_for_colab_session(self, session_name: str) -> None:
+        """Hook called by stop_colab_session() BEFORE acquiring _get_session_lock."""
+        target = (session_name or "").strip()
+        if not target:
+            return
+        with self._lock:
+            job_ids = [
+                jid
+                for jid, rec in self._jobs.items()
+                if rec.colab_session == target and rec.status in ACTIVE_STATUSES
+            ]
+            recs = [self._jobs[jid] for jid in job_ids if jid in self._jobs]
+            procs = list((self._colab_procs.get(target) or {}).values())
+
+        for rec in recs:
+            with rec.updated_cond:
+                if not rec.cancel_reason:
+                    rec.cancel_reason = f"colab session {target} stopping"
+                rec.cancel_event.set()
+                rec.updated_cond.notify_all()
+        for proc in procs:
+            try:
+                _terminate_process_group(proc, timeout_sec=0.5)
+            except Exception:
+                pass
+        for jid in job_ids:
+            self.cancel_job(jid, reason=f"colab session {target} stopping")
+
+    def _watchdog_loop(self) -> None:
+        while not self._stop_event.wait(timeout=self._watchdog_interval_sec):
+            self.run_watchdog_tick()
+
+    def run_watchdog_tick(self) -> list[str]:
+        """Inspect active jobs for dead owner_pid or timeout; returns cancelled job IDs."""
+        now = time.time()
+        with self._lock:
+            active = [rec for rec in self._jobs.values() if rec.status in ACTIVE_STATUSES]
+
+        cancelled: list[str] = []
+        for rec in active:
+            if rec.cancel_event.is_set():
+                continue
+            if rec.owner_pid is not None and not _pid_is_alive_non_zombie(rec.owner_pid):
+                cancelled.append(rec.id)
+                self.cancel_job(rec.id, reason=f"owner_pid {rec.owner_pid} exited")
+                continue
+            if rec.status == "running" and rec.started_at is not None:
+                if (now - rec.started_at) >= rec.timeout_sec:
+                    cancelled.append(rec.id)
+                    self.cancel_job(rec.id, reason=f"timeout after {rec.timeout_sec:.1f}s")
+            elif rec.status == "queued" and (now - rec.created_at) >= rec.timeout_sec:
+                cancelled.append(rec.id)
+                self.cancel_job(rec.id, reason=f"timeout waiting in queue after {rec.timeout_sec:.1f}s")
+        return cancelled
+
+    def _read_log_chunk(self, log_path: str, *, offset: int, limit: int) -> tuple[str, int, int]:
+        if not log_path:
+            return "", 0, 0
+        try:
+            file_size = os.path.getsize(log_path)
+        except OSError:
+            return "", offset, 0
+        safe_offset = max(0, min(int(offset), file_size))
+        safe_limit = max(1, min(int(limit), MAX_LOG_LIMIT))
+        try:
+            with open(log_path, "rb") as fh:
+                fh.seek(safe_offset)
+                raw = fh.read(safe_limit)
+        except OSError:
+            return "", safe_offset, file_size
+        return raw.decode("utf-8", errors="replace"), safe_offset + len(raw), file_size
+
+    def get_job(
+        self,
+        job_id: str,
+        *,
+        offset: int = 0,
+        limit: int = DEFAULT_LOG_LIMIT,
+        wait_sec: float = 0.0,
+    ) -> dict[str, Any]:
+        safe_offset = max(0, int(offset))
+        safe_limit = max(1, min(int(limit), MAX_LOG_LIMIT))
+        safe_wait = max(0.0, min(float(wait_sec), MAX_WAIT_SEC))
+
+        with self._lock:
+            rec = self._jobs.get(job_id)
+
+        if rec is None:
+            stored = self._store.get_fleet_job(job_id) if self._store is not None else None
+            if stored is None:
+                return {"ok": False, "error": f"Job {job_id!r} not found", "_http_status": 404}
+            chunk, next_off, fsize = self._read_log_chunk(
+                str(stored.get("log_path") or ""),
+                offset=safe_offset,
+                limit=safe_limit,
+            )
+            status = str(stored.get("status") or "")
+            stored["log_chunk"] = chunk
+            stored["next_offset"] = next_off
+            stored["eof"] = status in TERMINAL_STATUSES and next_off >= fsize
+            stored["queue_pos"] = 0
+            return {"ok": True, "job": stored}
+
+        if safe_wait > 0:
+            deadline = time.monotonic() + safe_wait
+            with rec.updated_cond:
+                while rec.status not in TERMINAL_STATUSES:
+                    try:
+                        cur_size = os.path.getsize(rec.log_path)
+                    except OSError:
+                        cur_size = 0
+                    if cur_size > safe_offset:
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    rec.updated_cond.wait(timeout=rem)
+
+        chunk, next_off, fsize = self._read_log_chunk(
+            rec.log_path,
+            offset=safe_offset,
+            limit=safe_limit,
+        )
+        rt = self._get_node_runtime(rec.node)
+        qpos = 0
+        with rt.cond:
+            if rec.pool == "cpu_build" and rec.id in rt.cpu_queue:
+                qpos = list(rt.cpu_queue).index(rec.id) + 1
+            elif rec.pool == "gpu_exec" and rec.id in rt.gpu_queue:
+                qpos = list(rt.gpu_queue).index(rec.id) + 1
+
+        summary = rec.to_summary_dict(queue_pos=qpos)
+        summary["log_chunk"] = chunk
+        summary["next_offset"] = next_off
+        summary["eof"] = rec.status in TERMINAL_STATUSES and next_off >= fsize
+        return {"ok": True, "job": summary}
+
+    def _sync_single_node(
+        self,
+        cfg: FleetNodeConfig,
+        worktree: str,
+        *,
+        dest: str | None = None,
+        timeout_sec: float = DEFAULT_SYNC_TIMEOUT_SEC,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        wt = Path(worktree).expanduser().resolve()
+        if not wt.is_dir():
+            return {
+                "ok": False,
+                "error": f"worktree does not exist: {worktree}",
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+        if not cfg.enabled:
+            return {
+                "ok": False,
+                "error": f"node {cfg.node_id!r} is disabled",
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+        if cfg.transport == "local":
+            return {
+                "ok": True,
+                "method": "local_noop",
+                "dest": str(wt),
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+        if cfg.transport == "ssh":
+            remote_dest = dest or (f"{cfg.worktree_root.rstrip('/')}/{wt.name}" if cfg.worktree_root else "")
+            if not remote_dest:
+                return {
+                    "ok": False,
+                    "error": f"node {cfg.node_id!r} missing worktree_root/dest",
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                }
+            if cancel_event is not None and cancel_event.is_set():
+                return {
+                    "ok": False,
+                    "error": "sync cancelled after deadline",
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                }
+            self._ensure_ssh_master(cfg.ssh_target)
+            if cancel_event is not None and cancel_event.is_set():
+                return {
+                    "ok": False,
+                    "error": "sync cancelled after deadline",
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                }
+            return self._ssh_syncer(
+                cfg.ssh_target,
+                str(wt),
+                remote_dest,
+                control_dir=self._ssh_control_dir,
+                timeout_sec=timeout_sec,
+            )
+        if cfg.transport == "colab":
+            remote_dest = dest or (f"{cfg.worktree_root.rstrip('/')}/{wt.name}" if cfg.worktree_root else f"/content/{wt.name}")
+            return self._sync_colab_node(
+                cfg,
+                str(wt),
+                remote_dest,
+                timeout_sec=timeout_sec,
+                cancel_event=cancel_event,
+            )
+        return {
+            "ok": False,
+            "error": f"unsupported transport: {cfg.transport}",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    def _sync_colab_node(
+        self,
+        cfg: FleetNodeConfig,
+        local_worktree: str,
+        remote_dest: str,
+        *,
+        timeout_sec: float = DEFAULT_SYNC_TIMEOUT_SEC,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        colab_bin = self._colab_bin_resolver()
+        if not colab_bin:
+            return {
+                "ok": False,
+                "method": "colab_tar",
+                "error": "colab CLI not found",
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+        data, sha256 = _archive_worktree_bytes(local_worktree)
+        b64 = base64.b64encode(data).decode("ascii")
+        chunks = [b64[i: i + DEFAULT_COLAB_CHUNK_BYTES] for i in range(0, len(b64), DEFAULT_COLAB_CHUNK_BYTES)] or [""]
+        session = cfg.colab_session or cfg.node_id
+        kernel_lock = self._get_colab_kernel_lock(session)
+        if not kernel_lock.acquire(timeout=min(timeout_sec, 60.0)):
+            return {
+                "ok": False,
+                "method": "colab_tar",
+                "error": f"timeout waiting for Colab kernel mutex ({session})",
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+        try:
+            sync_started_mono = time.monotonic()
+            env = self._colab_env_builder()
+            tmp_b64 = f"/tmp/.rp_sync_{safe_job_id(Path(remote_dest).name)}.tar.gz.b64"
+            preexec = _make_linux_pdeathsig_preexec(os.getpid()) if os.name == "posix" else None
+
+            def _run_colab_snippet(snippet: str) -> tuple[bool, int, str, str]:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, -1, "", "colab sync cancelled after deadline"
+                with _get_session_lock(session):
+                    if (
+                        (cancel_event is not None and cancel_event.is_set())
+                        or _is_session_stopping(session)
+                        or _session_stopped_at(session) >= sync_started_mono
+                    ):
+                        return False, -1, "", f"Colab session {session} is stopping, stopped, or cancelled"
+                    proc = subprocess.Popen(
+                        [colab_bin, "exec", "-s", session, "--timeout", "60"],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=env,
+                        preexec_fn=preexec,
+                    )
+                    _register_own_colab_pid(proc.pid)
+                try:
+                    out, err = proc.communicate(input=snippet, timeout=min(60.0, timeout_sec))
+                    return True, int(proc.returncode), out or "", err or ""
+                except subprocess.TimeoutExpired:
+                    _terminate_process_group(proc, timeout_sec=1.0)
+                    return False, -1, "", f"colab sync timed out after {min(60.0, timeout_sec):.1f}s"
+                finally:
+                    _unregister_own_colab_pid(proc.pid)
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+
+            for idx, chunk in enumerate(chunks):
+                if cancel_event is not None and cancel_event.is_set():
+                    return {
+                        "ok": False,
+                        "method": "colab_tar",
+                        "error": "colab sync cancelled after deadline",
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    }
+                mode = "w" if idx == 0 else "a"
+                py = (
+                    f"open({tmp_b64!r}, {mode!r}).write({chunk!r})\n"
+                    f"print('CHUNK_OK={idx}')\n"
+                )
+                ran, rc, out, err = _run_colab_snippet(py)
+                if not ran or rc != 0 or f"CHUNK_OK={idx}" not in out:
+                    return {
+                        "ok": False,
+                        "method": "colab_tar",
+                        "error": ((err or out) or f"chunk {idx} failed").strip()[:400],
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    }
+
+            extract_py = (
+                "import base64, hashlib, io, os, tarfile\n"
+                f"with open({tmp_b64!r}, 'r') as f: raw = base64.b64decode(f.read())\n"
+                f"os.remove({tmp_b64!r})\n"
+                f"digest = hashlib.sha256(raw).hexdigest()\n"
+                f"assert digest == {sha256!r}, f'sha256 mismatch: {{digest}}'\n"
+                f"dest = {remote_dest!r}\n"
+                "os.makedirs(dest, exist_ok=True)\n"
+                "with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as tf:\n"
+                "    tf.extractall(dest)\n"
+                "print('SYNC_OK')\n"
+            )
+            ran, rc, out, err = _run_colab_snippet(extract_py)
+            ok = ran and rc == 0 and "SYNC_OK" in out
+            return {
+                "ok": ok,
+                "method": "colab_tar",
+                "dest": remote_dest,
+                "bytes": len(data),
+                "chunks": len(chunks),
+                "error": "" if ok else ((err or out) or "extract failed").strip()[:400],
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+        finally:
+            kernel_lock.release()
+
+    def sync_worktree(
+        self,
+        *,
+        worktree: str,
+        nodes: list[str] | None = None,
+        dest: str | None = None,
+        timeout_sec: float = DEFAULT_SYNC_TIMEOUT_SEC,
+    ) -> dict[str, Any]:
+        try:
+            timeout_f = float(timeout_sec)
+        except (TypeError, ValueError) as exc:
+            raise FleetValidationError(f"Invalid timeout_sec: {timeout_sec!r}", status_code=400, reason="invalid_timeout") from exc
+        if not math.isfinite(timeout_f) or timeout_f <= 0:
+            raise FleetValidationError(f"timeout_sec must be a finite positive number: {timeout_sec!r}", status_code=400, reason="invalid_timeout")
+        clean_wt = str(worktree or "").strip()
+        if not clean_wt:
+            raise FleetValidationError("Missing worktree path", status_code=400, reason="missing_worktree")
+        if not Path(clean_wt).expanduser().is_dir():
+            raise FleetValidationError(
+                f"worktree does not exist: {clean_wt}",
+                status_code=400,
+                reason="invalid_worktree",
+            )
+        with self._lock:
+            all_nodes = dict(self._nodes)
+        targets = [str(n).strip() for n in (nodes or []) if str(n).strip()]
+        if not targets:
+            targets = [nid for nid, cfg in all_nodes.items() if cfg.enabled]
+        for nid in targets:
+            if nid not in all_nodes:
+                raise FleetValidationError(
+                    f"Unknown fleet node: {nid!r}",
+                    status_code=404,
+                    reason="unknown_node",
+                )
+
+        results: dict[str, dict[str, Any]] = {}
+        res_lock = threading.Lock()
+        cancel_event = threading.Event()
+        threads: list[threading.Thread] = []
+
+        def _worker(cfg: FleetNodeConfig) -> None:
+            try:
+                res = self._sync_single_node(
+                    cfg,
+                    clean_wt,
+                    dest=dest,
+                    timeout_sec=timeout_f,
+                    cancel_event=cancel_event,
+                )
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)}
+            with res_lock:
+                results[cfg.node_id] = res
+
+        for nid in targets:
+            t = threading.Thread(target=_worker, args=(all_nodes[nid],), daemon=True)
+            threads.append(t)
+            t.start()
+        deadline = time.monotonic() + timeout_f + 10.0
+        for t in threads:
+            rem = max(0.0, deadline - time.monotonic())
+            t.join(timeout=rem)
+        cancel_event.set()
+
+        with res_lock:
+            for nid in targets:
+                if nid not in results:
+                    results[nid] = {"ok": False, "error": f"sync timed out after {timeout_f:.1f}s"}
+            all_ok = all(bool(results[nid].get("ok")) for nid in targets)
+        return {
+            "ok": all_ok,
+            "worktree": clean_wt,
+            "results": results,
+        }
+
+
+FLEET_MANAGER = FleetManager()

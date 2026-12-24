@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import subprocess
@@ -8,7 +9,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from server import __version__
 from server.colab_auth import COLAB_AUTH_MANAGER, ColabAuthManager
@@ -16,6 +17,14 @@ from server.colab_info import COLAB_POLLER, invalidate_colab_cli_options_cache
 from server.colab_setup import COLAB_SETUP_MANAGER, ColabSetupManager
 from server.dsh_setup import DSH_SETUP_MANAGER, DshSetupManager
 from server.engine import ACTIONS, ENGINE, PR_STATE_TRACKER, ROOT_DIR, log_perf
+from server.fleet import (
+    DEFAULT_LOG_LIMIT,
+    DEFAULT_SYNC_TIMEOUT_SEC,
+    DEFAULT_TIMEOUT_SEC,
+    FLEET_MANAGER,
+    FleetManager,
+    FleetValidationError,
+)
 from server.local_gpu import (
     LOCAL_GPU_MANAGER,
     MAX_HTTP_ACQUIRE_WAIT_SEC,
@@ -215,12 +224,14 @@ def create_sidecar_server(
     dsh_manager: DshSetupManager | None = None,
     colab_manager: ColabSetupManager | None = None,
     colab_auth_manager: ColabAuthManager | None = None,
+    fleet_manager: FleetManager | None = None,
 ) -> ThreadingHTTPServer:
     tracker = pr_tracker if pr_tracker is not None else PR_STATE_TRACKER
     local_gpu = gpu_manager if gpu_manager is not None else LOCAL_GPU_MANAGER
     dsh_mgr = dsh_manager if dsh_manager is not None else DSH_SETUP_MANAGER
     colab_mgr = colab_manager if colab_manager is not None else COLAB_SETUP_MANAGER
     colab_auth_mgr = colab_auth_manager if colab_auth_manager is not None else COLAB_AUTH_MANAGER
+    fleet_mgr = fleet_manager if fleet_manager is not None else FLEET_MANAGER
 
     class SidecarHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -238,7 +249,22 @@ def create_sidecar_server(
                 vals = parse_qs(parsed_url.query).get("token")
                 if vals:
                     provided = vals[0]
-            return provided == ui_token
+            try:
+                return hmac.compare_digest(provided.encode("utf-8"), ui_token.encode("utf-8"))
+            except Exception:
+                return False
+
+        def _validate_fleet_token(self) -> bool:
+            """Strict constant-time X-Sidecar-Token header check for ALL /fleet/* methods."""
+            if not ui_token:
+                return True
+            provided = self.headers.get("X-Sidecar-Token") or ""
+            if not provided:
+                return False
+            try:
+                return hmac.compare_digest(provided.encode("utf-8"), ui_token.encode("utf-8"))
+            except Exception:
+                return False
 
         def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
             self.send_response(status)
@@ -380,6 +406,45 @@ def create_sidecar_server(
                     sys.stderr.write(f"[review-pane-sidecar] GET /api/colab/auth/status error: {exc}\n")
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return
+            if parsed.path.startswith("/fleet/"):
+                if not self._validate_fleet_token():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                if parsed.path == "/fleet/nodes":
+                    t0 = time.perf_counter()
+                    qs = parse_qs(parsed.query)
+                    refresh_ssh = _parse_truthy(qs.get("refresh", [""])[0])
+                    try:
+                        result = fleet_mgr.get_nodes_state(refresh_ssh=refresh_ssh)
+                        self._send_json(200, result)
+                        log_perf("fleet/nodes", (time.perf_counter() - t0) * 1000, f"nodes={len(result.get('nodes') or {})}")
+                    except Exception as exc:
+                        sys.stderr.write(f"[review-pane-sidecar] GET /fleet/nodes error: {exc}\n")
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                if parsed.path.startswith("/fleet/jobs/"):
+                    job_id = unquote(parsed.path[len("/fleet/jobs/"):]).strip("/")
+                    if not job_id or "/" in job_id:
+                        self._send_json(400, {"ok": False, "error": "Invalid job id"})
+                        return
+                    qs = parse_qs(parsed.query)
+                    try:
+                        offset = int((qs.get("offset", ["0"])[0] or "0").strip())
+                        limit = int((qs.get("limit", [str(DEFAULT_LOG_LIMIT)])[0] or str(DEFAULT_LOG_LIMIT)).strip())
+                        wait_sec = float((qs.get("wait_sec", ["0"])[0] or "0").strip())
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": f"Invalid query parameter: {exc}"})
+                        return
+                    try:
+                        result = fleet_mgr.get_job(job_id, offset=offset, limit=limit, wait_sec=wait_sec)
+                        status_code = int(result.pop("_http_status", 200))
+                        self._send_json(status_code, result)
+                    except Exception as exc:
+                        sys.stderr.write(f"[review-pane-sidecar] GET /fleet/jobs/{job_id} error: {exc}\n")
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
             if parsed.path in ("/", "/index.html"):
                 t0 = time.perf_counter()
                 body = _get_sidecar_html_bytes()
@@ -388,9 +453,36 @@ def create_sidecar_server(
                 return
             self._send_json(404, {"error": "Not found"})
 
+        def do_DELETE(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path.startswith("/fleet/"):
+                if not self._validate_fleet_token():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                if parsed.path.startswith("/fleet/jobs/"):
+                    job_id = unquote(parsed.path[len("/fleet/jobs/"):]).strip("/")
+                    if not job_id or "/" in job_id:
+                        self._send_json(400, {"ok": False, "error": "Invalid job id"})
+                        return
+                    try:
+                        result = fleet_mgr.cancel_job(job_id)
+                        status_code = int(result.pop("_http_status", 200))
+                        self._send_json(status_code, result)
+                    except Exception as exc:
+                        sys.stderr.write(f"[review-pane-sidecar] DELETE /fleet/jobs/{job_id} error: {exc}\n")
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
+            self._send_json(404, {"error": "Not found"})
+
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
-            if not self._validate_token(parsed):
+            if parsed.path.startswith("/fleet/"):
+                if not self._validate_fleet_token():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+            elif not self._validate_token(parsed):
                 self._send_json(401, {"error": "unauthorized"})
                 return
 
@@ -402,6 +494,52 @@ def create_sidecar_server(
                 return
 
             try:
+                if parsed.path == "/fleet/sync":
+                    try:
+                        raw_timeout = data.get("timeout_sec", DEFAULT_SYNC_TIMEOUT_SEC)
+                        if raw_timeout is None or raw_timeout == "":
+                            sync_timeout = DEFAULT_SYNC_TIMEOUT_SEC
+                        else:
+                            sync_timeout = float(raw_timeout)
+                        result = fleet_mgr.sync_worktree(
+                            worktree=str(data.get("worktree") or ""),
+                            nodes=data.get("nodes") if isinstance(data.get("nodes"), list) else None,
+                            dest=str(data.get("dest") or "").strip() or None,
+                            timeout_sec=sync_timeout,
+                        )
+                        self._send_json(200 if result.get("ok") else 502, result)
+                        log_perf("fleet/sync", (time.perf_counter() - t0) * 1000)
+                    except FleetValidationError as exc:
+                        self._send_json(exc.status_code, {"ok": False, "reason": exc.reason, "error": str(exc)})
+                    except (TypeError, ValueError) as exc:
+                        self._send_json(400, {"ok": False, "reason": "invalid_timeout", "error": f"Invalid timeout_sec: {exc}"})
+                    return
+
+                if parsed.path == "/fleet/exec":
+                    try:
+                        result = fleet_mgr.submit_exec(
+                            node=data.get("node"),
+                            nodes=data.get("nodes") if isinstance(data.get("nodes"), list) else None,
+                            pool=data.get("pool"),
+                            needs_gpu=data.get("needs_gpu") if "needs_gpu" in data else None,
+                            cmd=data.get("cmd") if "cmd" in data else [],
+                            cwd=str(data.get("cwd") or ""),
+                            env=data.get("env") if isinstance(data.get("env"), dict) else None,
+                            gpu_index=data.get("gpu_index"),
+                            label=str(data.get("label") or ""),
+                            worktree=str(data.get("worktree") or ""),
+                            conversation_id=str(data.get("conversation_id") or ""),
+                            owner_pid=data.get("owner_pid"),
+                            timeout_sec=data.get("timeout_sec", DEFAULT_TIMEOUT_SEC),
+                            wait_sec=data.get("wait_sec", 0.0),
+                        )
+                        status_code = int(result.pop("_http_status", 202))
+                        self._send_json(status_code, result)
+                        log_perf("fleet/exec", (time.perf_counter() - t0) * 1000, f"status={status_code}")
+                    except FleetValidationError as exc:
+                        self._send_json(exc.status_code, {"ok": False, "reason": exc.reason, "error": str(exc)})
+                    return
+
                 if parsed.path == "/api/action":
                     name = str(data.get("name") or "")
                     arguments = data.get("arguments") or {}
@@ -697,6 +835,7 @@ def run_sidecar_server() -> None:
 
     ENGINE.start()
     LOCAL_GPU_MANAGER.set_on_state_change(ENGINE.trigger_refresh)
+    FLEET_MANAGER.set_on_state_change(ENGINE.trigger_refresh)
     _get_preload_bytes()
     _get_sidecar_html_bytes()
 

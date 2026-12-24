@@ -2261,6 +2261,105 @@ function renderGpuWaiterSummary(localGpu: any): string {
   return `<div class="gpu-waiters-line"><span class="pill pill-wait">排队中 (${waiterCount})</span>${items.join('')}${more}</div>`;
 }
 
+function formatElapsedSec(rawSec: number): string {
+  const sec = Math.max(0, Math.floor(Number(rawSec) || 0));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (mins < 60) return `${mins}m${String(remSec).padStart(2, '0')}s`;
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return `${hrs}h${String(remMin).padStart(2, '0')}m`;
+}
+
+function getFleetNodesList(snap: any): any[] {
+  const raw = snap?.fleet?.nodes;
+  if (!raw || typeof raw !== 'object') return [];
+  return Object.values(raw).filter((n: any) => n && typeof n === 'object');
+}
+
+function getFleetActiveJobs(node: any): any[] {
+  const jobs = node?.active_jobs;
+  return Array.isArray(jobs) ? jobs : [];
+}
+
+function renderFleetJobBadges(jobs: any[]): string {
+  if (!Array.isArray(jobs) || jobs.length === 0) return '';
+  return jobs
+    .slice(0, 4)
+    .map((j: any) => {
+      const pool = String(j?.pool || 'cpu_build');
+      const label = String(j?.label || j?.id || '').trim() || 'job';
+      const status = String(j?.status || 'running');
+      const elapsed = formatElapsedSec(Number(j?.elapsed_sec || 0));
+      const cls =
+        status === 'queued'
+          ? 'pill-wait'
+          : pool === 'gpu_exec'
+            ? 'pill-warn'
+            : 'pill-info';
+      const title = `${pool} · ${label} · ${status} · ${elapsed}`;
+      const text = `${pool} · ${label} · ${elapsed}`;
+      return `<span class="pill ${cls}" title="${esc(title)}">${esc(text)}</span>`;
+    })
+    .join('');
+}
+
+function renderFleetSshSection(snap: any): string {
+  const sshNodes = getFleetNodesList(snap).filter((n: any) => {
+    if (String(n?.transport || '') !== 'ssh') return false;
+    return Boolean(n?.enabled) || getFleetActiveJobs(n).length > 0;
+  });
+  if (sshNodes.length === 0) return '';
+
+  const cardsHtml = sshNodes
+    .map((n: any) => {
+      const id = String(n?.id || '');
+      const arch = String(n?.cuda_arch || '').trim();
+      const gpuIdx = n?.gpu_index;
+      const sshMaster = String(n?.ssh_master || 'unknown');
+      const sshPillCls =
+        sshMaster === 'alive'
+          ? 'pill-ok'
+          : sshMaster === 'stale' || sshMaster === 'error'
+            ? 'pill-err'
+            : 'pill-muted';
+      const cpuPool = n?.pools?.cpu_build || {};
+      const gpuPool = n?.pools?.gpu_exec || {};
+      const activeJobs = getFleetActiveJobs(n);
+      const hasBusy = Number(cpuPool.running || 0) > 0 || Number(gpuPool.running || 0) > 0;
+      const cardCls = hasBusy ? 'card-warn' : n?.enabled ? 'card-ok' : '';
+      const qTotal = Number(cpuPool.queued || 0) + Number(gpuPool.queued || 0);
+      const titleParts = [id];
+      if (gpuIdx !== null && gpuIdx !== undefined) titleParts.push(`GPU ${gpuIdx}`);
+      if (arch) titleParts.push(`sm_${arch.replace('.', '')}`);
+      const badgesHtml = renderFleetJobBadges(activeJobs);
+      return `
+        <div class="card ${cardCls}">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <div class="card-title">${esc(titleParts.join(' · '))}</div>
+              <div class="card-meta">
+                <span class="pill ${sshPillCls}">SSH ${esc(sshMaster)}</span>
+                <span class="pill pill-muted">cpu_build ${Number(cpuPool.running || 0)}/${Number(cpuPool.limit || 2)}</span>
+                <span class="pill pill-muted">gpu_exec ${Number(gpuPool.running || 0)}/${Number(gpuPool.limit || 1)}</span>
+                ${qTotal > 0 ? `<span class="pill pill-wait">排队 ${qTotal}</span>` : ''}
+                ${!n?.enabled ? '<span class="pill pill-muted">已禁用</span>' : ''}
+              </div>
+              ${badgesHtml ? `<div class="card-meta">${badgesHtml}</div>` : ''}
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="section-head"><span class="section-title">SSH 算力节点（${sshNodes.length}）</span></div>
+    <div class="card-list">${cardsHtml}</div>
+  `;
+}
+
 function renderLocalGpuSection(snap: any): string {
   const localGpu = snap.local_gpu || {
     ok: false,
@@ -2282,6 +2381,21 @@ function renderLocalGpuSection(snap: any): string {
   const hiddenBusyCount = Number(localGpu.hidden_busy_count || 0);
   const visibleGpus: any[] = localGpu.visible_gpus || [];
   const waitersHtml = renderGpuWaiterSummary(localGpu);
+  const localFleetNodes = getFleetNodesList(snap).filter(
+    (n: any) => String(n?.transport || '') === 'local',
+  );
+  const localCpuBuildJobs = localFleetNodes.flatMap((n: any) =>
+    getFleetActiveJobs(n).filter((j: any) => String(j?.pool || '') === 'cpu_build'),
+  );
+  const localCpuBadgesHtml = renderFleetJobBadges(localCpuBuildJobs);
+  const fleetGpuJobsForIdx = (gpuIdx: number): any[] =>
+    localFleetNodes.flatMap((n: any) =>
+      getFleetActiveJobs(n).filter(
+        (j: any) =>
+          String(j?.pool || '') === 'gpu_exec' &&
+          Number(j?.gpu_index ?? n?.gpu_index) === gpuIdx,
+      ),
+    );
 
   const headerHtml = `
     <div class="section-head">
@@ -2314,6 +2428,7 @@ function renderLocalGpuSection(snap: any): string {
     <div class="gpu-summary-line">
       已占用 ${heldCount} 张${leasedPart}${pendingPart} · 当前空闲 ${idleCount} 张（共 ${totalGpus} 张本地卡${hiddenPart}）
     </div>
+    ${localCpuBadgesHtml ? `<div class="gpu-waiters-line">${localCpuBadgesHtml}</div>` : ''}
   `;
 
   if (visibleGpus.length === 0) {
@@ -2348,6 +2463,7 @@ function renderLocalGpuSection(snap: any): string {
                   ${renderNumaBadge(g)}
                   <span>已占位 ${formatGib(heldMib)} GB · ${util}% 算力</span>
                   ${g.external_app_count > 0 ? `<span class="pill pill-warn">另有 ${g.external_app_count} 个外部进程</span>` : ''}
+                  ${renderFleetJobBadges(fleetGpuJobsForIdx(idx))}
                 </div>
                 ${subMeta ? `<div class="card-meta"><span>${esc(subMeta)}</span></div>` : ''}
               </div>
@@ -2388,6 +2504,7 @@ function renderLocalGpuSection(snap: any): string {
                   ${renderWorkloadClassBadge(lease)}
                   ${renderDrainingBadge(lease)}
                   ${willRehold ? '<span class="pill pill-info">完成后自动回占</span>' : ''}
+                  ${renderFleetJobBadges(fleetGpuJobsForIdx(idx))}
                 </div>
                 ${
                   leaseLabel
@@ -2457,6 +2574,7 @@ function renderLocalGpuSection(snap: any): string {
                 ${renderNumaBadge(g)}
                 <span>${formatGib(g.memory_free_mib)} / ${formatGib(g.memory_total_mib)} GB 空闲</span>
                 <span>${Number(g.utilization_gpu || 0)}% 算力</span>
+                ${renderFleetJobBadges(fleetGpuJobsForIdx(idx))}
               </div>
             </div>
             <div class="card-actions">
@@ -2852,6 +2970,14 @@ function renderColabTab(): string {
             if (kaSess?.ping_count > 0) {
               kaMetaParts.push(`已保活 ${kaSess.ping_count} 次`);
             }
+            const colabFleetJobs = getFleetNodesList(snap)
+              .filter(
+                (n: any) =>
+                  String(n?.transport || '') === 'colab' &&
+                  String(n?.colab_session || n?.id || '') === String(s.name || ''),
+              )
+              .flatMap((n: any) => getFleetActiveJobs(n));
+            const colabFleetBadgesHtml = renderFleetJobBadges(colabFleetJobs);
             return `
               <div class="card ${cardTone}">
                 <div class="card-top">
@@ -2862,6 +2988,7 @@ function renderColabTab(): string {
                       ${s.accelerator ? `<span class="pill pill-info">${esc(formatColabGpuLabel(s.accelerator, gpuSmMap, s.accelerator_sm))}</span>` : ''}
                       ${s.machine_shape === 'HIGH_MEM' ? '<span class="pill pill-muted">大内存</span>' : ''}
                       ${kaPill}
+                      ${colabFleetBadgesHtml}
                       ${s.created_at ? `<span>${relTime(s.created_at)}</span>` : ''}
                     </div>
                     ${renderColabUsageDetailHtml(s)}
@@ -3018,6 +3145,7 @@ function renderColabTab(): string {
     </div>
     ${colabSummaryHtml}
     ${liveHtml}
+    ${renderFleetSshSection(snap)}
     <div class="section-head"><span class="section-title">GPU 轮询申请任务</span></div>
     ${pollerHtml}
   `;

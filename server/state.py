@@ -40,10 +40,11 @@ class ReviewStateStore:
         conn = self._conn()
         if self.db_path.exists() and self.db_path.stat().st_size > 0:
             try:
-                row = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_state'"
-                ).fetchone()
-                if row is not None:
+                rows = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('pr_state', 'fleet_jobs')"
+                ).fetchall()
+                existing_tables = {str(r["name"]) for r in rows}
+                if "pr_state" in existing_tables and "fleet_jobs" in existing_tables:
                     if wal_path.exists() and wal_path.stat().st_size > 1_000_000:
                         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                     if self.db_path.stat().st_size > 512_000:
@@ -83,6 +84,31 @@ class ReviewStateStore:
                 updated_at REAL NOT NULL,
                 PRIMARY KEY (repo, pr_number)
             );
+            CREATE TABLE IF NOT EXISTS fleet_jobs (
+                id TEXT PRIMARY KEY,
+                node TEXT NOT NULL,
+                pool TEXT NOT NULL,
+                status TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                cmd_json TEXT NOT NULL DEFAULT '[]',
+                cwd TEXT NOT NULL DEFAULT '',
+                worktree TEXT NOT NULL DEFAULT '',
+                conversation_id TEXT NOT NULL DEFAULT '',
+                gpu_index INTEGER,
+                owner_pid INTEGER,
+                local_pid INTEGER,
+                remote_pgid INTEGER,
+                lease_id TEXT NOT NULL DEFAULT '',
+                colab_session TEXT NOT NULL DEFAULT '',
+                exit_code INTEGER,
+                error TEXT NOT NULL DEFAULT '',
+                log_path TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                started_at REAL,
+                finished_at REAL,
+                updated_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_fleet_jobs_status ON fleet_jobs (status);
             """
         )
 
@@ -267,6 +293,137 @@ class ReviewStateStore:
             self._conn().execute(
                 "DELETE FROM pr_state WHERE repo = ? AND pr_number = ?",
                 (repo, int(pr_number)),
+            )
+        except Exception:
+            pass
+
+    def upsert_fleet_job(self, job: dict[str, Any]) -> None:
+        job_id = str(job.get("id") or "").strip()
+        if not job_id:
+            return
+        now = time.time()
+        cmd = job.get("cmd")
+        cmd_json = (
+            json.dumps(cmd, ensure_ascii=False, separators=(",", ":"))
+            if isinstance(cmd, list)
+            else str(job.get("cmd_json") or "[]")
+        )
+        try:
+            conn = self._conn()
+            conn.execute(
+                """
+                INSERT INTO fleet_jobs (
+                    id, node, pool, status, label, cmd_json, cwd, worktree,
+                    conversation_id, gpu_index, owner_pid, local_pid, remote_pgid,
+                    lease_id, colab_session, exit_code, error, log_path,
+                    created_at, started_at, finished_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    status = excluded.status,
+                    label = excluded.label,
+                    gpu_index = excluded.gpu_index,
+                    owner_pid = excluded.owner_pid,
+                    local_pid = excluded.local_pid,
+                    remote_pgid = excluded.remote_pgid,
+                    lease_id = excluded.lease_id,
+                    colab_session = excluded.colab_session,
+                    exit_code = excluded.exit_code,
+                    error = excluded.error,
+                    log_path = excluded.log_path,
+                    started_at = excluded.started_at,
+                    finished_at = excluded.finished_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    job_id,
+                    str(job.get("node") or ""),
+                    str(job.get("pool") or ""),
+                    str(job.get("status") or ""),
+                    str(job.get("label") or ""),
+                    cmd_json,
+                    str(job.get("cwd") or ""),
+                    str(job.get("worktree") or ""),
+                    str(job.get("conversation_id") or ""),
+                    job.get("gpu_index"),
+                    job.get("owner_pid"),
+                    job.get("local_pid"),
+                    job.get("remote_pgid"),
+                    str(job.get("lease_id") or ""),
+                    str(job.get("colab_session") or ""),
+                    job.get("exit_code"),
+                    str(job.get("error") or ""),
+                    str(job.get("log_path") or ""),
+                    float(job.get("created_at") or now),
+                    float(job["started_at"]) if job.get("started_at") is not None else None,
+                    float(job["finished_at"]) if job.get("finished_at") is not None else None,
+                    now,
+                ),
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _row_to_fleet_job(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        raw_cmd = d.pop("cmd_json", "[]")
+        try:
+            cmd = json.loads(raw_cmd)
+            d["cmd"] = cmd if isinstance(cmd, list) else []
+        except Exception:
+            d["cmd"] = []
+        return d
+
+    def get_fleet_job(self, job_id: str) -> dict[str, Any] | None:
+        if not job_id:
+            return None
+        try:
+            row = self._conn().execute(
+                "SELECT * FROM fleet_jobs WHERE id = ?",
+                (str(job_id),),
+            ).fetchone()
+            return self._row_to_fleet_job(row) if row else None
+        except Exception:
+            return None
+
+    def list_fleet_jobs(
+        self,
+        statuses: tuple[str, ...] | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        try:
+            if statuses:
+                placeholders = ",".join("?" for _ in statuses)
+                rows = self._conn().execute(
+                    f"SELECT * FROM fleet_jobs WHERE status IN ({placeholders}) "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (*statuses, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = self._conn().execute(
+                    "SELECT * FROM fleet_jobs ORDER BY created_at DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                ).fetchall()
+            return [self._row_to_fleet_job(r) for r in rows]
+        except Exception:
+            return []
+
+    def list_active_fleet_jobs(self) -> list[dict[str, Any]]:
+        return self.list_fleet_jobs(
+            statuses=("queued", "running", "orphaned_reaping"),
+            limit=500,
+        )
+
+    def prune_fleet_jobs(self, keep: int = 500) -> None:
+        try:
+            self._conn().execute(
+                """
+                DELETE FROM fleet_jobs
+                WHERE status NOT IN ('queued', 'running', 'orphaned_reaping')
+                  AND id NOT IN (
+                      SELECT id FROM fleet_jobs ORDER BY created_at DESC LIMIT ?
+                  )
+                """,
+                (max(10, int(keep)),),
             )
         except Exception:
             pass
