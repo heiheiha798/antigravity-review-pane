@@ -494,6 +494,21 @@ def create_sidecar_server(
                 return
 
             try:
+                if parsed.path == "/fleet/reload":
+                    try:
+                        raw_refresh = data.get("refresh", False)
+                        refresh_flag = (
+                            _parse_bool_param(raw_refresh, default=False)
+                            if isinstance(raw_refresh, str)
+                            else bool(raw_refresh)
+                        )
+                        result = fleet_mgr.reload_nodes(refresh_ssh=refresh_flag)
+                        self._send_json(200, result)
+                        log_perf("fleet/reload", (time.perf_counter() - t0) * 1000, f"nodes={len(result.get('nodes') or {})}")
+                    except FleetValidationError as exc:
+                        self._send_json(exc.status_code, {"ok": False, "reason": exc.reason, "error": str(exc)})
+                    return
+
                 if parsed.path == "/fleet/sync":
                     try:
                         raw_timeout = data.get("timeout_sec", DEFAULT_SYNC_TIMEOUT_SEC)

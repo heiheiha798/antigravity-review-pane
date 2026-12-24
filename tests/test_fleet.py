@@ -980,6 +980,7 @@ class TestFleetHTTPAPI(unittest.TestCase):
                     ("GET", "/fleet/jobs/job-missing", None),
                     ("POST", "/fleet/sync?token=" + secret, {"worktree": str(wt), "nodes": ["loc"]}),
                     ("POST", "/fleet/exec?token=" + secret, {"node": "loc", "cmd": ["echo", "nope"]}),
+                    ("POST", "/fleet/reload?token=" + secret, {}),
                     ("DELETE", "/fleet/jobs/job-missing?token=" + secret, None),
                 ):
                     code, _ = _http_json(f"{base}{path}", method=method, token=None, body=payload)
@@ -3788,6 +3789,885 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                 self.assertNotIn("colab_local_timeout", fin["error"], fin)
             finally:
                 mgr.stop()
+
+
+class _StatefulFakeGPUManager(_FakeGPUManager):
+    def __init__(self, gpu_states: dict[int, dict[str, Any]] | None = None) -> None:
+        super().__init__()
+        self.gpu_states: dict[int, dict[str, Any]] = dict(gpu_states or {})
+
+    def get_state(self, force: bool = False) -> dict[str, Any]:
+        with self.lock:
+            gpus = []
+            for idx in sorted(self.gpu_states):
+                entry = dict(self.gpu_states[idx])
+                entry["index"] = idx
+                if idx in self.held_by_gpu:
+                    entry["is_leased"] = True
+                    entry["is_held"] = False
+                gpus.append(entry)
+            return {"ok": True, "available": True, "gpus": gpus, "visible_gpus": gpus}
+
+    def acquire_lease(self, **kwargs: Any) -> dict[str, Any]:
+        gpu_idx = kwargs.get("gpu_index")
+        with self.lock:
+            self.acquire_calls.append(dict(kwargs))
+            if gpu_idx is not None:
+                st = self.gpu_states.get(int(gpu_idx))
+                if int(gpu_idx) in self.held_by_gpu or (st is not None and st.get("is_leased")):
+                    return {"ok": False, "reason": "busy", "error": f"gpu {gpu_idx} busy"}
+                if st is not None and not st.get("is_held") and kwargs.get("held_only", True):
+                    return {"ok": False, "reason": "no_held_gpu", "error": f"gpu {gpu_idx} not held"}
+            self._seq += 1
+            lid = f"fake-lease-{self._seq}"
+            self.active_leases[lid] = dict(kwargs)
+            if gpu_idx is not None:
+                self.held_by_gpu[int(gpu_idx)] = lid
+            return {"ok": True, "lease_id": lid, "gpu_index": gpu_idx}
+
+
+class TestFleetReloadAndMultiGPU(unittest.TestCase):
+    def _write_cfg(self, path: Path, hosts: dict[str, Any]) -> Path:
+        path.write_text(json.dumps({"hosts": hosts}), encoding="utf-8")
+        return path
+
+    def _bump_write(self, path: Path, text: str, prev_mtime_ns: int) -> int:
+        path.write_text(text, encoding="utf-8")
+        st = path.stat()
+        if st.st_mtime_ns <= prev_mtime_ns:
+            new_ns = prev_mtime_ns + 10_000_000
+            os.utime(path, ns=(new_ns, new_ns))
+            st = path.stat()
+        return int(st.st_mtime_ns)
+
+    def test_auto_reload_on_mtime_change_preserves_inflight_jobs_and_invalid_json_failsafe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt = root / "wt"
+            wt.mkdir()
+            release_flag = root / "release_alpha"
+            started_flag = root / "alpha_started"
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "alpha": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                    "beta": {"enabled": False, "transport": "local", "gpu_mode": "dedicated"},
+                },
+            )
+            last_ns = int(cfg.stat().st_mtime_ns)
+            store = ReviewStateStore(root / "data")
+            mgr = FleetManager(
+                config_path=cfg,
+                store=store,
+                data_dir=root / "data",
+                register_colab_hook=False,
+            )
+            secret = "reload-test-token"
+            httpd = create_sidecar_server(port=0, ui_token=secret, fleet_manager=mgr)
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                # Start an in-flight job on alpha that waits for release_flag
+                py_wait = (
+                    "import pathlib, sys, time\n"
+                    "pathlib.Path(sys.argv[1]).write_text('1')\n"
+                    "rel = pathlib.Path(sys.argv[2])\n"
+                    "t0 = time.monotonic()\n"
+                    "while not rel.exists() and time.monotonic() - t0 < 10.0:\n"
+                    "    time.sleep(0.02)\n"
+                    "assert rel.exists()\n"
+                    "print('alpha-done')\n"
+                )
+                code, sub = _http_json(
+                    f"{base}/fleet/exec",
+                    method="POST",
+                    token=secret,
+                    body={"node": "alpha", "pool": "cpu_build", "cmd": [sys.executable, "-c", py_wait, str(started_flag), str(release_flag)]},
+                )
+                self.assertEqual(code, 202)
+                alpha_id = sub["job_id"]
+                deadline = time.monotonic() + 5.0
+                while not started_flag.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(started_flag.exists())
+
+                # Edit config on disk: enable beta and add gamma
+                last_ns = self._bump_write(
+                    cfg,
+                    json.dumps(
+                        {
+                            "hosts": {
+                                "alpha": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                                "beta": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                                "gamma": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                            }
+                        }
+                    ),
+                    last_ns,
+                )
+                # GET /fleet/nodes auto-reloads WITHOUT restarting or calling /fleet/reload
+                code, nodes_resp = _http_json(f"{base}/fleet/nodes", token=secret)
+                self.assertEqual(code, 200)
+                self.assertTrue(nodes_resp["nodes"]["beta"]["enabled"])
+                self.assertIn("gamma", nodes_resp["nodes"])
+                alpha_jobs = [j["id"] for j in nodes_resp["nodes"]["alpha"]["active_jobs"]]
+                self.assertIn(alpha_id, alpha_jobs)
+
+                # Add delta and immediately hit POST /fleet/exec (before calling /fleet/nodes)
+                last_ns = self._bump_write(
+                    cfg,
+                    json.dumps(
+                        {
+                            "hosts": {
+                                "alpha": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                                "beta": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                                "gamma": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                                "delta": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                            }
+                        }
+                    ),
+                    last_ns,
+                )
+                code, delta_exec = _http_json(
+                    f"{base}/fleet/exec",
+                    method="POST",
+                    token=secret,
+                    body={"node": "delta", "pool": "cpu_build", "cmd": [sys.executable, "-c", "print('delta-ok')"], "wait_sec": 5.0},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(delta_exec["status"], "succeeded")
+
+                # Add epsilon and immediately hit POST /fleet/sync (before calling /fleet/nodes)
+                last_ns = self._bump_write(
+                    cfg,
+                    json.dumps(
+                        {
+                            "hosts": {
+                                "alpha": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                                "beta": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                                "gamma": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                                "delta": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                                "epsilon": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                            }
+                        }
+                    ),
+                    last_ns,
+                )
+                code, sync_resp = _http_json(
+                    f"{base}/fleet/sync",
+                    method="POST",
+                    token=secret,
+                    body={"worktree": str(wt), "nodes": ["epsilon"]},
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(sync_resp["ok"])
+
+                # Temporarily write invalid JSON -> auto-reload keeps last-known-good; /fleet/reload returns 400
+                last_ns = self._bump_write(cfg, "{broken-json", last_ns)
+                stderr_buf: list[str] = []
+                with mock.patch("sys.stderr.write", side_effect=stderr_buf.append):
+                    code, safe_nodes = _http_json(f"{base}/fleet/nodes", token=secret)
+                    # Second call with same broken mtime_ns should NOT spam stderr
+                    code2, _ = _http_json(f"{base}/fleet/nodes", token=secret)
+                self.assertEqual(code, 200)
+                self.assertEqual(code2, 200)
+                self.assertEqual(len(stderr_buf), 1, f"expected single warning, got {stderr_buf!r}")
+                self.assertIn("epsilon", safe_nodes["nodes"])
+                self.assertIn(alpha_id, [j["id"] for j in safe_nodes["nodes"]["alpha"]["active_jobs"]])
+
+                code, bad_reload = _http_json(f"{base}/fleet/reload", method="POST", token=secret, body={})
+                self.assertEqual(code, 400)
+                self.assertEqual(bad_reload.get("reason"), "invalid_config")
+
+                # Fix JSON and call POST /fleet/reload explicitly -> 200 reloaded=True, in-flight job preserved
+                last_ns = self._bump_write(
+                    cfg,
+                    json.dumps(
+                        {
+                            "hosts": {
+                                "alpha": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                                "beta": {"enabled": False, "transport": "local", "gpu_mode": "dedicated"},
+                                "zeta": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"},
+                            }
+                        }
+                    ),
+                    last_ns,
+                )
+                code, ok_reload = _http_json(f"{base}/fleet/reload", method="POST", token=secret, body={})
+                self.assertEqual(code, 200)
+                self.assertTrue(ok_reload["ok"])
+                self.assertTrue(ok_reload["reloaded"])
+                self.assertFalse(ok_reload["nodes"]["beta"]["enabled"])
+                self.assertIn("zeta", ok_reload["nodes"])
+                self.assertIn(alpha_id, [j["id"] for j in ok_reload["nodes"]["alpha"]["active_jobs"]])
+
+                # Release alpha and confirm it finishes cleanly
+                release_flag.write_text("go")
+                fin = _wait_for_job(mgr, alpha_id, timeout_sec=5.0)
+                self.assertEqual(fin["status"], "succeeded", fin)
+            finally:
+                release_flag.write_text("go")
+                httpd.shutdown()
+                httpd.server_close()
+                t.join(timeout=2.0)
+
+    def test_auto_reload_when_config_appears_and_disappears(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            cfg = root / "hosts.json"
+            with mock.patch.object(Path, "home", return_value=fake_home):
+                with mock.patch.dict(
+                    os.environ,
+                    {"REVIEW_PANE_FLEET_CONFIG": "", "BRIDGEMOE_CROSS_HW_CONFIG": ""},
+                    clear=False,
+                ):
+                    mgr = FleetManager(config_path=cfg, data_dir=root / "data", register_colab_hook=False)
+                    self.assertEqual(mgr.get_nodes_state()["nodes"], {})
+                    cfg.write_text(json.dumps({"hosts": {"n1": {"enabled": True, "transport": "local"}}}), encoding="utf-8")
+                    self.assertIn("n1", mgr.get_nodes_state()["nodes"])
+                    cfg.unlink()
+                    self.assertEqual(mgr.get_nodes_state()["nodes"], {})
+
+    def test_multigpu_local_pool_parallel_auto_scheduling_and_queueing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "local-4090": {
+                        "enabled": True,
+                        "transport": "local",
+                        "gpu_index": 2,
+                        "gpu_indices": [2, 7],
+                        "forbid_gpus": [3],
+                        "gpu_mode": "held",
+                        "gpu_lease_cmd": ["placeholder"],
+                    }
+                },
+            )
+            fake_gpu = _StatefulFakeGPUManager(
+                {
+                    2: {"is_held": True, "is_leased": False, "is_pending_rehold": False, "is_idle": False},
+                    7: {"is_held": True, "is_leased": False, "is_pending_rehold": False, "is_idle": False},
+                }
+            )
+            store = ReviewStateStore(root / "data")
+            mgr = FleetManager(
+                config_path=cfg,
+                store=store,
+                gpu_manager=fake_gpu,  # type: ignore[arg-type]
+                data_dir=root / "data",
+                register_colab_hook=False,
+            )
+
+            secret = "multigpu-token"
+            httpd = create_sidecar_server(port=0, ui_token=secret, fleet_manager=mgr)
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                code, nodes_resp = _http_json(f"{base}/fleet/nodes", token=secret)
+                self.assertEqual(code, 200)
+                node_info = nodes_resp["nodes"]["local-4090"]
+                self.assertEqual(node_info["gpu_indices"], [2, 7])
+                self.assertEqual(node_info["pools"]["gpu_exec"]["limit"], 2)
+
+                barrier_dir = root / "barrier"
+                barrier_dir.mkdir()
+                events_file = root / "events.jsonl"
+                release_pair = root / "release_pair"
+
+                # Jobs 1 & 2 both wait until both are inside the critical section, proving true parallelism
+                py_pair = (
+                    "import json, os, pathlib, sys, time\n"
+                    "b = pathlib.Path(sys.argv[1]); ev = pathlib.Path(sys.argv[2]); rel = pathlib.Path(sys.argv[3]); tag = sys.argv[4]\n"
+                    "cvd = os.environ.get('CUDA_VISIBLE_DEVICES', '')\n"
+                    "with ev.open('a') as fh: fh.write(json.dumps({'ev':'start','tag':tag,'cvd':cvd}) + '\\n')\n"
+                    "(b / tag).write_text(cvd)\n"
+                    "t0 = time.monotonic()\n"
+                    "while not rel.exists() and time.monotonic() - t0 < 10.0:\n"
+                    "    time.sleep(0.02)\n"
+                    "with ev.open('a') as fh: fh.write(json.dumps({'ev':'end','tag':tag,'cvd':cvd}) + '\\n')\n"
+                    "print(f'{tag}:{cvd}')\n"
+                )
+                code1, r1 = _http_json(
+                    f"{base}/fleet/exec",
+                    method="POST",
+                    token=secret,
+                    body={"node": "local-4090", "needs_gpu": True, "cmd": [sys.executable, "-c", py_pair, str(barrier_dir), str(events_file), str(release_pair), "j1"]},
+                )
+                code2, r2 = _http_json(
+                    f"{base}/fleet/exec",
+                    method="POST",
+                    token=secret,
+                    body={"node": "local-4090", "needs_gpu": True, "cmd": [sys.executable, "-c", py_pair, str(barrier_dir), str(events_file), str(release_pair), "j2"]},
+                )
+                self.assertEqual(code1, 202)
+                self.assertEqual(code2, 202)
+
+                # Wait until BOTH j1 and j2 are concurrently running on GPU 2 and GPU 7
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if (barrier_dir / "j1").exists() and (barrier_dir / "j2").exists():
+                        break
+                    time.sleep(0.02)
+                self.assertTrue((barrier_dir / "j1").exists() and (barrier_dir / "j2").exists(), "j1 and j2 did not run in parallel!")
+
+                # Submit 3rd auto job -> MUST queue behind the 2 running slots
+                code3, r3 = _http_json(
+                    f"{base}/fleet/exec",
+                    method="POST",
+                    token=secret,
+                    body={"node": "local-4090", "needs_gpu": True, "cmd": [sys.executable, "-c", py_pair, str(barrier_dir), str(events_file), str(release_pair), "j3"]},
+                )
+                self.assertEqual(code3, 202)
+                time.sleep(0.15)
+                code, mid_nodes = _http_json(f"{base}/fleet/nodes", token=secret)
+                self.assertEqual(code, 200)
+                gpu_pool = mid_nodes["nodes"]["local-4090"]["pools"]["gpu_exec"]
+                self.assertEqual(gpu_pool["running"], 2)
+                self.assertEqual(gpu_pool["queued"], 1)
+                self.assertEqual(set(gpu_pool["holders"].keys()), {"2", "7"})
+                self.assertFalse((barrier_dir / "j3").exists(), "3rd job should be queued while 2 slots are busy")
+
+                # Release j1 & j2 -> j3 runs next
+                release_pair.write_text("go")
+                j1 = _wait_for_job(mgr, r1["job_id"])
+                j2 = _wait_for_job(mgr, r2["job_id"])
+                j3 = _wait_for_job(mgr, r3["job_id"])
+                self.assertEqual(j1["status"], "succeeded", j1)
+                self.assertEqual(j2["status"], "succeeded", j2)
+                self.assertEqual(j3["status"], "succeeded", j3)
+                self.assertEqual({j1["gpu_index"], j2["gpu_index"]}, {2, 7})
+                self.assertIn(j3["gpu_index"], {2, 7})
+                self.assertEqual((barrier_dir / "j1").read_text(), str(j1["gpu_index"]))
+                self.assertEqual((barrier_dir / "j2").read_text(), str(j2["gpu_index"]))
+                self.assertEqual((barrier_dir / "j3").read_text(), str(j3["gpu_index"]))
+
+                events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines()]
+                in_flight = 0
+                max_in_flight = 0
+                for rec in events:
+                    in_flight += 1 if rec["ev"] == "start" else -1
+                    max_in_flight = max(max_in_flight, in_flight)
+                self.assertEqual(max_in_flight, 2)
+                self.assertEqual(len(fake_gpu.acquire_calls), 3)
+                self.assertEqual(len(fake_gpu.release_calls), 3)
+                self.assertEqual(fake_gpu.held_by_gpu, {})
+            finally:
+                release_pair.write_text("go")
+                httpd.shutdown()
+                httpd.server_close()
+                t.join(timeout=2.0)
+
+    def test_multigpu_explicit_gpu_index_forbid_and_mutual_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "local-4090": {
+                        "enabled": True,
+                        "transport": "local",
+                        "gpu_index": 2,
+                        "gpu_indices": [2, 7],
+                        "forbid_gpus": [3],
+                        "gpu_mode": "held",
+                        "gpu_lease_cmd": ["placeholder"],
+                    }
+                },
+            )
+            fake_gpu = _FakeGPUManager()
+            mgr = FleetManager(
+                config_path=cfg,
+                gpu_manager=fake_gpu,  # type: ignore[arg-type]
+                data_dir=root / "data",
+                register_colab_hook=False,
+            )
+
+            # Reject forbidden, disallowed, and negative gpu_index
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(node="local-4090", needs_gpu=True, gpu_index=3, cmd=[sys.executable, "-c", "pass"])
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.reason, "forbidden_gpu")
+
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(node="local-4090", needs_gpu=True, gpu_index=5, cmd=[sys.executable, "-c", "pass"])
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.reason, "gpu_not_allowed")
+
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(node="local-4090", needs_gpu=True, gpu_index=-1, cmd=[sys.executable, "-c", "pass"])
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.reason, "invalid_gpu")
+
+            # Explicit gpu_index=7 targets GPU 7 exclusively
+            r7 = mgr.submit_exec(
+                node="local-4090",
+                needs_gpu=True,
+                gpu_index=7,
+                cmd=[sys.executable, "-c", "import os; print(os.environ['CUDA_VISIBLE_DEVICES'])"],
+                wait_sec=5.0,
+            )
+            j7 = _wait_for_job(mgr, r7["job_id"])
+            self.assertEqual(j7["status"], "succeeded", j7)
+            self.assertEqual(j7["gpu_index"], 7)
+            self.assertEqual(r7["gpu_index"], 7)
+            self.assertEqual(j7["log_chunk"].strip(), "7")
+
+            # Mix explicit gpu_index=2 (held open) + explicit gpu_index=2 (queued) + auto (runs immediately on GPU 7!)
+            started2 = root / "started2"
+            rel2 = root / "rel2"
+            py_hold = (
+                "import pathlib, sys, time\n"
+                "pathlib.Path(sys.argv[1]).write_text('1')\n"
+                "rel = pathlib.Path(sys.argv[2])\n"
+                "t0 = time.monotonic()\n"
+                "while not rel.exists() and time.monotonic() - t0 < 10.0:\n"
+                "    time.sleep(0.02)\n"
+            )
+            e1 = mgr.submit_exec(node="local-4090", needs_gpu=True, gpu_index=2, cmd=[sys.executable, "-c", py_hold, str(started2), str(rel2)])
+            deadline = time.monotonic() + 5.0
+            while not started2.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(started2.exists())
+
+            e2 = mgr.submit_exec(
+                node="local-4090",
+                needs_gpu=True,
+                gpu_index=2,
+                cmd=[sys.executable, "-c", "import time; print('e2')"],
+            )
+            auto_job = mgr.submit_exec(
+                node="local-4090",
+                needs_gpu=True,
+                cmd=[sys.executable, "-c", "import os; print(os.environ['CUDA_VISIBLE_DEVICES'])"],
+                wait_sec=5.0,
+            )
+            # Auto job MUST finish on GPU 7 while e1 is still holding GPU 2 and e2 is still queued for GPU 2!
+            auto_fin = _wait_for_job(mgr, auto_job["job_id"], timeout_sec=5.0)
+            self.assertEqual(auto_fin["status"], "succeeded", auto_fin)
+            self.assertEqual(auto_fin["gpu_index"], 7)
+            self.assertEqual(auto_fin["log_chunk"].strip(), "7")
+            self.assertEqual(mgr.get_job(e2["job_id"])["job"]["status"], "queued")
+
+            rel2.write_text("go")
+            self.assertEqual(_wait_for_job(mgr, e1["job_id"])["status"], "succeeded")
+            e2_fin = _wait_for_job(mgr, e2["job_id"])
+            self.assertEqual(e2_fin["status"], "succeeded")
+            self.assertEqual(e2_fin["gpu_index"], 2)
+
+    def test_multigpu_auto_prefers_idle_held_gpu_and_defers_gpu_template(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "local-4090": {
+                        "enabled": True,
+                        "transport": "local",
+                        "gpu_index": 2,
+                        "gpu_indices": [2, 7],
+                        "gpu_mode": "held",
+                        "gpu_lease_cmd": ["placeholder"],
+                        "env": {"MY_GPU": "{gpu}", "CUDA_VISIBLE_DEVICES": "{gpu}"},
+                    }
+                },
+            )
+            # GPU 2 is externally leased; GPU 7 is idle held -> auto job MUST pick GPU 7 immediately
+            fake_gpu = _StatefulFakeGPUManager(
+                {
+                    2: {"is_held": False, "is_leased": True, "is_pending_rehold": False, "is_idle": False},
+                    7: {"is_held": True, "is_leased": False, "is_pending_rehold": False, "is_idle": False},
+                }
+            )
+            mgr = FleetManager(
+                config_path=cfg,
+                gpu_manager=fake_gpu,  # type: ignore[arg-type]
+                data_dir=root / "data",
+                register_colab_hook=False,
+            )
+            res = mgr.submit_exec(
+                node="local-4090",
+                needs_gpu=True,
+                cmd=[sys.executable, "-c", "import os; print(os.environ['MY_GPU'] + ':' + os.environ['CUDA_VISIBLE_DEVICES'])"],
+                wait_sec=5.0,
+            )
+            fin = _wait_for_job(mgr, res["job_id"])
+            self.assertEqual(fin["status"], "succeeded", fin)
+            self.assertEqual(fin["gpu_index"], 7)
+            self.assertEqual(fin["log_chunk"].strip(), "7:7")
+            self.assertEqual([c["gpu_index"] for c in fake_gpu.acquire_calls], [7])
+
+            # Fallback test when GPUManager has no get_state() and GPU 2 returns busy from acquire_lease
+            fallback_gpu = _FakeGPUManager()
+            fallback_gpu.held_by_gpu[2] = "external-holder"
+            mgr2 = FleetManager(
+                config_path=cfg,
+                gpu_manager=fallback_gpu,  # type: ignore[arg-type]
+                data_dir=root / "data2",
+                register_colab_hook=False,
+            )
+            res2 = mgr2.submit_exec(
+                node="local-4090",
+                needs_gpu=True,
+                cmd=[sys.executable, "-c", "import os; print(os.environ['MY_GPU'] + ':' + os.environ['CUDA_VISIBLE_DEVICES'])"],
+                wait_sec=5.0,
+            )
+            fin2 = _wait_for_job(mgr2, res2["job_id"])
+            self.assertEqual(fin2["status"], "succeeded", fin2)
+            self.assertEqual(fin2["gpu_index"], 7)
+            self.assertEqual(fin2["log_chunk"].strip(), "7:7")
+
+    def test_multigpu_all_configured_gpus_forbidden_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "locked": {
+                        "enabled": True,
+                        "transport": "local",
+                        "gpu_indices": [2, 7],
+                        "forbid_gpus": [2, 7],
+                        "gpu_mode": "dedicated",
+                    }
+                },
+            )
+            mgr = FleetManager(config_path=cfg, data_dir=root / "data", register_colab_hook=False)
+            self.assertEqual(mgr.get_nodes_state()["nodes"]["locked"]["pools"]["gpu_exec"]["limit"], 0)
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(node="locked", needs_gpu=True, cmd=[sys.executable, "-c", "pass"])
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.reason, "forbidden_gpu")
+
+    def test_reload_rejects_null_hosts_and_detects_same_size_preserved_mtime(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {"nodeA": {"enabled": True, "transport": "local", "gpu_index": 2}},
+            )
+            orig_st = cfg.stat()
+            mgr = FleetManager(config_path=cfg, data_dir=root / "data", register_colab_hook=False)
+            self.assertEqual(mgr.get_nodes_state()["nodes"]["nodeA"]["gpu_index"], 2)
+
+            # Same-size rewrite with mtime_ns restored to original value MUST still reload (ctime_ns/ino)
+            same_size_text = json.dumps({"hosts": {"nodeA": {"enabled": True, "transport": "local", "gpu_index": 7}}})
+            self.assertEqual(len(same_size_text), len(cfg.read_text(encoding="utf-8")))
+            cfg.write_text(same_size_text, encoding="utf-8")
+            os.utime(cfg, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+            self.assertEqual(mgr.get_nodes_state()["nodes"]["nodeA"]["gpu_index"], 7)
+
+            # {"hosts": null} and {"hosts": null, "nodes": ...} MUST fail-safe & raise on strict reload
+            for bad_payload in ({"hosts": None}, {"nodes": None}, {"hosts": None, "nodes": {"x": {"transport": "local"}}}):
+                cfg.write_text(json.dumps(bad_payload), encoding="utf-8")
+                with mock.patch("sys.stderr.write"):
+                    self.assertIn("nodeA", mgr.get_nodes_state()["nodes"])
+                with self.assertRaises(FleetValidationError) as ctx:
+                    mgr.reload_nodes()
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertEqual(ctx.exception.reason, "invalid_config")
+
+    def test_removed_node_keeps_active_job_visible_and_ssh_reap_uses_original_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            release_flag = root / "release_rem"
+            started_flag = root / "started_rem"
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {"temp-local": {"enabled": True, "transport": "local", "gpu_mode": "dedicated"}},
+            )
+            mgr = FleetManager(config_path=cfg, data_dir=root / "data", register_colab_hook=False)
+            py_wait = (
+                "import pathlib, sys, time\n"
+                "pathlib.Path(sys.argv[1]).write_text('1')\n"
+                "rel = pathlib.Path(sys.argv[2])\n"
+                "t0 = time.monotonic()\n"
+                "while not rel.exists() and time.monotonic() - t0 < 10.0:\n"
+                "    time.sleep(0.02)\n"
+            )
+            sub = mgr.submit_exec(node="temp-local", pool="cpu_build", cmd=[sys.executable, "-c", py_wait, str(started_flag), str(release_flag)])
+            deadline = time.monotonic() + 5.0
+            while not started_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(started_flag.exists())
+
+            # Remove node from config while job is active -> still visible with removed=True
+            self._write_cfg(root / "hosts.json", {"other": {"enabled": True, "transport": "local"}})
+            nodes = mgr.get_nodes_state()["nodes"]
+            self.assertIn("temp-local", nodes)
+            self.assertTrue(nodes["temp-local"].get("removed"))
+            self.assertIn(sub["job_id"], [j["id"] for j in nodes["temp-local"]["active_jobs"]])
+            release_flag.write_text("go")
+            self.assertEqual(_wait_for_job(mgr, sub["job_id"])["status"], "succeeded")
+            self.assertNotIn("temp-local", mgr.get_nodes_state()["nodes"])
+
+            # SSH job retarget/removal: cancel_job MUST reap the original ssh_target
+            reaped_targets: list[str] = []
+            ssh_cfg = self._write_cfg(
+                root / "ssh_hosts.json",
+                {"ssh-box": {"enabled": True, "transport": "ssh", "ssh_target": "orig-host"}},
+            )
+            ssh_mgr = FleetManager(
+                config_path=ssh_cfg,
+                data_dir=root / "ssh_data",
+                ssh_master_warmer=lambda tgt, **kw: True,
+                remote_reaper=lambda tgt, jid, **kw: (reaped_targets.append(tgt) or {"ok": True}),
+                register_colab_hook=False,
+            )
+            with mock.patch("server.fleet.subprocess.Popen") as mock_popen:
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 424242
+                fake_proc.stdout = mock.MagicMock()
+                fake_proc.stdout.readline.side_effect = [b"", b""]
+                fake_proc.poll.return_value = None
+                fake_proc.wait.return_value = 0
+                gate = threading.Event()
+                started_ssh = threading.Event()
+
+                def _block_readline() -> bytes:
+                    started_ssh.set()
+                    gate.wait(timeout=5.0)
+                    return b""
+
+                fake_proc.stdout.readline.side_effect = _block_readline
+                mock_popen.return_value = fake_proc
+                ssh_sub = ssh_mgr.submit_exec(node="ssh-box", pool="cpu_build", cmd=["sleep", "60"])
+                self.assertTrue(started_ssh.wait(timeout=5.0))
+                # Retarget node to a DIFFERENT host and reload
+                self._write_cfg(
+                    root / "ssh_hosts.json",
+                    {"ssh-box": {"enabled": True, "transport": "ssh", "ssh_target": "new-host"}},
+                )
+                ssh_mgr.reload_config(strict=True)
+                cancel_res = ssh_mgr.cancel_job(ssh_sub["job_id"])
+                gate.set()
+                self.assertTrue(cancel_res["ok"])
+                self.assertEqual(reaped_targets, ["orig-host"])
+                _wait_for_job(ssh_mgr, ssh_sub["job_id"])
+
+    def test_multigpu_blocks_cmd_env_bypass_and_overrides_inherited_cvd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "local-4090": {
+                        "enabled": True,
+                        "transport": "local",
+                        "gpu_index": 2,
+                        "gpu_indices": [2, 7],
+                        "forbid_gpus": [3],
+                        "gpu_mode": "dedicated",
+                    }
+                },
+            )
+            mgr = FleetManager(config_path=cfg, data_dir=root / "data", register_colab_hook=False)
+
+            # Out-of-pool GPU in env or cmd -> gpu_not_allowed
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(
+                    node="local-4090",
+                    needs_gpu=True,
+                    env={"CUDA_VISIBLE_DEVICES": "5"},
+                    cmd=[sys.executable, "-c", "pass"],
+                )
+            self.assertEqual(ctx.exception.reason, "gpu_not_allowed")
+
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(
+                    node="local-4090",
+                    needs_gpu=True,
+                    cmd=[sys.executable, "train.py", "--gpu", "5"],
+                )
+            self.assertEqual(ctx.exception.reason, "gpu_not_allowed")
+
+            # Conflicting explicit gpu_index vs env/cmd -> gpu_conflict
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(
+                    node="local-4090",
+                    needs_gpu=True,
+                    gpu_index=2,
+                    env={"CUDA_VISIBLE_DEVICES": "7"},
+                    cmd=[sys.executable, "-c", "pass"],
+                )
+            self.assertEqual(ctx.exception.reason, "gpu_conflict")
+
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(
+                    node="local-4090",
+                    needs_gpu=True,
+                    gpu_index=2,
+                    cmd=[sys.executable, "train.py", "--gpu=7"],
+                )
+            self.assertEqual(ctx.exception.reason, "gpu_conflict")
+
+            # Auto job with explicit allowed literal CUDA_VISIBLE_DEVICES="7" pins slot to 7
+            pinned = mgr.submit_exec(
+                node="local-4090",
+                needs_gpu=True,
+                env={"CUDA_VISIBLE_DEVICES": "7"},
+                cmd=[sys.executable, "-c", "import os; print(os.environ['CUDA_VISIBLE_DEVICES'])"],
+                wait_sec=5.0,
+            )
+            self.assertEqual(pinned["gpu_index"], 7)
+            p_fin = _wait_for_job(mgr, pinned["job_id"])
+            self.assertEqual(p_fin["log_chunk"].strip(), "7")
+
+            # Auto job with multiple GPUs in cmd or CUDA_VISIBLE_DEVICES -> gpu_conflict
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(
+                    node="local-4090",
+                    needs_gpu=True,
+                    cmd=["env", "CUDA_VISIBLE_DEVICES=2,7", sys.executable, "-c", "pass"],
+                )
+            self.assertEqual(ctx.exception.reason, "gpu_conflict")
+
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(
+                    node="local-4090",
+                    needs_gpu=True,
+                    env={"CUDA_VISIBLE_DEVICES": "2,7"},
+                    cmd=[sys.executable, "-c", "pass"],
+                )
+            self.assertEqual(ctx.exception.reason, "gpu_conflict")
+
+            # Auto job with single allowed literal --gpu 7 in cmd pins slot to 7
+            pinned_cmd = mgr.submit_exec(
+                node="local-4090",
+                needs_gpu=True,
+                cmd=[sys.executable, "-c", "import os, sys; print(os.environ['CUDA_VISIBLE_DEVICES'], sys.argv[2])", "--gpu", "7"],
+                wait_sec=5.0,
+            )
+            self.assertEqual(pinned_cmd["gpu_index"], 7)
+            pc_fin = _wait_for_job(mgr, pinned_cmd["job_id"])
+            self.assertEqual(pc_fin["status"], "succeeded", pc_fin)
+            self.assertEqual(pc_fin["log_chunk"].strip(), "7 7")
+
+            # Inherited os.environ["CUDA_VISIBLE_DEVICES"]="5" on sidecar MUST be overwritten by allocated GPU
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "5"}, clear=False):
+                inh = mgr.submit_exec(
+                    node="local-4090",
+                    needs_gpu=True,
+                    gpu_index=7,
+                    cmd=[sys.executable, "-c", "import os; print(os.environ['CUDA_VISIBLE_DEVICES'])"],
+                    wait_sec=5.0,
+                )
+                inh_fin = _wait_for_job(mgr, inh["job_id"])
+            self.assertEqual(inh_fin["status"], "succeeded", inh_fin)
+            self.assertEqual(inh_fin["log_chunk"].strip(), "7")
+
+    def test_multigpu_queued_job_revalidates_after_reload_and_swap_respects_fifo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "local-4090": {
+                        "enabled": True,
+                        "transport": "local",
+                        "gpu_index": 2,
+                        "gpu_indices": [2, 7],
+                        "gpu_mode": "held",
+                        "gpu_lease_cmd": ["placeholder"],
+                    }
+                },
+            )
+            fake_gpu = _FakeGPUManager()
+            mgr = FleetManager(
+                config_path=cfg,
+                gpu_manager=fake_gpu,  # type: ignore[arg-type]
+                data_dir=root / "data",
+                register_colab_hook=False,
+            )
+
+            # 1) Queued explicit job for GPU 7 fails cleanly if reload forbids GPU 7 before it acquires
+            hold7 = root / "hold7"
+            rel7 = root / "rel7"
+            py_hold = (
+                "import pathlib, sys, time\n"
+                "pathlib.Path(sys.argv[1]).write_text('1')\n"
+                "rel = pathlib.Path(sys.argv[2])\n"
+                "t0 = time.monotonic()\n"
+                "while not rel.exists() and time.monotonic() - t0 < 10.0:\n"
+                "    time.sleep(0.02)\n"
+            )
+            j_hold = mgr.submit_exec(node="local-4090", needs_gpu=True, gpu_index=7, cmd=[sys.executable, "-c", py_hold, str(hold7), str(rel7)])
+            deadline = time.monotonic() + 5.0
+            while not hold7.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(hold7.exists())
+
+            j_q7 = mgr.submit_exec(node="local-4090", needs_gpu=True, gpu_index=7, cmd=[sys.executable, "-c", "print('should-not-run')"])
+            self.assertEqual(mgr.get_job(j_q7["job_id"])["job"]["status"], "queued")
+
+            self._write_cfg(
+                root / "hosts.json",
+                {
+                    "local-4090": {
+                        "enabled": True,
+                        "transport": "local",
+                        "gpu_index": 2,
+                        "gpu_indices": [2],
+                        "forbid_gpus": [7],
+                        "gpu_mode": "held",
+                        "gpu_lease_cmd": ["placeholder"],
+                    }
+                },
+            )
+            mgr.reload_config(strict=True)
+            rel7.write_text("go")
+            self.assertEqual(_wait_for_job(mgr, j_hold["job_id"])["status"], "succeeded")
+            q7_fin = _wait_for_job(mgr, j_q7["job_id"])
+            self.assertEqual(q7_fin["status"], "cancelled", q7_fin)
+            self.assertIn("no longer allowed", q7_fin["error"])
+
+            # 2) _try_switch_auto_gpu_slot MUST NOT steal a GPU reserved by an earlier queued explicit job
+            self._write_cfg(
+                root / "hosts.json",
+                {
+                    "local-4090": {
+                        "enabled": True,
+                        "transport": "local",
+                        "gpu_index": 2,
+                        "gpu_indices": [2, 7],
+                        "gpu_mode": "held",
+                        "gpu_lease_cmd": ["placeholder"],
+                    }
+                },
+            )
+            mgr.reload_config(strict=True)
+            cfg_obj = mgr._nodes["local-4090"]
+            rt = mgr._get_node_runtime("local-4090")
+            # Construct synthetic queue state under rt.cond
+            from server.fleet import _FleetJobRecord
+            rec_e = _FleetJobRecord(
+                id="e-old", node="local-4090", pool="gpu_exec", status="queued",
+                label="e-old", cmd=["true"], cwd="", env={}, worktree="", conversation_id="",
+                gpu_index=2, owner_pid=None, timeout_sec=10.0, colab_session="",
+                log_path=str(root / "e.log"), created_at=time.time(), queue_seq=1,
+            )
+            rec_j = _FleetJobRecord(
+                id="j-new", node="local-4090", pool="gpu_exec", status="running",
+                label="j-new", cmd=["true"], cwd="", env={}, worktree="", conversation_id="",
+                gpu_index=7, owner_pid=None, timeout_sec=10.0, colab_session="",
+                log_path=str(root / "j.log"), created_at=time.time(),
+                auto_gpu=True, auto_gpu_candidates=(2, 7), queue_seq=2,
+            )
+            with mgr._lock:
+                mgr._jobs["e-old"] = rec_e
+                mgr._jobs["j-new"] = rec_j
+            with rt.cond:
+                rt.gpu_queue.append("e-old")
+                rt.gpu_running_by_idx[7] = "j-new"
+            self.assertIsNone(mgr._try_switch_auto_gpu_slot(cfg_obj, rec_j, exclude={7}))
+            with rt.cond:
+                rt.gpu_queue.remove("e-old")
+                rt.gpu_running_by_idx.pop(7, None)
 
 
 if __name__ == "__main__":
