@@ -10,6 +10,7 @@ import io
 import json
 import math
 import os
+import selectors
 import shlex
 import subprocess
 import tarfile
@@ -34,14 +35,20 @@ from server.colab_info import (
     resolve_colab_bin,
 )
 from server.fleet_ssh import (
+    SyncProcTracker,
+    TrackedProc,
     build_remote_pgid_launcher,
     build_ssh_base_argv,
+    call_with_supported_kwargs,
     check_ssh_master,
     close_ssh_master,
+    communicate_with_cancel,
+    make_pdeathsig_preexec,
     parse_pgid_marker,
     reap_remote_pgid,
     safe_job_id,
     sync_worktree_ssh,
+    terminate_session_group,
     warm_ssh_master,
 )
 from server.local_gpu import (
@@ -407,6 +414,7 @@ class _FleetJobRecord:
     updated_cond: threading.Condition = dataclasses.field(default_factory=threading.Condition)
     log_write_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     proc: subprocess.Popen[Any] | None = None
+    proc_entry: TrackedProc | None = None
     cancel_reason: str = ""
     reaped: bool = False
 
@@ -585,7 +593,7 @@ class FleetManager:
         self._node_runtimes: dict[str, _NodeRuntime] = {}
         self._jobs: dict[str, _FleetJobRecord] = {}
         self._colab_kernel_locks: dict[str, threading.Lock] = {}
-        self._colab_procs: dict[str, dict[str, subprocess.Popen[Any]]] = {}
+        self._colab_procs: dict[str, dict[str, TrackedProc]] = {}
         self._ssh_status_cache: dict[str, tuple[float, str]] = {}
         self._ssh_probe_inflight: set[str] = set()
         self._seq = 0
@@ -1517,6 +1525,184 @@ class FleetManager:
             self._append_log(job, line)
         return parsed_exit
 
+    @staticmethod
+    def _acquire_lock_with_cancel(
+        lock: threading.Lock,
+        *,
+        deadline: float,
+        cancel_event: threading.Event | None = None,
+        poll_sec: float = 0.05,
+    ) -> bool:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            if lock.acquire(timeout=min(poll_sec, rem)):
+                return True
+
+    def _stream_colab_proc_with_deadline(
+        self,
+        job: _FleetJobRecord,
+        proc: subprocess.Popen[bytes],
+        *,
+        tracked: TrackedProc,
+        input_bytes: bytes,
+        deadline: float,
+        poll_sec: float = 0.05,
+    ) -> tuple[int | None, int]:
+        """Write stdin and stream stdout from a Colab client child with hard deadline.
+
+        Terminates the entire child process group immediately via ``tracked``
+        when ``job.cancel_event`` is set or ``deadline`` expires (even if the
+        Colab CLI ignores ``--timeout`` or a WebSocket stalls).
+        """
+        parsed_exit: int | None = None
+        sel = selectors.DefaultSelector()
+        stdin_view = memoryview(input_bytes) if input_bytes else None
+        stdin_sent = 0
+        line_buf = b""
+
+        def _handle_line(raw_line: bytes) -> None:
+            nonlocal parsed_exit
+            text_line = raw_line.decode("utf-8", errors="replace")
+            if text_line.strip().startswith(_COLAB_EXIT_MARKER):
+                raw_rc = text_line.strip()[len(_COLAB_EXIT_MARKER):].strip()
+                if raw_rc.lstrip("-").isdigit():
+                    parsed_exit = int(raw_rc)
+                return
+            self._append_log(job, raw_line)
+
+        def _abort_for_timeout() -> None:
+            with job.updated_cond:
+                if not job.cancel_reason:
+                    job.cancel_reason = f"timeout after {job.timeout_sec:.1f}s"
+                job.cancel_event.set()
+                job.updated_cond.notify_all()
+            tracked.terminate(timeout_sec=self._reap_grace_sec)
+            job.reaped = True
+
+        try:
+            if proc.stdin is not None:
+                if stdin_view is None:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        os.set_blocking(proc.stdin.fileno(), False)
+                        sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+                    except (OSError, ValueError):
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+
+            if proc.stdout is not None:
+                try:
+                    os.set_blocking(proc.stdout.fileno(), False)
+                    sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+                except (OSError, ValueError):
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+
+            while True:
+                if job.cancel_event.is_set():
+                    tracked.terminate(timeout_sec=self._reap_grace_sec)
+                    job.reaped = True
+                    break
+
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    _abort_for_timeout()
+                    break
+
+                if not sel.get_map():
+                    rc = tracked.poll()
+                    if rc is not None:
+                        break
+                    job.cancel_event.wait(timeout=min(poll_sec, max(0.005, rem)))
+                    continue
+
+                events = sel.select(timeout=min(poll_sec, max(0.005, rem)))
+                for key, _mask in events:
+                    tag = key.data
+                    pipe = key.fileobj
+                    if tag == "stdin":
+                        assert stdin_view is not None
+                        try:
+                            n = os.write(pipe.fileno(), stdin_view[stdin_sent: stdin_sent + 65536])
+                            stdin_sent += n
+                        except BlockingIOError:
+                            continue
+                        except (BrokenPipeError, OSError, ValueError):
+                            try:
+                                sel.unregister(pipe)
+                            except KeyError:
+                                pass
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                            continue
+                        if stdin_sent >= len(stdin_view):
+                            try:
+                                sel.unregister(pipe)
+                            except KeyError:
+                                pass
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    else:
+                        try:
+                            chunk = os.read(pipe.fileno(), 65536)
+                        except BlockingIOError:
+                            continue
+                        except (OSError, ValueError):
+                            chunk = b""
+                        if not chunk:
+                            if line_buf:
+                                _handle_line(line_buf)
+                                line_buf = b""
+                            try:
+                                sel.unregister(pipe)
+                            except KeyError:
+                                pass
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                        else:
+                            line_buf += chunk
+                            while True:
+                                nl = line_buf.find(b"\n")
+                                if nl < 0:
+                                    break
+                                raw_line = line_buf[: nl + 1]
+                                line_buf = line_buf[nl + 1:]
+                                _handle_line(raw_line)
+        finally:
+            for key in list(sel.get_map().values()):
+                try:
+                    sel.unregister(key.fileobj)
+                except KeyError:
+                    pass
+            sel.close()
+            if line_buf:
+                _handle_line(line_buf)
+
+        rc = tracked.poll()
+        if rc is None:
+            tracked.terminate(timeout_sec=self._reap_grace_sec)
+            job.reaped = True
+            rc = tracked.poll()
+        return parsed_exit, int(rc if rc is not None else -1)
+
     def _run_job_thread(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> None:
         acquired = False
         try:
@@ -1689,14 +1875,34 @@ class FleetManager:
                 )
         return [*prefix, *job.cmd]
 
-    def _ensure_ssh_master(self, ssh_target: str) -> None:
+    def _ensure_ssh_master(
+        self,
+        ssh_target: str,
+        *,
+        timeout_sec: float | None = None,
+        cancel_event: threading.Event | None = None,
+        proc_tracker: SyncProcTracker | None = None,
+    ) -> None:
         """Warm ControlMaster with DEVNULL stdio so piped job/sync subprocesses never become the master."""
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if timeout_sec is not None and timeout_sec <= 0:
+            return
         with self._lock:
             cached = self._ssh_status_cache.get(ssh_target)
         if cached is not None and cached[1] == "alive" and (time.monotonic() - cached[0]) < self._ssh_status_ttl_sec:
             return
         try:
-            ok = bool(self._ssh_master_warmer(ssh_target, control_dir=self._ssh_control_dir))
+            kwargs: dict[str, Any] = {"control_dir": self._ssh_control_dir}
+            if timeout_sec is not None:
+                kwargs["timeout_sec"] = min(15.0, float(timeout_sec))
+            if cancel_event is not None:
+                kwargs["cancel_event"] = cancel_event
+            if proc_tracker is not None:
+                kwargs["proc_tracker"] = proc_tracker
+            ok = bool(call_with_supported_kwargs(self._ssh_master_warmer, ssh_target, **kwargs))
+            if cancel_event is not None and cancel_event.is_set():
+                return
             with self._lock:
                 self._ssh_status_cache[ssh_target] = (time.monotonic(), "alive" if ok else "down")
         except Exception:
@@ -1795,6 +2001,9 @@ class FleetManager:
         kernel_lock = self._get_colab_kernel_lock(session)
         kernel_acquired = False
         proc: subprocess.Popen[bytes] | None = None
+        proc_entry: TrackedProc | None = None
+        exec_deadline = time.monotonic() + job.timeout_sec
+        final_status: tuple[str, str | None, int | None] | None = None
         try:
             # 1. For gpu_exec, hold cross-process flock + .meta.json under default_gpu_lock_dir()
             #    so ColabKeepaliveManager skips this session in <1ms without deadlocking stop_colab_session().
@@ -1811,89 +2020,122 @@ class FleetManager:
                 )
                 ok = flock_guard.acquire_wait(
                     cancel_event=job.cancel_event,
-                    deadline=time.monotonic() + job.timeout_sec,
+                    deadline=exec_deadline,
                 )
                 if not ok:
                     reason = job.cancel_reason or "timeout waiting for Colab GPU flock"
                     status = "cancelled" if job.cancel_event.is_set() else "timeout"
-                    self._set_job_status(job, status, error=reason, finished=True)
+                    final_status = (status, reason, None)
                     return
 
             # 2. Serialize all `colab exec` invocations per session via the Jupyter kernel mutex.
-            deadline = time.monotonic() + job.timeout_sec
             while not job.cancel_event.is_set():
-                if kernel_lock.acquire(timeout=0.1):
+                rem = exec_deadline - time.monotonic()
+                if rem <= 0:
+                    final_status = ("timeout", f"timeout waiting for Colab kernel mutex ({session})", None)
+                    return
+                if kernel_lock.acquire(timeout=min(0.1, rem)):
                     kernel_acquired = True
                     break
-                if time.monotonic() >= deadline:
-                    self._set_job_status(
-                        job,
-                        "timeout",
-                        error=f"timeout waiting for Colab kernel mutex ({session})",
-                        finished=True,
-                    )
-                    return
             if not kernel_acquired:
                 reason = job.cancel_reason or "cancelled"
                 status = "timeout" if reason.startswith("timeout") else "cancelled"
-                self._set_job_status(job, status, error=reason, finished=True)
+                final_status = (status, reason, None)
+                return
+
+            rem_exec = exec_deadline - time.monotonic()
+            if rem_exec <= 0:
+                final_status = ("timeout", f"timeout after {job.timeout_sec:.1f}s", None)
                 return
 
             py_code = _build_colab_exec_python(job.cmd, cwd=job.cwd or None, env=job.env or None)
             colab_env = self._colab_env_builder()
-            timeout_arg = str(max(10, int(round(job.timeout_sec))))
+            timeout_arg = str(max(10, int(round(rem_exec))))
             argv = [colab_bin, "exec", "-s", session, "--timeout", timeout_arg]
 
-            # 3. Briefly hold _get_session_lock(session) ONLY to check stopping/stopped state & spawn proc.
-            with _get_session_lock(session):
+            # 3. Acquire _get_session_lock(session) with bounded cancel-aware polling
+            #    ONLY to check stopping/stopped state & spawn proc.
+            sess_lock = _get_session_lock(session)
+            if not self._acquire_lock_with_cancel(
+                sess_lock,
+                deadline=exec_deadline,
+                cancel_event=job.cancel_event,
+            ):
+                if job.cancel_event.is_set():
+                    reason = job.cancel_reason or "cancelled"
+                    status = "timeout" if reason.startswith("timeout") else "cancelled"
+                    final_status = (status, reason, None)
+                else:
+                    final_status = ("timeout", f"timeout waiting for Colab session lock ({session})", None)
+                return
+            try:
                 stopped_at = _session_stopped_at(session)
                 if _is_session_stopping(session) or stopped_at >= job.created_mono or job.cancel_event.is_set():
                     reason = job.cancel_reason or f"Colab session {session} is stopping or stopped"
-                    self._set_job_status(job, "cancelled", error=reason, finished=True)
+                    final_status = ("cancelled", reason, None)
                     return
-                preexec = _make_linux_pdeathsig_preexec(os.getpid()) if os.name == "posix" else None
+                if time.monotonic() >= exec_deadline:
+                    final_status = ("timeout", f"timeout after {job.timeout_sec:.1f}s", None)
+                    return
+                preexec = make_pdeathsig_preexec(os.getpid())
                 proc = subprocess.Popen(
                     argv,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     env=colab_env,
+                    start_new_session=True,
                     preexec_fn=preexec,
                 )
+                proc_entry = TrackedProc(proc)
                 _register_own_colab_pid(proc.pid)
                 with job.updated_cond:
                     job.proc = proc
+                    job.proc_entry = proc_entry
                     job.local_pid = proc.pid
                 with self._lock:
-                    self._colab_procs.setdefault(session, {})[job.id] = proc
+                    self._colab_procs.setdefault(session, {})[job.id] = proc_entry
+            finally:
+                sess_lock.release()
             self._persist_job(job)
 
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.write(py_code.encode("utf-8"))
-                    proc.stdin.flush()
-                    proc.stdin.close()
-                except OSError:
-                    pass
-
-            if job.cancel_event.is_set():
-                _terminate_process_group(proc, timeout_sec=self._reap_grace_sec)
-                job.reaped = True
-
-            parsed_exit = self._stream_proc_output(job, proc, strip_exit_marker=True)
-            cli_rc = proc.wait()
+            parsed_exit, cli_rc = self._stream_colab_proc_with_deadline(
+                job,
+                proc,
+                tracked=proc_entry,
+                input_bytes=py_code.encode("utf-8"),
+                deadline=exec_deadline,
+            )
             rc = parsed_exit if parsed_exit is not None else cli_rc
 
             if job.cancel_event.is_set():
                 reason = job.cancel_reason or "cancelled"
                 status = "timeout" if reason.startswith("timeout") else "cancelled"
-                self._set_job_status(job, status, error=reason, exit_code=rc, finished=True)
+                final_status = (status, reason, rc)
             elif rc == 0:
-                self._set_job_status(job, "succeeded", exit_code=0, finished=True)
+                final_status = ("succeeded", None, 0)
             else:
-                self._set_job_status(job, "failed", exit_code=rc, finished=True)
+                final_status = ("failed", None, rc)
         finally:
             if proc is not None:
+                if proc_entry is not None:
+                    try:
+                        proc_entry.cleanup_if_alive(timeout_sec=self._reap_grace_sec)
+                        job.reaped = True
+                    except Exception:
+                        pass
+                    with proc_entry.lock:
+                        proc_entry.unregistered = True
+                else:
+                    try:
+                        terminate_session_group(
+                            proc,
+                            timeout_sec=self._reap_grace_sec,
+                            allow_reaped_pgid=True,
+                        )
+                        job.reaped = True
+                    except Exception:
+                        pass
                 _unregister_own_colab_pid(proc.pid)
                 for pipe in (proc.stdin, proc.stdout):
                     if pipe is not None:
@@ -1909,10 +2151,14 @@ class FleetManager:
                             self._colab_procs.pop(session, None)
             with job.updated_cond:
                 job.proc = None
+                job.proc_entry = None
             if kernel_acquired:
                 kernel_lock.release()
             if flock_guard is not None:
                 flock_guard.release()
+            if final_status is not None:
+                st, err_msg, exit_c = final_status
+                self._set_job_status(job, st, error=err_msg, exit_code=exit_c, finished=True)
 
     def cancel_job(self, job_id: str, *, reason: str = "cancelled by client") -> dict[str, Any]:
         with self._lock:
@@ -1941,6 +2187,7 @@ class FleetManager:
                 rec.cancel_reason = reason
             rec.cancel_event.set()
             proc = rec.proc
+            proc_entry = rec.proc_entry
             remote_pgid = rec.remote_pgid
             rec.updated_cond.notify_all()
 
@@ -1959,7 +2206,14 @@ class FleetManager:
                 pass
 
         reaped_local = False
-        if proc is not None:
+        if proc_entry is not None:
+            try:
+                proc_entry.terminate(timeout_sec=self._reap_grace_sec)
+                reaped_local = True
+            except Exception:
+                pass
+            rec.reaped = True
+        elif proc is not None:
             try:
                 _terminate_process_group(proc, timeout_sec=self._reap_grace_sec)
                 reaped_local = True
@@ -1995,7 +2249,7 @@ class FleetManager:
                 if rec.colab_session == target and rec.status in ACTIVE_STATUSES
             ]
             recs = [self._jobs[jid] for jid in job_ids if jid in self._jobs]
-            procs = list((self._colab_procs.get(target) or {}).values())
+            proc_entries = list((self._colab_procs.get(target) or {}).values())
 
         for rec in recs:
             with rec.updated_cond:
@@ -2003,9 +2257,9 @@ class FleetManager:
                     rec.cancel_reason = f"colab session {target} stopping"
                 rec.cancel_event.set()
                 rec.updated_cond.notify_all()
-        for proc in procs:
+        for entry in proc_entries:
             try:
-                _terminate_process_group(proc, timeout_sec=0.5)
+                entry.terminate(timeout_sec=0.5)
             except Exception:
                 pass
         for jid in job_ids:
@@ -2128,6 +2382,7 @@ class FleetManager:
         dest: str | None = None,
         timeout_sec: float = DEFAULT_SYNC_TIMEOUT_SEC,
         cancel_event: threading.Event | None = None,
+        proc_tracker: SyncProcTracker | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
         wt = Path(worktree).expanduser().resolve()
@@ -2158,25 +2413,49 @@ class FleetManager:
                     "error": f"node {cfg.node_id!r} missing worktree_root/dest",
                     "elapsed_ms": int((time.monotonic() - t0) * 1000),
                 }
+            sync_deadline = t0 + max(0.0, float(timeout_sec))
             if cancel_event is not None and cancel_event.is_set():
                 return {
                     "ok": False,
                     "error": "sync cancelled after deadline",
                     "elapsed_ms": int((time.monotonic() - t0) * 1000),
                 }
-            self._ensure_ssh_master(cfg.ssh_target)
+            rem_warm = sync_deadline - time.monotonic()
+            if rem_warm <= 0:
+                return {
+                    "ok": False,
+                    "error": f"sync timed out after {timeout_sec:.1f}s",
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                }
+            self._ensure_ssh_master(
+                cfg.ssh_target,
+                timeout_sec=min(15.0, rem_warm),
+                cancel_event=cancel_event,
+                proc_tracker=proc_tracker,
+            )
             if cancel_event is not None and cancel_event.is_set():
                 return {
                     "ok": False,
                     "error": "sync cancelled after deadline",
                     "elapsed_ms": int((time.monotonic() - t0) * 1000),
                 }
-            return self._ssh_syncer(
+            rem_sync = sync_deadline - time.monotonic()
+            if rem_sync <= 0:
+                return {
+                    "ok": False,
+                    "error": f"sync timed out after {timeout_sec:.1f}s",
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                }
+            return call_with_supported_kwargs(
+                self._ssh_syncer,
                 cfg.ssh_target,
                 str(wt),
                 remote_dest,
                 control_dir=self._ssh_control_dir,
-                timeout_sec=timeout_sec,
+                timeout_sec=rem_sync,
+                cancel_event=cancel_event,
+                proc_tracker=proc_tracker,
+                reap_grace_sec=min(1.0, self._reap_grace_sec),
             )
         if cfg.transport == "colab":
             remote_dest = dest or (f"{cfg.worktree_root.rstrip('/')}/{wt.name}" if cfg.worktree_root else f"/content/{wt.name}")
@@ -2186,6 +2465,7 @@ class FleetManager:
                 remote_dest,
                 timeout_sec=timeout_sec,
                 cancel_event=cancel_event,
+                proc_tracker=proc_tracker,
             )
         return {
             "ok": False,
@@ -2201,8 +2481,24 @@ class FleetManager:
         *,
         timeout_sec: float = DEFAULT_SYNC_TIMEOUT_SEC,
         cancel_event: threading.Event | None = None,
+        proc_tracker: SyncProcTracker | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
+        sync_deadline = t0 + max(0.0, float(timeout_sec))
+        if cancel_event is not None and cancel_event.is_set():
+            return {
+                "ok": False,
+                "method": "colab_tar",
+                "error": "colab sync cancelled after deadline",
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+        if time.monotonic() >= sync_deadline:
+            return {
+                "ok": False,
+                "method": "colab_tar",
+                "error": f"colab sync timed out after {timeout_sec:.1f}s",
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
         colab_bin = self._colab_bin_resolver()
         if not colab_bin:
             return {
@@ -2212,50 +2508,124 @@ class FleetManager:
                 "elapsed_ms": int((time.monotonic() - t0) * 1000),
             }
         data, sha256 = _archive_worktree_bytes(local_worktree)
+        if cancel_event is not None and cancel_event.is_set():
+            return {
+                "ok": False,
+                "method": "colab_tar",
+                "error": "colab sync cancelled after deadline",
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+        if time.monotonic() >= sync_deadline:
+            return {
+                "ok": False,
+                "method": "colab_tar",
+                "error": f"colab sync timed out after {timeout_sec:.1f}s",
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
         b64 = base64.b64encode(data).decode("ascii")
         chunks = [b64[i: i + DEFAULT_COLAB_CHUNK_BYTES] for i in range(0, len(b64), DEFAULT_COLAB_CHUNK_BYTES)] or [""]
         session = cfg.colab_session or cfg.node_id
         kernel_lock = self._get_colab_kernel_lock(session)
-        if not kernel_lock.acquire(timeout=min(timeout_sec, 60.0)):
-            return {
-                "ok": False,
-                "method": "colab_tar",
-                "error": f"timeout waiting for Colab kernel mutex ({session})",
-                "elapsed_ms": int((time.monotonic() - t0) * 1000),
-            }
+        lock_deadline = min(sync_deadline, t0 + 60.0)
+        kernel_acquired = False
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return {
+                    "ok": False,
+                    "method": "colab_tar",
+                    "error": "colab sync cancelled after deadline",
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                }
+            rem_lock = lock_deadline - time.monotonic()
+            if rem_lock <= 0:
+                return {
+                    "ok": False,
+                    "method": "colab_tar",
+                    "error": f"timeout waiting for Colab kernel mutex ({session})",
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                }
+            if kernel_lock.acquire(timeout=min(0.05, rem_lock)):
+                kernel_acquired = True
+                break
         try:
             sync_started_mono = time.monotonic()
             env = self._colab_env_builder()
             tmp_b64 = f"/tmp/.rp_sync_{safe_job_id(Path(remote_dest).name)}.tar.gz.b64"
-            preexec = _make_linux_pdeathsig_preexec(os.getpid()) if os.name == "posix" else None
+            preexec = make_pdeathsig_preexec(os.getpid())
+            reap_grace = min(1.0, self._reap_grace_sec)
 
             def _run_colab_snippet(snippet: str) -> tuple[bool, int, str, str]:
                 if cancel_event is not None and cancel_event.is_set():
                     return False, -1, "", "colab sync cancelled after deadline"
-                with _get_session_lock(session):
+                snippet_timeout = min(60.0, sync_deadline - time.monotonic())
+                if snippet_timeout <= 0:
+                    return False, -1, "", f"colab sync timed out after {timeout_sec:.1f}s"
+                tracked = None
+                sess_lock = _get_session_lock(session)
+                if not self._acquire_lock_with_cancel(
+                    sess_lock,
+                    deadline=min(sync_deadline, time.monotonic() + snippet_timeout),
+                    cancel_event=cancel_event,
+                ):
+                    msg = (
+                        "colab sync cancelled after deadline"
+                        if (cancel_event is not None and cancel_event.is_set())
+                        else f"timeout waiting for Colab session lock ({session})"
+                    )
+                    return False, -1, "", msg
+                try:
+                    snippet_timeout = min(60.0, sync_deadline - time.monotonic())
+                    if snippet_timeout <= 0:
+                        return False, -1, "", f"colab sync timed out after {timeout_sec:.1f}s"
                     if (
                         (cancel_event is not None and cancel_event.is_set())
                         or _is_session_stopping(session)
                         or _session_stopped_at(session) >= sync_started_mono
                     ):
                         return False, -1, "", f"Colab session {session} is stopping, stopped, or cancelled"
+                    timeout_arg = str(max(1, min(60, int(math.ceil(snippet_timeout)))))
                     proc = subprocess.Popen(
-                        [colab_bin, "exec", "-s", session, "--timeout", "60"],
+                        [colab_bin, "exec", "-s", session, "--timeout", timeout_arg],
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
-                        text=True,
                         env=env,
+                        start_new_session=True,
                         preexec_fn=preexec,
                     )
                     _register_own_colab_pid(proc.pid)
-                try:
-                    out, err = proc.communicate(input=snippet, timeout=min(60.0, timeout_sec))
-                    return True, int(proc.returncode), out or "", err or ""
-                except subprocess.TimeoutExpired:
-                    _terminate_process_group(proc, timeout_sec=1.0)
-                    return False, -1, "", f"colab sync timed out after {min(60.0, timeout_sec):.1f}s"
+                    if proc_tracker is not None:
+                        tracked = proc_tracker.register(proc)
+                    else:
+                        tracked = TrackedProc(proc)
                 finally:
+                    sess_lock.release()
+                try:
+                    completed, rc, out_b, err_b, stop_reason = communicate_with_cancel(
+                        proc,
+                        input_bytes=snippet.encode("utf-8"),
+                        timeout_sec=snippet_timeout,
+                        cancel_event=cancel_event,
+                        reap_grace_sec=reap_grace,
+                        tracked=tracked,
+                    )
+                    out = out_b.decode("utf-8", errors="replace")
+                    err = err_b.decode("utf-8", errors="replace")
+                    if not completed:
+                        msg = (
+                            "colab sync cancelled after deadline"
+                            if stop_reason == "cancelled"
+                            else f"colab sync timed out after {snippet_timeout:.1f}s"
+                        )
+                        return False, -1, out, msg
+                    return True, int(rc), out, err
+                finally:
+                    tracked.cleanup_if_alive(timeout_sec=reap_grace)
+                    if proc_tracker is not None:
+                        proc_tracker.unregister(proc)
+                    else:
+                        with tracked.lock:
+                            tracked.unregistered = True
                     _unregister_own_colab_pid(proc.pid)
                     for pipe in (proc.stdin, proc.stdout, proc.stderr):
                         if pipe is not None:
@@ -2310,7 +2680,8 @@ class FleetManager:
                 "elapsed_ms": int((time.monotonic() - t0) * 1000),
             }
         finally:
-            kernel_lock.release()
+            if kernel_acquired:
+                kernel_lock.release()
 
     def sync_worktree(
         self,
@@ -2319,6 +2690,7 @@ class FleetManager:
         nodes: list[str] | None = None,
         dest: str | None = None,
         timeout_sec: float = DEFAULT_SYNC_TIMEOUT_SEC,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         try:
             timeout_f = float(timeout_sec)
@@ -2350,7 +2722,8 @@ class FleetManager:
 
         results: dict[str, dict[str, Any]] = {}
         res_lock = threading.Lock()
-        cancel_event = threading.Event()
+        internal_cancel = threading.Event()
+        proc_tracker = SyncProcTracker()
         threads: list[threading.Thread] = []
 
         def _worker(cfg: FleetNodeConfig) -> None:
@@ -2360,7 +2733,8 @@ class FleetManager:
                     clean_wt,
                     dest=dest,
                     timeout_sec=timeout_f,
-                    cancel_event=cancel_event,
+                    cancel_event=internal_cancel,
+                    proc_tracker=proc_tracker,
                 )
             except Exception as exc:
                 res = {"ok": False, "error": str(exc)}
@@ -2371,21 +2745,48 @@ class FleetManager:
             t = threading.Thread(target=_worker, args=(all_nodes[nid],), daemon=True)
             threads.append(t)
             t.start()
-        deadline = time.monotonic() + timeout_f + 10.0
-        for t in threads:
-            rem = max(0.0, deadline - time.monotonic())
-            t.join(timeout=rem)
-        cancel_event.set()
 
+        join_grace = min(10.0, max(0.5, timeout_f * 0.25))
+        deadline = time.monotonic() + timeout_f + join_grace
+        cancelled_by_caller = False
+        while any(t.is_alive() for t in threads):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled_by_caller = True
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            wait_slice = min(0.05, rem)
+            for t in threads:
+                if t.is_alive():
+                    t.join(timeout=wait_slice)
+                    break
+
+        if any(t.is_alive() for t in threads) or cancelled_by_caller:
+            internal_cancel.set()
+            proc_tracker.terminate_all(timeout_sec=min(1.0, self._reap_grace_sec))
+            reap_deadline = time.monotonic() + max(1.0, self._reap_grace_sec + 1.0)
+            for t in threads:
+                if t.is_alive():
+                    t.join(timeout=max(0.0, reap_deadline - time.monotonic()))
+        else:
+            internal_cancel.set()
+
+        fallback_err = (
+            "sync cancelled"
+            if cancelled_by_caller
+            else f"sync timed out after {timeout_f:.1f}s"
+        )
         with res_lock:
-            for nid in targets:
-                if nid not in results:
-                    results[nid] = {"ok": False, "error": f"sync timed out after {timeout_f:.1f}s"}
-            all_ok = all(bool(results[nid].get("ok")) for nid in targets)
+            results_snapshot = {
+                nid: (dict(results[nid]) if nid in results else {"ok": False, "error": fallback_err})
+                for nid in targets
+            }
+            all_ok = all(bool(results_snapshot[nid].get("ok")) for nid in targets)
         return {
             "ok": all_ok,
             "worktree": clean_wt,
-            "results": results,
+            "results": results_snapshot,
         }
 
 
