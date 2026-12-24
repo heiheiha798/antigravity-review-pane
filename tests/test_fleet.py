@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -203,7 +204,8 @@ class TestFleetConfigAndSSH(unittest.TestCase):
             cwd="/tmp/my worktree",
             env={"FOO": "bar baz"},
         )
-        self.assertIn("setsid sh -c", script)
+        self.assertIn("setsid -w sh -c", script)
+        self.assertNotIn("&;", script)
         self.assertIn("__RP_PGID__=", script)
         self.assertIn("job-123.pgid", script)
         # shlex.quote wraps the `FOO=bar baz` token; check the quoted substring explicitly
@@ -220,6 +222,110 @@ class TestFleetConfigAndSSH(unittest.TestCase):
         self.assertIn('kill -TERM "-$PGID"', reap)
         self.assertIn('kill -KILL "-$PGID"', reap)
         self.assertIn('rm -f "$PGID_FILE"', reap)
+
+    def test_remote_pgid_launcher_real_sh_execution_and_signal_reap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pgid_path = str(Path(td) / "test.pgid")
+            pgid_dir = Path(td)
+
+            # 0) Syntax check with real /bin/sh -n including multi-line python3 payload + env + cwd
+            syntax_script = build_remote_pgid_launcher(
+                "job-syntax",
+                [sys.executable, "-c", "import sys\nprint('hello from multiline')\nsys.exit(0)"],
+                cwd=td,
+                env={"FOO": "bar baz"},
+                pgid_file=str(pgid_dir / "syntax.pgid"),
+            )
+            chk = subprocess.run(["/bin/sh", "-n", "-c", syntax_script], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, f"sh -n failed: {chk.stderr}")
+
+            # 1) Command exiting 0 (outer shell is session/PGID leader via start_new_session=True, matching sshd)
+            ok_script = build_remote_pgid_launcher(
+                "job-ok",
+                [sys.executable, "-c", "import os\nprint('out=' + os.environ['GREET'])"],
+                cwd=td,
+                env={"GREET": "hi world"},
+                pgid_file=pgid_path,
+            )
+            ok_proc = subprocess.run(
+                ["/bin/sh", "-c", ok_script],
+                capture_output=True,
+                text=True,
+                start_new_session=True,
+                timeout=10.0,
+            )
+            self.assertEqual(ok_proc.returncode, 0, f"stderr={ok_proc.stderr} stdout={ok_proc.stdout}")
+            ok_pgids = [parse_pgid_marker(line) for line in ok_proc.stdout.splitlines()]
+            ok_pgids = [p for p in ok_pgids if p is not None]
+            self.assertEqual(len(ok_pgids), 1, f"expected __RP_PGID__ in stdout={ok_proc.stdout!r}")
+            self.assertIn("out=hi world", ok_proc.stdout)
+            self.assertFalse(Path(pgid_path).exists(), "pgid file should be cleaned up on exit 0")
+
+            # 2) Command exiting 42 must propagate exact rc=42 (NOT rc=0 from setsid without -w!)
+            rc42_script = build_remote_pgid_launcher(
+                "job-42",
+                [sys.executable, "-c", "import sys; sys.exit(42)"],
+                pgid_file=pgid_path,
+            )
+            rc42_proc = subprocess.run(
+                ["/bin/sh", "-c", rc42_script],
+                capture_output=True,
+                text=True,
+                start_new_session=True,
+                timeout=10.0,
+            )
+            self.assertEqual(rc42_proc.returncode, 42, f"stderr={rc42_proc.stderr} stdout={rc42_proc.stdout}")
+            rc42_pgids = [parse_pgid_marker(line) for line in rc42_proc.stdout.splitlines()]
+            rc42_pgids = [p for p in rc42_pgids if p is not None]
+            self.assertEqual(len(rc42_pgids), 1, f"expected __RP_PGID__ in stdout={rc42_proc.stdout!r}")
+            self.assertFalse(Path(pgid_path).exists(), "pgid file should be cleaned up on exit 42")
+
+            # 3) Long-running sleep 30: SIGTERM to captured PGID kills child cleanly and exits non-zero
+            sleep_script = build_remote_pgid_launcher(
+                "job-sleep",
+                ["/bin/sh", "-c", "sleep 30"],
+                pgid_file=pgid_path,
+            )
+            proc = subprocess.Popen(
+                ["/bin/sh", "-c", sleep_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                assert proc.stdout is not None
+                pgid = None
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    pgid = parse_pgid_marker(line)
+                    if pgid is not None:
+                        break
+                self.assertIsNotNone(pgid, "failed to capture __RP_PGID__ for sleep job")
+                assert pgid is not None
+                self.assertNotEqual(pgid, proc.pid, "setsid -w should run child in a distinct session/PGID")
+                os.killpg(pgid, signal.SIGTERM)
+                rc = proc.wait(timeout=5.0)
+                self.assertNotEqual(rc, 0, f"expected non-zero exit after SIGTERM, got {rc}")
+                dead_deadline = time.monotonic() + 3.0
+                while time.monotonic() < dead_deadline:
+                    try:
+                        os.killpg(pgid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail(f"PGID {pgid} still alive after SIGTERM")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                for p in (proc.stdout, proc.stderr):
+                    if p is not None:
+                        p.close()
 
     def test_warm_ssh_master_uses_devnull_and_rsync_uses_secluded_args(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2078,6 +2184,344 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
                 fake_proc.stdout.close.assert_called_once()
                 fake_proc.stderr.close.assert_called_once()
                 fake_proc.wait.assert_called_once_with(timeout=0.2)
+
+    def test_colab_kernel_lock_wait_does_not_burn_exec_deadline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lock_dir = root / "gpu_locks"
+            fake_colab = root / "fake_colab_exec.py"
+            fake_colab.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "code = sys.stdin.read()\n"
+                "ns = {'__name__': '__main__'}\n"
+                "exec(compile(code, '<mock_colab>', 'exec'), ns)\n",
+                encoding="utf-8",
+            )
+            fake_colab.chmod(0o755)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-q": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "queue-deadline-l4",
+                        "gpu_index": 0,
+                    }
+                },
+            )
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                colab_lock_dir=lock_dir,
+                colab_bin_resolver=lambda: str(fake_colab),
+                colab_env_builder=lambda: {**os.environ, "HOME": str(root / "fake_home")},
+                watchdog_interval_sec=0.1,
+                register_colab_hook=False,
+            )
+            mgr.start()
+            try:
+                # 1) Long gpu_exec holds kernel_lock for 1.5s; short cpu_build (timeout_sec=1.0)
+                #    queued behind it must NOT time out while waiting for kernel_lock.
+                gpu_sub = mgr.submit_exec(
+                    node="colab-q",
+                    pool="gpu_exec",
+                    cmd=[sys.executable, "-c", "import time; time.sleep(1.5); print('gpu-done')"],
+                    label="gpu-holder",
+                    timeout_sec=10.0,
+                )
+                time.sleep(0.15)
+                cpu_sub = mgr.submit_exec(
+                    node="colab-q",
+                    pool="cpu_build",
+                    cmd=[sys.executable, "-c", "print('cleanup-ok')"],
+                    label="short-cleanup",
+                    timeout_sec=1.0,
+                )
+                gpu_fin = _wait_for_job(mgr, gpu_sub["job_id"], timeout_sec=6.0)
+                cpu_fin = _wait_for_job(mgr, cpu_sub["job_id"], timeout_sec=6.0)
+                self.assertEqual(gpu_fin["status"], "succeeded", gpu_fin)
+                self.assertEqual(cpu_fin["status"], "succeeded", cpu_fin)
+                self.assertEqual(cpu_fin["exit_code"], 0)
+                cpu_log = mgr.get_job(cpu_sub["job_id"])["job"]["log_chunk"]
+                self.assertIn("cleanup-ok", cpu_log)
+                self.assertNotIn("__RP_START__", cpu_log)
+
+                # 2) Explicit short queue_timeout_sec bounds kernel_lock wait cleanly.
+                lk = mgr._get_colab_kernel_lock("queue-deadline-l4")
+                self.assertTrue(lk.acquire(timeout=1.0))
+                try:
+                    qt_sub = mgr.submit_exec(
+                        node="colab-q",
+                        pool="cpu_build",
+                        cmd=[sys.executable, "-c", "print('never')"],
+                        label="queue-timeout",
+                        timeout_sec=5.0,
+                        queue_timeout_sec=0.3,
+                    )
+                    qt_fin = _wait_for_job(mgr, qt_sub["job_id"], timeout_sec=3.0)
+                    self.assertEqual(qt_fin["status"], "timeout", qt_fin)
+                    self.assertIn("kernel mutex", qt_fin["error"])
+                finally:
+                    lk.release()
+            finally:
+                mgr.stop()
+
+    def test_colab_transient_retry_pre_exec_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lock_dir = root / "gpu_locks"
+            pre_calls = root / "pre_calls.txt"
+            pre_effect = root / "pre_effect.txt"
+            post_calls = root / "post_calls.txt"
+            post_effect = root / "post_effect.txt"
+
+            fake_pre = root / "fake_colab_pre_drop.py"
+            fake_pre.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                f"calls_p = pathlib.Path({str(pre_calls)!r})\n"
+                "n = len(calls_p.read_text().splitlines()) + 1 if calls_p.exists() else 1\n"
+                "calls_p.write_text((calls_p.read_text() if calls_p.exists() else '') + f'{n}\\n')\n"
+                "code = sys.stdin.read()\n"
+                "if n == 1:\n"
+                "    sys.stdout.write('RuntimeError: Connection was lost.\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    sys.exit(1)\n"
+                "ns = {'__name__': '__main__'}\n"
+                "exec(compile(code, '<mock_colab>', 'exec'), ns)\n",
+                encoding="utf-8",
+            )
+            fake_pre.chmod(0o755)
+
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-r": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "retry-l4",
+                        "gpu_index": 0,
+                    }
+                },
+            )
+            mgr_pre = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data_pre",
+                colab_lock_dir=lock_dir,
+                colab_bin_resolver=lambda: str(fake_pre),
+                colab_env_builder=lambda: {**os.environ, "HOME": str(root / "fake_home_pre")},
+                register_colab_hook=False,
+            )
+            with mock.patch("server.fleet.random.uniform", return_value=0.05):
+                sub_pre = mgr_pre.submit_exec(
+                    node="colab-r",
+                    pool="cpu_build",
+                    cmd=[
+                        sys.executable,
+                        "-c",
+                        (
+                            f"import pathlib; p = pathlib.Path({str(pre_effect)!r}); "
+                            "p.write_text((p.read_text() if p.exists() else '') + 'ran\\n'); "
+                            "print('retry-succeeded')"
+                        ),
+                    ],
+                    timeout_sec=10.0,
+                )
+                fin_pre = _wait_for_job(mgr_pre, sub_pre["job_id"], timeout_sec=6.0)
+            self.assertEqual(fin_pre["status"], "succeeded", fin_pre)
+            self.assertEqual(fin_pre["exit_code"], 0)
+            self.assertEqual(len(pre_calls.read_text().splitlines()), 2)
+            self.assertEqual(len(pre_effect.read_text().splitlines()), 1)
+            log_pre = mgr_pre.get_job(sub_pre["job_id"])["job"]["log_chunk"]
+            self.assertIn("retrying (2/3)", log_pre)
+            self.assertIn("retry-succeeded", log_pre)
+            self.assertNotIn("__RP_START__", log_pre)
+
+            # Post-start disconnect (after __RP_START__) must NOT retry / double-execute!
+            fake_post = root / "fake_colab_post_drop.py"
+            fake_post.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                f"calls_p = pathlib.Path({str(post_calls)!r})\n"
+                "n = len(calls_p.read_text().splitlines()) + 1 if calls_p.exists() else 1\n"
+                "calls_p.write_text((calls_p.read_text() if calls_p.exists() else '') + f'{n}\\n')\n"
+                "code = sys.stdin.read()\n"
+                "ns = {'__name__': '__main__'}\n"
+                "exec(compile(code, '<mock_colab>', 'exec'), ns)\n"
+                "sys.stdout.write('RuntimeError: Connection was lost.\\n')\n"
+                "sys.stdout.flush()\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_post.chmod(0o755)
+            # Replace wrapper so it omits __RP_EXIT__ to mimic mid-command drop AFTER __RP_START__
+            mgr_post = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data_post",
+                colab_lock_dir=lock_dir,
+                colab_bin_resolver=lambda: str(fake_post),
+                colab_env_builder=lambda: dict(os.environ),
+                register_colab_hook=False,
+            )
+            with mock.patch(
+                "server.fleet._build_colab_exec_python",
+                return_value=(
+                    "import pathlib, sys\n"
+                    "print('__RP_START__', flush=True)\n"
+                    f"p = pathlib.Path({str(post_effect)!r})\n"
+                    "p.write_text((p.read_text() if p.exists() else '') + 'ran\\n')\n"
+                ),
+            ):
+                sub_post = mgr_post.submit_exec(
+                    node="colab-r",
+                    pool="cpu_build",
+                    cmd=[sys.executable, "-c", "print('unused')"],
+                    timeout_sec=10.0,
+                )
+                fin_post = _wait_for_job(mgr_post, sub_post["job_id"], timeout_sec=6.0)
+            self.assertEqual(fin_post["status"], "failed", fin_post)
+            self.assertEqual(fin_post["exit_code"], 1)
+            self.assertEqual(len(post_calls.read_text().splitlines()), 1, "post-start drop must NOT retry")
+            self.assertEqual(len(post_effect.read_text().splitlines()), 1, "user command must NOT double-execute")
+
+            # 3) Marker-lost-after-remote-start: attempt 1 executes code (creating atomic guard file)
+            #    but drops stdout before __RP_START__ reaches client; attempt 2 must see FileExistsError
+            #    on the remote guard, emit __RP_ALREADY_STARTED__, and NEVER double-execute!
+            lost_calls = root / "lost_calls.txt"
+            lost_effect = root / "lost_effect.txt"
+            fake_lost = root / "fake_colab_marker_lost.py"
+            fake_lost.write_text(
+                f"#!{sys.executable}\n"
+                "import io, pathlib, sys\n"
+                f"calls_p = pathlib.Path({str(lost_calls)!r})\n"
+                "n = len(calls_p.read_text().splitlines()) + 1 if calls_p.exists() else 1\n"
+                "calls_p.write_text((calls_p.read_text() if calls_p.exists() else '') + f'{n}\\n')\n"
+                "code = sys.stdin.read()\n"
+                "if n == 1:\n"
+                "    # Execute remote wrapper with suppressed stdout to simulate WebSocket drop before __RP_START__ arrives\n"
+                "    old_out = sys.stdout\n"
+                "    sys.stdout = io.StringIO()\n"
+                "    try:\n"
+                "        exec(compile(code, '<mock_colab>', 'exec'), {'__name__': '__main__'})\n"
+                "    finally:\n"
+                "        sys.stdout = old_out\n"
+                "    sys.stdout.write('RuntimeError: Connection was lost.\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    sys.exit(1)\n"
+                "exec(compile(code, '<mock_colab>', 'exec'), {'__name__': '__main__'})\n",
+                encoding="utf-8",
+            )
+            fake_lost.chmod(0o755)
+            mgr_lost = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data_lost",
+                colab_lock_dir=lock_dir,
+                colab_bin_resolver=lambda: str(fake_lost),
+                colab_env_builder=lambda: {**os.environ, "HOME": str(root / "fake_home")},
+                register_colab_hook=False,
+            )
+            with mock.patch("server.fleet.random.uniform", return_value=0.05):
+                sub_lost = mgr_lost.submit_exec(
+                    node="colab-r",
+                    pool="cpu_build",
+                    cmd=[
+                        sys.executable,
+                        "-c",
+                        (
+                            f"import pathlib; p = pathlib.Path({str(lost_effect)!r}); "
+                            "p.write_text((p.read_text() if p.exists() else '') + 'ran\\n'); "
+                            "print('should-run-once')"
+                        ),
+                    ],
+                    timeout_sec=10.0,
+                )
+                fin_lost = _wait_for_job(mgr_lost, sub_lost["job_id"], timeout_sec=6.0)
+            self.assertEqual(fin_lost["status"], "failed", fin_lost)
+            self.assertIn("already started", fin_lost["error"])
+            self.assertEqual(len(lost_calls.read_text().splitlines()), 2)
+            self.assertEqual(len(lost_effect.read_text().splitlines()), 1, "marker loss must NOT double-execute")
+            lost_log = mgr_lost.get_job(sub_lost["job_id"])["job"]["log_chunk"]
+            self.assertNotIn("__RP_ALREADY_STARTED__", lost_log)
+
+            # 4) Max-retry bound: persistent pre-exec drop stops after 1 + 2 = 3 attempts
+            max_calls = root / "max_calls.txt"
+            fake_always_drop = root / "fake_colab_always_drop.py"
+            fake_always_drop.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                f"calls_p = pathlib.Path({str(max_calls)!r})\n"
+                "n = len(calls_p.read_text().splitlines()) + 1 if calls_p.exists() else 1\n"
+                "calls_p.write_text((calls_p.read_text() if calls_p.exists() else '') + f'{n}\\n')\n"
+                "_ = sys.stdin.read()\n"
+                "sys.stdout.write('urllib3 ReadTimeout: Read timed out. (read timeout=10)\\n')\n"
+                "sys.stdout.flush()\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_always_drop.chmod(0o755)
+            mgr_max = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data_max",
+                colab_lock_dir=lock_dir,
+                colab_bin_resolver=lambda: str(fake_always_drop),
+                colab_env_builder=lambda: dict(os.environ),
+                register_colab_hook=False,
+            )
+            with mock.patch("server.fleet.random.uniform", return_value=0.05):
+                sub_max = mgr_max.submit_exec(
+                    node="colab-r",
+                    pool="cpu_build",
+                    cmd=[sys.executable, "-c", "print('never')"],
+                    timeout_sec=10.0,
+                )
+                fin_max = _wait_for_job(mgr_max, sub_max["job_id"], timeout_sec=6.0)
+            self.assertEqual(fin_max["status"], "failed", fin_max)
+            self.assertEqual(len(max_calls.read_text().splitlines()), 3, "expected exactly 1 initial + 2 retries")
+
+            # 5) Cancel-aware backoff: cancelling during retry backoff exits promptly without spawning retry 2
+            cancel_calls = root / "cancel_calls.txt"
+            fake_cancel = root / "fake_colab_cancel_backoff.py"
+            fake_cancel.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                f"calls_p = pathlib.Path({str(cancel_calls)!r})\n"
+                "n = len(calls_p.read_text().splitlines()) + 1 if calls_p.exists() else 1\n"
+                "calls_p.write_text((calls_p.read_text() if calls_p.exists() else '') + f'{n}\\n')\n"
+                "_ = sys.stdin.read()\n"
+                "sys.stdout.write('RuntimeError: Connection was lost.\\n')\n"
+                "sys.stdout.flush()\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_cancel.chmod(0o755)
+            mgr_cancel = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data_cancel",
+                colab_lock_dir=lock_dir,
+                colab_bin_resolver=lambda: str(fake_cancel),
+                colab_env_builder=lambda: dict(os.environ),
+                register_colab_hook=False,
+            )
+            with mock.patch("server.fleet.random.uniform", return_value=5.0):
+                sub_cancel = mgr_cancel.submit_exec(
+                    node="colab-r",
+                    pool="cpu_build",
+                    cmd=[sys.executable, "-c", "print('never')"],
+                    timeout_sec=10.0,
+                )
+                deadline_c = time.monotonic() + 3.0
+                while time.monotonic() < deadline_c:
+                    if cancel_calls.exists() and len(cancel_calls.read_text().splitlines()) >= 1:
+                        break
+                    time.sleep(0.02)
+                time.sleep(0.1)
+                t_c = time.monotonic()
+                mgr_cancel.cancel_job(sub_cancel["job_id"], reason="cancelled during backoff")
+                fin_cancel = _wait_for_job(mgr_cancel, sub_cancel["job_id"], timeout_sec=3.0)
+                self.assertLess(time.monotonic() - t_c, 1.5, "cancel must interrupt retry backoff immediately")
+            self.assertEqual(fin_cancel["status"], "cancelled", fin_cancel)
+            self.assertEqual(len(cancel_calls.read_text().splitlines()), 1, "cancelled job must not retry")
 
 
 if __name__ == "__main__":

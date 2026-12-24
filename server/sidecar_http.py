@@ -531,6 +531,7 @@ def create_sidecar_server(
                             conversation_id=str(data.get("conversation_id") or ""),
                             owner_pid=data.get("owner_pid"),
                             timeout_sec=data.get("timeout_sec", DEFAULT_TIMEOUT_SEC),
+                            queue_timeout_sec=data.get("queue_timeout_sec"),
                             wait_sec=data.get("wait_sec", 0.0),
                         )
                         status_code = int(result.pop("_http_status", 202))
