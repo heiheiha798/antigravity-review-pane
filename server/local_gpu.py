@@ -42,7 +42,7 @@ DEFAULT_DRAIN_POLL_SEC = 0.1
 DEFAULT_INLINE_REHOLD_WAIT_SEC = 2.0
 DEFAULT_REHOLD_WAIT_TIMEOUT_SEC = 120.0
 DEFAULT_PENDING_REHOLD_POLL_SEC = 0.15
-DEFAULT_HANDOFF_SENTINEL_MIB = 1024
+DEFAULT_HANDOFF_SENTINEL_MIB = 4096
 DEFAULT_HANDOFF_POLL_SEC = 0.05
 DEFAULT_HOLDER_CMD_TIMEOUT_SEC = 5.0
 PR_SET_PDEATHSIG = 1
@@ -133,12 +133,25 @@ MAX_HTTP_ACQUIRE_WAIT_SEC = 25.0
 ENV_ALLOW_UNHELD_GPU_WHEN_HELD = "REVIEW_PANE_ALLOW_UNHELD_GPU_WHEN_HELD"
 ENV_IDLE_LEASE_WARN_SEC = "REVIEW_PANE_IDLE_LEASE_WARN_SEC"
 ENV_IDLE_LEASE_MEM_MIB = "REVIEW_PANE_IDLE_LEASE_MEM_MIB"
+ENV_HANDOFF_SENTINEL_MIB = "REVIEW_PANE_HANDOFF_SENTINEL_MIB"
+
+
+def _env_handoff_sentinel_mib() -> int:
+    raw = os.environ.get(ENV_HANDOFF_SENTINEL_MIB, "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_HANDOFF_SENTINEL_MIB
 
 _BUILD_EXECUTABLES = frozenset(
     {"cmake", "ninja", "make", "gmake", "nvcc", "cc", "gcc", "g++", "clang", "clang++", "rustc", "cargo", "bazel"}
 )
 _GIT_MUTATING_SUBCMDS = frozenset({"checkout", "switch", "rebase", "merge", "cherry-pick"})
-_SHELL_EXECUTABLES = frozenset({"sh", "bash", "zsh"})
+_SHELL_EXECUTABLES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 
 
 def _env_idle_lease_warn_sec() -> float:
@@ -210,12 +223,12 @@ def _split_shell_segments(script: str) -> list[str]:
             buf.clear()
             i += 1
             continue
-        if ch == "&" and i + 1 < n and script[i + 1] == "&":
+        if ch == "&":
             seg = "".join(buf).strip()
             if seg:
                 segments.append(seg)
             buf.clear()
-            i += 2
+            i += 2 if (i + 1 < n and script[i + 1] == "&") else 1
             continue
         if ch == "|":
             seg = "".join(buf).strip()
@@ -232,10 +245,16 @@ def _split_shell_segments(script: str) -> list[str]:
     return segments
 
 
-_SIMPLE_WRAPPERS = frozenset({"nohup", "time", "setsid", "sudo", "command", "exec"})
+_SIMPLE_WRAPPERS = frozenset({"nohup", "setsid", "command", "exec"})
+_SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!"})
+_SHELL_VALUE_FLAGS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "env": frozenset({"-u", "-C", "-S"}),
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-U"}),
+    "time": frozenset({"-f", "--format", "-o", "--output"}),
     "taskset": frozenset({"-c", "--cpu-list"}),
+    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "chrt": frozenset({"-p"}),
     "numactl": frozenset(
         {
             "--cpunodebind",
@@ -256,8 +275,12 @@ _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
 }
 
 
-def _consume_wrapper_options(toks: list[str], exe: str) -> None:
-    """Drop one wrapper executable and its options in place."""
+def _consume_wrapper_options(toks: list[str], exe: str) -> list[str] | None:
+    """Drop one wrapper executable and its options in place.
+
+    Returns an injected token list (e.g., from ``env -S``) if present, or an empty
+    list marker when the command is lookup-only (e.g., ``command -v``).
+    """
     toks.pop(0)
     value_flags = _WRAPPER_VALUE_FLAGS.get(exe, frozenset())
     allow_env = exe == "env"
@@ -266,7 +289,16 @@ def _consume_wrapper_options(toks: list[str], exe: str) -> None:
         cur = toks[0]
         if cur == "--":
             toks.pop(0)
-            return
+            break
+        if exe == "command" and cur in ("-v", "-V"):
+            return []
+        if exe == "env" and cur == "-S" and len(toks) >= 2:
+            raw_split = toks[1]
+            del toks[:2]
+            try:
+                return [*shlex.split(raw_split), *toks]
+            except ValueError:
+                return [*raw_split.split(), *toks]
         if cur in value_flags and len(toks) >= 2:
             if exe == "taskset":
                 saw_cpu_list = True
@@ -289,21 +321,28 @@ def _consume_wrapper_options(toks: list[str], exe: str) -> None:
         toks.pop(0)
     elif exe == "timeout" and toks:
         toks.pop(0)
+    return None
 
 
 def _skip_wrapper_prefix(tokens: Sequence[str]) -> list[str]:
     """Strip common transparent wrappers (env, numactl, taskset, nice, timeout, KEY=VAL)."""
     toks = [t for t in tokens if t]
     while toks:
-        while toks and (_is_env_assignment(toks[0]) or toks[0] in ("(", "{")):
+        while toks and (
+            _is_env_assignment(toks[0]) or toks[0] in ("(", "{") or toks[0] in _SHELL_KEYWORDS
+        ):
             toks.pop(0)
         while toks and toks[0].startswith("(") and len(toks[0]) > 1:
             toks[0] = toks[0][1:]
-        if not toks:
-            break
+        if not toks or toks[0].startswith("#"):
+            return []
         exe = os.path.basename(toks[0])
         if exe in _SIMPLE_WRAPPERS or exe in _WRAPPER_VALUE_FLAGS:
-            _consume_wrapper_options(toks, exe)
+            injected = _consume_wrapper_options(toks, exe)
+            if injected is not None:
+                toks = injected
+                if not toks:
+                    return []
             continue
         break
     return [t.rstrip(")") if t.endswith(")") and "(" not in t else t for t in toks]
@@ -335,14 +374,19 @@ def _detect_python_build(toks: Sequence[str]) -> str | None:
             break
         if cur == "-c" or cur.startswith("-c"):
             return None
-        if cur == "-m":
-            if i + 1 >= len(toks):
-                return None
-            mod = toks[i + 1]
+        if cur == "-m" or (cur.startswith("-m") and len(cur) > 2):
+            if cur == "-m":
+                if i + 1 >= len(toks):
+                    return None
+                mod = toks[i + 1]
+                rest = toks[i + 2 :]
+            else:
+                mod = cur[2:]
+                rest = toks[i + 1 :]
             if mod == "build":
                 return "python -m build"
             if mod == "pip":
-                return _detect_pip_install(toks[i + 2 :])
+                return _detect_pip_install(rest)
             return None
         if cur in ("-W", "-X", "--check-hash-based-pycs"):
             i += 2
@@ -387,25 +431,36 @@ def detect_build_command_in_lease(command: Sequence[str]) -> str | None:
         return _detect_python_build(toks)
     if exe == "pip" or exe.startswith("pip3"):
         return _detect_pip_install(toks[1:])
-    if exe == "uv" and len(toks) >= 2 and toks[1] == "pip":
-        return _detect_pip_install(toks[2:])
+    if exe == "uv" and len(toks) >= 2:
+        if toks[1] == "pip":
+            return _detect_pip_install(toks[2:])
+        if toks[1] == "run":
+            return detect_build_command_in_lease(toks[2:])
     if exe == "git":
         return _detect_git_mutating(toks[1:])
     if exe in _SHELL_EXECUTABLES:
         i = 1
         while i < len(toks):
             cur = toks[i]
-            if (cur == "-c" or (cur.startswith("-") and cur != "--" and "c" in cur[1:])) and i + 1 < len(toks):
+            if cur == "--":
+                break
+            if cur in _SHELL_VALUE_FLAGS:
+                i += 2
+                continue
+            is_c_flag = cur == "-c" or (
+                cur.startswith("-") and not cur.startswith("--") and "c" in cur[1:]
+            )
+            if is_c_flag and i + 1 < len(toks):
                 for seg in _split_shell_segments(toks[i + 1]):
                     try:
-                        seg_tokens = shlex.split(seg)
+                        seg_tokens = shlex.split(seg, comments=True)
                     except ValueError:
-                        seg_tokens = seg.split()
+                        seg_tokens = seg.split("#", 1)[0].split()
                     hit = detect_build_command_in_lease(seg_tokens)
                     if hit is not None:
                         return hit
                 return None
-            if cur == "--" or not cur.startswith("-"):
+            if not cur.startswith(("-", "+")):
                 break
             i += 1
     return None
@@ -1360,7 +1415,7 @@ class LocalGPUManager:
         inline_rehold_wait_sec: float = DEFAULT_INLINE_REHOLD_WAIT_SEC,
         rehold_wait_timeout_sec: float = DEFAULT_REHOLD_WAIT_TIMEOUT_SEC,
         pending_rehold_poll_sec: float = DEFAULT_PENDING_REHOLD_POLL_SEC,
-        handoff_sentinel_mib: int = DEFAULT_HANDOFF_SENTINEL_MIB,
+        handoff_sentinel_mib: int | None = None,
         handoff_poll_sec: float = DEFAULT_HANDOFF_POLL_SEC,
         idle_lease_warn_sec: float | None = None,
         idle_lease_mem_mib: int | None = None,
@@ -1399,7 +1454,12 @@ class LocalGPUManager:
         self.inline_rehold_wait_sec = max(0.0, float(inline_rehold_wait_sec))
         self.rehold_wait_timeout_sec = max(0.0, float(rehold_wait_timeout_sec))
         self.pending_rehold_poll_sec = max(0.01, float(pending_rehold_poll_sec))
-        self.handoff_sentinel_mib = max(0, int(handoff_sentinel_mib))
+        self.handoff_sentinel_mib = max(
+            0,
+            _env_handoff_sentinel_mib()
+            if handoff_sentinel_mib is None
+            else int(handoff_sentinel_mib),
+        )
         self.handoff_poll_sec = max(0.01, float(handoff_poll_sec))
         self.idle_lease_warn_sec = max(
             0.0,
@@ -2133,16 +2193,19 @@ class LocalGPUManager:
                     isinstance(sentinel_pid, int)
                     and sentinel_pid > 1
                     and sentinel_mib > 0
-                    and raw_apps is not None
                 ):
-                    uuid_key = gpu_uuid or lease_uuid
-                    ext_apps = [
-                        a
-                        for a in raw_apps
-                        if a.get("gpu_uuid") == uuid_key and int(a.get("pid", 0)) != sentinel_pid
-                    ]
-                    if not ext_apps and util_gpu == 0:
-                        effective_mem_used = max(0, mem_used - sentinel_mib)
+                    if raw_apps is not None:
+                        uuid_key = gpu_uuid or lease_uuid
+                        matched_sent = sum(
+                            _safe_int(a.get("used_memory_mib"), 0)
+                            for a in raw_apps
+                            if a.get("gpu_uuid") == uuid_key and int(a.get("pid", 0)) == sentinel_pid
+                        )
+                        deduct_mib = matched_sent if matched_sent > 0 else sentinel_mib
+                    else:
+                        deduct_mib = sentinel_mib
+                    if util_gpu == 0:
+                        effective_mem_used = max(0, mem_used - deduct_mib)
                 is_idle = effective_mem_used < self.idle_lease_mem_mib and util_gpu == 0
                 if is_idle:
                     idle_since = self._lease_idle_since.setdefault(lid, check_now)
@@ -5404,6 +5467,7 @@ def _build_run_child_launch(
     numa_node: int | None = None,
     numa_bind: bool | None = None,
     numactl_bin: str | None = None,
+    sentinel_pid: int | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Construct the child environment and command for --run (including optional numactl wrap)."""
     env = dict(os.environ)
@@ -5412,6 +5476,10 @@ def _build_run_child_launch(
     env["LOCAL_GPU_INDEX"] = str(gpu_index)
     env["LOCAL_GPU_LEASE_ID"] = str(lease_id)
     env["LOCAL_GPU_WORKLOAD_CLASS"] = str(workload_class or "default")
+    if isinstance(sentinel_pid, int) and not isinstance(sentinel_pid, bool) and sentinel_pid > 0:
+        env["AGY_GPU_SENTINEL_PID"] = str(sentinel_pid)
+    else:
+        env.pop("AGY_GPU_SENTINEL_PID", None)
     node = _parse_numa_node_value(numa_node)
     if node is not None:
         env["LOCAL_GPU_NUMA_NODE"] = str(node)
@@ -5718,6 +5786,12 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
                     "[local-gpu] warning: --numa-bind requested but numactl or NUMA node is unavailable; "
                     "running without numactl\n"
                 )
+            raw_sentinel = acq.get("handoff_sentinel_pid")
+            sentinel_pid_opt = (
+                int(raw_sentinel)
+                if isinstance(raw_sentinel, int) and not isinstance(raw_sentinel, bool) and raw_sentinel > 0
+                else None
+            )
             child_env, launch_cmd = _build_run_child_launch(
                 cmd,
                 gpu_index=gpu_index,
@@ -5725,6 +5799,7 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
                 workload_class=workload_class,
                 numa_node=numa_node,
                 numa_bind=numa_bind_opt,
+                sentinel_pid=sentinel_pid_opt,
             )
 
             if received_sig:

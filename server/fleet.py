@@ -2332,7 +2332,7 @@ class FleetManager:
                 worktree=str(worktree or "").strip(),
                 cwd=str(cwd or "").strip(),
                 label=str(label or "").strip(),
-                allow_build_in_lease=bool(allow_build_in_lease),
+                allow_build_in_lease=allow_build_in_lease is True,
             )
 
         records: list[tuple[_FleetJobRecord, int]] = []

@@ -98,7 +98,18 @@ class BuildOutsideLeaseGuardTests(unittest.TestCase):
             (["git", "-C", "/repo", "switch", "main"], "git switch"),
             (["env", "FOO=1", "taskset", "-c", "0-3", "python3", "scripts/dev/build.py"], "build.py"),
             (["taskset", "-c", "0-3", "cc", "kernel.c"], "cc"),
+            (["sudo", "-u", "root", "make", "-j4"], "make"),
+            (["time", "-f", "%e", "cmake", "-B", "build"], "cmake"),
+            (["env", "-S", "python3 scripts/dev/build.py"], "build.py"),
+            (["timeout", "--", "5", "ninja", "-C", "build"], "ninja"),
+            (["python3", "-mpip", "install", "-e", "."], "pip install"),
+            (["python3", "-mbuild"], "python -m build"),
+            (["uv", "run", "python3", "scripts/dev/build.py"], "build.py"),
             (["numactl", "--cpunodebind=0", "--membind=0", "--", "make", "-j"], "make"),
+            (["bash", "--norc", "-c", "cmake -B build"], "cmake"),
+            (["bash", "-o", "pipefail", "-c", "make -j4"], "make"),
+            (["bash", "-c", "python run.py & make"], "make"),
+            (["bash", "-c", "if true; then cmake -B build; fi"], "cmake"),
             (["bash", "-c", "git checkout abc && python3 scripts/dev/build.py && python3 run.py"], "git checkout"),
             (["sh", "-c", "cd /repo && ninja -C build"], "ninja"),
         ]
@@ -115,6 +126,8 @@ class BuildOutsideLeaseGuardTests(unittest.TestCase):
             ["pytest", "tests/dev/test_build.py"],
             ["bash", "-c", "echo 'remember build.py' && python3 run.py"],
             ["bash", "-c", "export FOO=1; python3 run.py"],
+            ["command", "-v", "cmake"],
+            ["bash", "-c", "# cmake -B build\npython3 run.py"],
         ]
         for cmd in cases:
             with self.subTest(cmd=cmd):
@@ -147,6 +160,26 @@ class BuildOutsideLeaseGuardTests(unittest.TestCase):
         self.assertIn("Build-Outside-Lease", err.getvalue())
         self.assertIn("--allow-build-in-lease", err.getvalue())
         post_mock.assert_not_called()
+
+        # Escape hatch: --allow-build-in-lease bypasses guard on an otherwise-rejected build command
+        with tempfile.TemporaryDirectory() as td:
+            fake_build = Path(td) / "build.py"
+            fake_build.write_text("print('escaped')\n", encoding="utf-8")
+            args.allow_build_in_lease = True
+            with (
+                mock.patch.object(
+                    lg,
+                    "_sidecar_post_json",
+                    side_effect=[
+                        (200, {"ok": True, "lease_id": "l-esc", "gpu_index": 2, "numa_node": 0}),
+                        (200, {"ok": True}),
+                    ],
+                ) as post_esc,
+                mock.patch.object(lg.shutil, "which", return_value=""),
+            ):
+                rc_esc = lg._run_with_lease(args, ["python3", str(fake_build)])
+            self.assertEqual(rc_esc, 0)
+            self.assertEqual(post_esc.call_count, 2)
 
     def test_fleet_gpu_exec_rejects_build_and_allows_cpu_build_and_escape_hatch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -235,8 +268,9 @@ class BuildOutsideLeaseGuardTests(unittest.TestCase):
                 self.assertEqual(len(emitted), 1)
                 self.assertIn("[local-gpu] IDLE_LEASE_WARNING ", err.getvalue())
                 self.assertTrue(mgr._leases[lid]["idle_lease_warning"]["active"])
-                # Non-destructive: lease remains active!
+                # Non-destructive: lease remains active and nothing terminated!
                 self.assertIn(lid, mgr._leases)
+                self.assertEqual(mgr.terminated_pids, [])
                 state = mgr.get_state(force=True)
                 gpu2 = next(g for g in state["gpus"] if g["index"] == 2)
                 self.assertTrue(gpu2["is_leased"])
@@ -318,7 +352,7 @@ class BuildOutsideLeaseGuardTests(unittest.TestCase):
 
                 def _fake_send(proc: Any, cmd: str, *, timeout_sec: float = 5.0) -> tuple[bool, int, str]:
                     sent_cmds.append(cmd)
-                    return True, 1024, ""
+                    return True, 4096, ""
 
                 with mock.patch.object(mgr, "_send_proc_command", side_effect=_fake_send):
                     # Active app present -> must NOT re-arm yet
@@ -346,13 +380,39 @@ class BuildOutsideLeaseGuardTests(unittest.TestCase):
                     mgr._rearm_idle_lease_sentinels(
                         idle_gpus, [], [(lid, 2, "GPU-22222222-2222-2222-2222-222222222222", 16384)]
                     )
-                    self.assertEqual(sent_cmds, ["HOLD 1024"])
+                    self.assertEqual(sent_cmds, ["HOLD 4096"])
                     self.assertEqual(mgr._leases[lid]["handoff_sentinel_pid"], 999123)
-                    self.assertEqual(mgr._leases[lid]["handoff_sentinel_mib"], 1024)
+                    self.assertEqual(mgr._leases[lid]["handoff_sentinel_mib"], 4096)
                     self.assertIn(999123, mgr._procs)
                     self.assertNotIn(2, mgr._standby_procs)
             finally:
                 mgr.stop_watchdog()
+
+    def test_build_run_child_launch_exports_sentinel_pid_and_env_override(self) -> None:
+        env, _cmd = lg._build_run_child_launch(
+            ["python3", "run.py"],
+            gpu_index=3,
+            lease_id="l-1",
+            numa_node=0,
+            numactl_bin="",
+            sentinel_pid=54321,
+        )
+        self.assertEqual(env["AGY_GPU_SENTINEL_PID"], "54321")
+        env2, _cmd2 = lg._build_run_child_launch(
+            ["python3", "run.py"],
+            gpu_index=3,
+            lease_id="l-1",
+            numa_node=0,
+            numactl_bin="",
+            sentinel_pid=None,
+        )
+        self.assertNotIn("AGY_GPU_SENTINEL_PID", env2)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {lg.ENV_HANDOFF_SENTINEL_MIB: "2048"}
+        ):
+            mgr = _IdleWatchMockManager(registry_path=Path(td) / "h.json", enable_watchdog=False)
+            self.assertEqual(mgr.handoff_sentinel_mib, 2048)
+            self.assertLessEqual(mgr.handoff_poll_sec, 0.05)
 
 
 if __name__ == "__main__":

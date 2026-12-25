@@ -4095,9 +4095,9 @@ class TestLocalGPUManager(unittest.TestCase):
                 acq = mgr.acquire_lease(lease_id="short-nocuda", gpu_index=3)
                 self.assertTrue(acq["ok"])
                 self.assertEqual(acq["handoff_sentinel_pid"], first_pid)
-                self.assertEqual(acq["handoff_sentinel_mib"], 1024)
+                self.assertEqual(acq["handoff_sentinel_mib"], 4096)
                 self.assertNotIn(first_pid, mgr.terminated_pids)
-                self.assertIn((first_pid, "SHRINK 1024"), mgr.holder_commands)
+                self.assertIn((first_pid, "SHRINK 4096"), mgr.holder_commands)
 
                 rel = mgr.release_lease("short-nocuda")
                 self.assertTrue(rel["ok"])
