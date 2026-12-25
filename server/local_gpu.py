@@ -187,8 +187,42 @@ def _is_env_assignment(token: str) -> bool:
     return all(ch.isalnum() or ch == "_" for ch in name)
 
 
+def _strip_shell_comments(script: str) -> str:
+    """Strip unquoted # comments line-by-line before splitting shell separators."""
+    out_lines: list[str] = []
+    for line in script.splitlines():
+        quote: str | None = None
+        i = 0
+        n = len(line)
+        cut = n
+        while i < n:
+            ch = line[i]
+            if quote is not None:
+                if ch == "\\" and quote == '"' and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = None
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                continue
+            if ch == "#" and (i == 0 or line[i - 1].isspace() or line[i - 1] in ";|&("):
+                cut = i
+                break
+            i += 1
+        out_lines.append(line[:cut])
+    return "\n".join(out_lines)
+
+
 def _split_shell_segments(script: str) -> list[str]:
-    """Split a shell command string on unquoted separators (; && || | newline)."""
+    """Split a shell command string on unquoted separators (; && || | & newline)."""
+    script = _strip_shell_comments(script)
     segments: list[str] = []
     buf: list[str] = []
     quote: str | None = None
@@ -249,8 +283,8 @@ _SIMPLE_WRAPPERS = frozenset({"nohup", "setsid", "command", "exec"})
 _SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!"})
 _SHELL_VALUE_FLAGS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
-    "env": frozenset({"-u", "-C", "-S"}),
-    "sudo": frozenset({"-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-U"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "sudo": frozenset({"-u", "--user", "-g", "--group", "-C", "-D", "--chdir", "-R", "--chroot", "-T", "-h", "--host", "-p", "--prompt", "-U", "--other-user"}),
     "time": frozenset({"-f", "--format", "-o", "--output"}),
     "taskset": frozenset({"-c", "--cpu-list"}),
     "stdbuf": frozenset({"-i", "-o", "-e"}),
@@ -269,7 +303,7 @@ _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
             "-p",
         }
     ),
-    "nice": frozenset({"-n"}),
+    "nice": frozenset({"-n", "--adjustment"}),
     "ionice": frozenset({"-n", "-c"}),
     "timeout": frozenset({"-s", "-k", "--signal", "--kill-after"}),
 }
@@ -320,6 +354,8 @@ def _consume_wrapper_options(toks: list[str], exe: str) -> list[str] | None:
     ):
         toks.pop(0)
     elif exe == "timeout" and toks:
+        toks.pop(0)
+    elif exe == "chrt" and len(toks) > 1 and toks[0].isascii() and toks[0].isdecimal():
         toks.pop(0)
     return None
 
@@ -435,7 +471,19 @@ def detect_build_command_in_lease(command: Sequence[str]) -> str | None:
         if toks[1] == "pip":
             return _detect_pip_install(toks[2:])
         if toks[1] == "run":
-            return detect_build_command_in_lease(toks[2:])
+            k = 2
+            while k < len(toks):
+                if toks[k] == "--":
+                    k += 1
+                    break
+                if toks[k] in ("--with", "--python", "--directory", "--project", "--group", "--extra") and k + 1 < len(toks):
+                    k += 2
+                    continue
+                if toks[k].startswith("-"):
+                    k += 1
+                    continue
+                break
+            return detect_build_command_in_lease(toks[k:])
     if exe == "git":
         return _detect_git_mutating(toks[1:])
     if exe in _SHELL_EXECUTABLES:
@@ -1493,6 +1541,7 @@ class LocalGPUManager:
         self._standby_procs: dict[int, subprocess.Popen[Any]] = {}
         self._cached_raw: tuple[float, bool, list[dict[str, Any]], list[dict[str, Any]], str] | None = None
         self._lease_idle_since: dict[str, float] = {}
+        self._rearm_backoff_until: dict[str, float] = {}
         self._last_idle_check_mono: float = 0.0
 
         self._watchdog_wake = threading.Event()
@@ -2268,9 +2317,12 @@ class LocalGPUManager:
         if self.handoff_sentinel_mib <= 0 or not candidates:
             return
         gpu_by_idx = {int(g.get("index", -1)): g for g in raw_gpus}
+        now_mono = time.monotonic()
         for lid, gpu_idx, gpu_uuid, hold_mib in candidates:
             if self._watchdog_stop.is_set():
                 return
+            if self._rearm_backoff_until.get(lid, 0.0) > now_mono:
+                continue
             target_gpu = gpu_by_idx.get(gpu_idx)
             if target_gpu is None:
                 continue
@@ -2301,6 +2353,7 @@ class LocalGPUManager:
                 )
                 if ok_h and actual_mib > 0 and proc.poll() is None:
                     self._procs[proc.pid] = proc
+                    self._rearm_backoff_until.pop(lid, None)
                     lease_ref["handoff_sentinel_pid"] = proc.pid
                     lease_ref["handoff_sentinel_mib"] = actual_mib
                     self._save_registry()
@@ -2312,9 +2365,10 @@ class LocalGPUManager:
                     )
                     sys.stderr.flush()
                 else:
+                    self._rearm_backoff_until[lid] = time.monotonic() + 1.0
                     sys.stderr.write(
                         f"[local-gpu] failed to re-arm sentinel on GPU {gpu_idx} "
-                        f"(lease={lid}): {h_err}\n"
+                        f"(lease={lid}): {h_err}; backing off 1.0s\n"
                     )
                     self._terminate_proc(proc)
                     self._ensure_standby_holder_locked(gpu_idx)
@@ -5469,7 +5523,12 @@ def _build_run_child_launch(
     numactl_bin: str | None = None,
     sentinel_pid: int | None = None,
 ) -> tuple[dict[str, str], list[str]]:
-    """Construct the child environment and command for --run (including optional numactl wrap)."""
+    """Construct the child environment and command for --run (including optional numactl wrap).
+
+    Note: ``AGY_GPU_SENTINEL_PID`` is an initial launch-time hint; dynamically re-armed
+    sentinels during inter-subprocess gaps are tracked live in ``local_gpu_holders.json``
+    and verifiable via own-UID ``server.local_gpu --hold-worker --gpu <idx>`` argv.
+    """
     env = dict(os.environ)
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)

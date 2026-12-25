@@ -105,6 +105,9 @@ class BuildOutsideLeaseGuardTests(unittest.TestCase):
             (["python3", "-mpip", "install", "-e", "."], "pip install"),
             (["python3", "-mbuild"], "python -m build"),
             (["uv", "run", "python3", "scripts/dev/build.py"], "build.py"),
+            (["uv", "run", "--with", "numpy", "python3", "scripts/dev/build.py"], "build.py"),
+            (["chrt", "-f", "10", "make", "-j4"], "make"),
+            (["sudo", "--user", "root", "make", "-j4"], "make"),
             (["numactl", "--cpunodebind=0", "--membind=0", "--", "make", "-j"], "make"),
             (["bash", "--norc", "-c", "cmake -B build"], "cmake"),
             (["bash", "-o", "pipefail", "-c", "make -j4"], "make"),
@@ -128,6 +131,7 @@ class BuildOutsideLeaseGuardTests(unittest.TestCase):
             ["bash", "-c", "export FOO=1; python3 run.py"],
             ["command", "-v", "cmake"],
             ["bash", "-c", "# cmake -B build\npython3 run.py"],
+            ["bash", "-c", "python3 run.py # note && make"],
         ]
         for cmd in cases:
             with self.subTest(cmd=cmd):
@@ -292,7 +296,7 @@ class BuildOutsideLeaseGuardTests(unittest.TestCase):
                 self.assertIsNone(mgr._leases[lid].get("idle_lease_warning"))
                 self.assertNotIn(lid, mgr._lease_idle_since)
 
-                # Sample 6: Sentinel holds 1024 MiB (total 1133 MiB, 0% util, NO external apps)
+                # Sample 6: Sentinel holds 1024 MiB (total 1133 MiB, 0% util, with a live idle user CUDA app)
                 # -> idle_lease_warning MUST subtract sentinel_mib and still detect idle lease!
                 mgr._leases[lid]["handoff_sentinel_pid"] = 777777
                 mgr._leases[lid]["handoff_sentinel_mib"] = 1024
@@ -305,7 +309,13 @@ class BuildOutsideLeaseGuardTests(unittest.TestCase):
                         "pid": 777777,
                         "process_name": "python3",
                         "used_memory_mib": 1024,
-                    }
+                    },
+                    {
+                        "gpu_uuid": "GPU-22222222-2222-2222-2222-222222222222",
+                        "pid": 888888,
+                        "process_name": "python3",
+                        "used_memory_mib": 109,
+                    },
                 ]
                 mgr._evaluate_idle_leases(sent_gpus, raw_apps=sent_apps, now_mono=200.0)
                 err3 = io.StringIO()
