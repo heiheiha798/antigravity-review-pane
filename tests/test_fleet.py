@@ -3790,6 +3790,522 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
             finally:
                 mgr.stop()
 
+    def test_colab_ssh_timeout_dispatches_term_kill_pgid_nonblocking_and_logs_reap_failure_issue_32(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctrl_dir = root / "ctrl"
+            ed_priv = root / "id_ed25519_colab"
+            ed_pub = root / "id_ed25519_colab.pub"
+            ed_priv.write_text("ED\n", encoding="utf-8")
+            ed_pub.write_text("ssh-ed25519 AAAACOLAB test@host\n", encoding="utf-8")
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-l4": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "colab-l4",
+                        "colab_transport": "ssh",
+                        "ssh_identity": str(ed_priv),
+                        "worktree_root": "/content/wt",
+                    }
+                },
+            )
+
+            # 1) End-to-end colab_ssh timeout through real reap_remote_pgid script execution:
+            #    verifies kill -TERM -$pgid -> grace -> kill -KILL -$pgid kills a SIGTERM-ignoring grandchild.
+            remote_ready = root / "remote_ready.json"
+            remote_launcher = root / "remote_proc.py"
+            remote_launcher.write_text(
+                "import json, os, pathlib, signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+                f"tmp = pathlib.Path({str(remote_ready)!r} + '.tmp')\n"
+                "tmp.write_text(json.dumps({'pgid': os.getpgrp(), 'pid': os.getpid(), 'grandchild': gc.pid}))\n"
+                f"os.replace(tmp, {str(remote_ready)!r})\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            remote_proc = subprocess.Popen(
+                [sys.executable, str(remote_launcher)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            captured_reap_scripts: list[str] = []
+            reap_calls: list[dict[str, Any]] = []
+            try:
+                remote_info = self._wait_read_json(remote_ready, timeout_sec=5.0)
+                remote_pgid = int(remote_info["pgid"])
+                self.assertEqual(remote_pgid, remote_proc.pid)
+
+                # Local ssh wrapper prints the real remote_pgid and blocks until killed.
+                fake_ssh_wrap = root / "fake_ssh_wrap.py"
+                fake_ssh_wrap.write_text(
+                    f"#!{sys.executable}\n"
+                    "import time\n"
+                    f"print('__RP_PGID__={remote_pgid}', flush=True)\n"
+                    "print('compiling...', flush=True)\n"
+                    "time.sleep(30)\n",
+                    encoding="utf-8",
+                )
+                fake_ssh_wrap.chmod(0o755)
+
+                real_subprocess_run = subprocess.run
+
+                def _exec_real_reap_argv(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                    captured_reap_scripts.append(argv[-1])
+                    return real_subprocess_run(["/bin/sh", "-c", argv[-1]], capture_output=True, text=True, timeout=10.0)
+
+                def _real_reaper_proxy(target: str, jid: str, remote_pgid: int | None = None, **kw: Any) -> dict[str, Any]:
+                    reap_calls.append({"target": target, "job_id": jid, "remote_pgid": remote_pgid, **kw})
+                    with (
+                        mock.patch("server.fleet_ssh.check_ssh_master", return_value="alive"),
+                        mock.patch("server.fleet_ssh.subprocess.run", side_effect=_exec_real_reap_argv),
+                    ):
+                        return reap_remote_pgid(target, jid, remote_pgid=remote_pgid, **kw)
+
+                mgr = FleetManager(
+                    config_path=cfg,
+                    data_dir=root / "data1",
+                    ssh_control_dir=ctrl_dir,
+                    ssh_master_warmer=lambda tgt, **kw: True,
+                    remote_reaper=_real_reaper_proxy,
+                    colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                    watchdog_interval_sec=60.0,
+                    reap_grace_sec=0.4,
+                    register_colab_hook=False,
+                )
+                try:
+                    with mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh_wrap)):
+                        sub = mgr.submit_exec(
+                            node="colab-l4",
+                            pool="cpu_build",
+                            cmd=["python3", "scripts/dev/build.py"],
+                            timeout_sec=0.6,
+                        )
+                        jid = sub["job_id"]
+                        deadline = time.monotonic() + 5.0
+                        while time.monotonic() < deadline:
+                            if mgr.get_job(jid)["job"].get("remote_pgid") == remote_pgid:
+                                break
+                            time.sleep(0.03)
+                        self.assertEqual(mgr.get_job(jid)["job"].get("remote_pgid"), remote_pgid)
+
+                        # Backdate exec_started_at so timeout triggers deterministically
+                        rec = mgr._jobs[jid]
+                        with rec.updated_cond:
+                            rec.exec_started_at = time.time() - 5.0
+                            rec.started_at = rec.exec_started_at
+
+                        tick_cancelled = mgr.run_watchdog_tick(async_cancel=False)
+                        self.assertEqual(tick_cancelled, [jid])
+                        fin = _wait_for_job(mgr, jid, timeout_sec=5.0)
+                        self.assertEqual(fin["status"], "timeout", fin)
+                        self.assertIn("timeout", fin["error"])
+
+                    self.assertEqual(len(reap_calls), 1, reap_calls)
+                    self.assertEqual(reap_calls[0]["remote_pgid"], remote_pgid)
+                    self.assertIs(reap_calls[0].get("allow_cold_proxy"), False)
+                    self.assertEqual(len(captured_reap_scripts), 1)
+                    self.assertIn(f"PGID={remote_pgid}", captured_reap_scripts[0])
+                    self.assertIn('kill -TERM "-$PGID"', captured_reap_scripts[0])
+                    self.assertIn('kill -KILL "-$PGID"', captured_reap_scripts[0])
+                    self._wait_pids_dead([remote_info["pid"], remote_info["grandchild"]], timeout_sec=3.0)
+                finally:
+                    mgr.stop()
+            finally:
+                try:
+                    os.killpg(remote_proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    remote_proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+                self._force_kill_recorded(remote_ready)
+
+            # 2) async_cancel=True does not block watchdog tick when remote_reaper is slow,
+            #    and remote_reaper failure is logged cleanly instead of silently swallowed.
+            slow_reap_started = threading.Event()
+            slow_reap_release = threading.Event()
+            slow_reap_calls: list[dict[str, Any]] = []
+
+            def _slow_failing_reaper(target: str, jid: str, remote_pgid: int | None = None, **kw: Any) -> dict[str, Any]:
+                slow_reap_calls.append({"target": target, "job_id": jid, "remote_pgid": remote_pgid, **kw})
+                slow_reap_started.set()
+                slow_reap_release.wait(timeout=3.0)
+                return {"ok": False, "returncode": -1, "output": "", "error": "ssh master not alive (cold proxy disabled)", "reaped": False}
+
+            fake_ssh_slow = root / "fake_ssh_slow.py"
+            fake_ssh_slow.write_text(
+                f"#!{sys.executable}\n"
+                "import time\n"
+                "print('__RP_PGID__=9191', flush=True)\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            fake_ssh_slow.chmod(0o755)
+            mgr2 = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data2",
+                ssh_control_dir=ctrl_dir,
+                ssh_master_warmer=lambda tgt, **kw: True,
+                remote_reaper=_slow_failing_reaper,
+                colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                watchdog_interval_sec=60.0,
+                reap_grace_sec=0.3,
+                register_colab_hook=False,
+            )
+            try:
+                with mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh_slow)):
+                    sub2 = mgr2.submit_exec(node="colab-l4", pool="cpu_build", cmd=["sleep", "30"], timeout_sec=0.5)
+                    jid2 = sub2["job_id"]
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if mgr2.get_job(jid2)["job"].get("remote_pgid") == 9191:
+                            break
+                        time.sleep(0.03)
+                    rec2 = mgr2._jobs[jid2]
+                    with rec2.updated_cond:
+                        rec2.exec_started_at = time.time() - 5.0
+                        rec2.started_at = rec2.exec_started_at
+                    t0 = time.monotonic()
+                    cancelled_ids = mgr2.run_watchdog_tick(async_cancel=True)
+                    tick_elapsed = time.monotonic() - t0
+                    self.assertEqual(cancelled_ids, [jid2])
+                    self.assertTrue(slow_reap_started.wait(timeout=2.0))
+                    # Watchdog tick must have returned well before the slow reaper was released (3s max wait)
+                    self.assertLess(tick_elapsed, 1.5, f"watchdog tick blocked for {tick_elapsed:.2f}s")
+                    self.assertFalse(slow_reap_release.is_set())
+                    # Second tick must not double-spawn cancel
+                    self.assertEqual(mgr2.run_watchdog_tick(async_cancel=True), [])
+                    slow_reap_release.set()
+                    fin2 = _wait_for_job(mgr2, jid2, timeout_sec=5.0)
+                    self.assertEqual(fin2["status"], "timeout", fin2)
+                    self.assertIn("remote PGID reap failed", fin2["log_chunk"])
+                    self.assertIn("ssh master not alive", fin2["log_chunk"])
+                    self.assertEqual(len(slow_reap_calls), 1)
+                    self.assertEqual(slow_reap_calls[0]["remote_pgid"], 9191)
+                    self.assertIs(slow_reap_calls[0].get("allow_cold_proxy"), False)
+                    self.assertFalse(rec2.remote_reaped)
+            finally:
+                slow_reap_release.set()
+                mgr2.stop()
+
+            # 3) NO_PGID race recovery: if cancel_job ran before __RP_PGID__ arrived and received NO_PGID,
+            #    _exec_colab_ssh re-dispatches remote reap once job.remote_pgid is captured.
+            race_reap_calls: list[int | None] = []
+            race_first_reap_done = threading.Event()
+
+            def _race_reaper(target: str, jid: str, remote_pgid: int | None = None, **kw: Any) -> dict[str, Any]:
+                race_reap_calls.append(remote_pgid)
+                if remote_pgid is None:
+                    race_first_reap_done.set()
+                    return {"ok": True, "returncode": 0, "output": "NO_PGID", "error": "", "reaped": False}
+                return {"ok": True, "returncode": 0, "output": f"REAPED={remote_pgid}", "error": "", "reaped": True}
+
+            fake_ssh_race = root / "fake_ssh_race.py"
+            fake_ssh_race.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, signal, sys, time\n"
+                "def _on_term(s, f):\n"
+                "    print('__RP_PGID__=6262', flush=True)\n"
+                "    sys.exit(143)\n"
+                "signal.signal(signal.SIGTERM, _on_term)\n"
+                f"pathlib.Path({str(root / 'race_ready')!r}).write_text('1')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            fake_ssh_race.chmod(0o755)
+            mgr3 = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data3",
+                ssh_control_dir=ctrl_dir,
+                ssh_master_warmer=lambda tgt, **kw: True,
+                remote_reaper=_race_reaper,
+                colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                watchdog_interval_sec=60.0,
+                reap_grace_sec=0.3,
+                register_colab_hook=False,
+            )
+            try:
+                with mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh_race)):
+                    sub3 = mgr3.submit_exec(node="colab-l4", pool="cpu_build", cmd=["sleep", "30"], timeout_sec=10.0)
+                    jid3 = sub3["job_id"]
+                    deadline = time.monotonic() + 5.0
+                    while not (root / "race_ready").exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue((root / "race_ready").exists())
+                    cres3 = mgr3.cancel_job(jid3, reason="timeout after 10.0s")
+                    self.assertTrue(cres3["ok"])
+                    self.assertEqual(cres3["status"], "timeout")
+                    self.assertTrue(race_first_reap_done.is_set())
+                    self.assertEqual(race_reap_calls, [None, 6262], f"expected NO_PGID retry with 6262, got {race_reap_calls}")
+                    self.assertTrue(mgr3._jobs[jid3].remote_reaped)
+
+                    # 4) Residual NO_PGID race where remote_pgid stays None (marker never arrived):
+                    #    _exec_colab_ssh must STILL retry once so remote .pgid fallback can reap.
+                    no_marker_calls: list[int | None] = []
+
+                    def _no_marker_reaper(target: str, jid: str, remote_pgid: int | None = None, **kw: Any) -> dict[str, Any]:
+                        no_marker_calls.append(remote_pgid)
+                        if len(no_marker_calls) == 1:
+                            return {"ok": True, "returncode": 0, "output": "NO_PGID", "error": "", "reaped": False}
+                        return {"ok": True, "returncode": 0, "output": "REAPED=5555", "error": "", "reaped": True}
+
+                    fake_ssh_nomarker = root / "fake_ssh_nomarker.py"
+                    fake_ssh_nomarker.write_text(
+                        f"#!{sys.executable}\n"
+                        "import pathlib, signal, sys, time\n"
+                        "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(143))\n"
+                        f"pathlib.Path({str(root / 'nomarker_ready')!r}).write_text('1')\n"
+                        "time.sleep(30)\n",
+                        encoding="utf-8",
+                    )
+                    fake_ssh_nomarker.chmod(0o755)
+                    mgr4 = FleetManager(
+                        config_path=cfg,
+                        data_dir=root / "data4",
+                        ssh_control_dir=ctrl_dir,
+                        ssh_master_warmer=lambda tgt, **kw: True,
+                        remote_reaper=_no_marker_reaper,
+                        colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                        watchdog_interval_sec=60.0,
+                        reap_grace_sec=0.3,
+                        register_colab_hook=False,
+                    )
+                    try:
+                        with mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh_nomarker)):
+                            sub4 = mgr4.submit_exec(node="colab-l4", pool="cpu_build", cmd=["sleep", "30"], timeout_sec=10.0)
+                            jid4 = sub4["job_id"]
+                            deadline = time.monotonic() + 5.0
+                            while not (root / "nomarker_ready").exists() and time.monotonic() < deadline:
+                                time.sleep(0.02)
+                            self.assertTrue((root / "nomarker_ready").exists())
+                            cres4 = mgr4.cancel_job(jid4, reason="timeout after 10.0s")
+                            self.assertTrue(cres4["ok"])
+                            self.assertEqual(no_marker_calls, [None, None], f"expected NO_PGID retry even with pgid=None: {no_marker_calls}")
+                            self.assertTrue(mgr4._jobs[jid4].remote_reaped)
+                    finally:
+                        mgr4.stop()
+            finally:
+                mgr3.stop()
+
+    def test_colab_exec_tracks_remote_pgid_and_reaps_on_cancel_and_local_timeout_issue_32(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home_dir = root / "home"
+            home_dir.mkdir()
+            jobs_dir = home_dir / ".cache" / "review-pane" / "jobs"
+
+            # 1) _build_colab_exec_python writes <job_id>.pgid, emits __RP_PGID__=<pid>, and removes .pgid on exit
+            wrapper_py = _build_colab_exec_python(
+                [sys.executable, "-c", "import time; print('child-ok', flush=True); time.sleep(0.1)"],
+                job_id="job-exec-pgid-1",
+                timeout_sec=10.0,
+            )
+            env_home = {**os.environ, "HOME": str(home_dir)}
+            p_ok = subprocess.run(
+                [sys.executable, "-"],
+                input=wrapper_py,
+                capture_output=True,
+                text=True,
+                env=env_home,
+                timeout=10.0,
+            )
+            self.assertEqual(p_ok.returncode, 0, f"stderr={p_ok.stderr}")
+            pgid_lines = [parse_pgid_marker(line) for line in p_ok.stdout.splitlines()]
+            pgid_lines = [x for x in pgid_lines if x is not None]
+            self.assertEqual(len(pgid_lines), 1, f"expected __RP_PGID__ marker in {p_ok.stdout!r}")
+            self.assertIn("child-ok", p_ok.stdout)
+            self.assertFalse((jobs_dir / "job-exec-pgid-1.pgid").exists(), ".pgid file must be removed on exit")
+
+            # 1b) Symlinked .pgid entry and symlinked jobs dir must NOT be followed, truncated, or unlinked
+            victim = root / "victim.txt"
+            victim.write_text("KEEP-ME\n", encoding="utf-8")
+            sym_pgid = jobs_dir / "job-exec-sym.pgid"
+            sym_pgid.symlink_to(victim)
+            wrapper_sym = _build_colab_exec_python(
+                [sys.executable, "-c", "print('sym-safe', flush=True)"],
+                job_id="job-exec-sym",
+                timeout_sec=10.0,
+            )
+            p_sym = subprocess.run(
+                [sys.executable, "-"],
+                input=wrapper_sym,
+                capture_output=True,
+                text=True,
+                env=env_home,
+                timeout=10.0,
+            )
+            self.assertEqual(p_sym.returncode, 0, f"stderr={p_sym.stderr}")
+            self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP-ME\n")
+            self.assertTrue(sym_pgid.is_symlink(), "pre-existing symlink must not be unlinked")
+
+            sym_home = root / "sym_home"
+            sym_cache = sym_home / ".cache" / "review-pane"
+            sym_cache.mkdir(parents=True)
+            real_target_dir = root / "target_jobs"
+            real_target_dir.mkdir()
+            (sym_cache / "jobs").symlink_to(real_target_dir)
+            wrapper_sdir = _build_colab_exec_python(
+                [sys.executable, "-c", "print('dir-safe', flush=True)"],
+                job_id="job-exec-sdir",
+                timeout_sec=10.0,
+            )
+            p_sdir = subprocess.run(
+                [sys.executable, "-"],
+                input=wrapper_sdir,
+                capture_output=True,
+                text=True,
+                env={**os.environ, "HOME": str(sym_home)},
+                timeout=10.0,
+            )
+            self.assertEqual(p_sdir.returncode, 0, f"stderr={p_sdir.stderr}")
+            self.assertEqual(list(real_target_dir.iterdir()), [], "symlinked jobs dir must not be written")
+
+            # 1c) Self-timeout removes .pgid file after killing child PGID
+            wrapper_to = _build_colab_exec_python(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                job_id="job-exec-to",
+                timeout_sec=1.0,
+                kill_grace_sec=0.2,
+            )
+            p_to = subprocess.run(
+                [sys.executable, "-"],
+                input=wrapper_to,
+                capture_output=True,
+                text=True,
+                env=env_home,
+                timeout=10.0,
+            )
+            self.assertEqual(p_to.returncode, 0, f"stderr={p_to.stderr}")
+            self.assertIn("__RP_REMOTE_TIMEOUT__", p_to.stdout)
+            self.assertFalse((jobs_dir / "job-exec-to.pgid").exists(), ".pgid file must be removed after timeout")
+
+            # 2) colab_exec captures remote_pgid (stripped from logs) and dispatches real reap_remote_pgid
+            #    (TERM -> grace -> KILL) on explicit cancel_job() AND on colab_local_timeout.
+            reap_calls: list[dict[str, Any]] = []
+            captured_scripts: list[str] = []
+            real_subprocess_run = subprocess.run
+
+            def _exec_real_reap_argv(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                captured_scripts.append(argv[-1])
+                return real_subprocess_run(["/bin/sh", "-c", argv[-1]], capture_output=True, text=True, timeout=10.0)
+
+            def _real_reaper(target: str, jid: str, remote_pgid: int | None = None, **kw: Any) -> dict[str, Any]:
+                reap_calls.append({"target": target, "job_id": jid, "remote_pgid": remote_pgid, **kw})
+                with (
+                    mock.patch("server.fleet_ssh.check_ssh_master", return_value="alive"),
+                    mock.patch("server.fleet_ssh.subprocess.run", side_effect=_exec_real_reap_argv),
+                ):
+                    return reap_remote_pgid(target, jid, remote_pgid=remote_pgid, **kw)
+
+            # Spawn a real separate process group ignoring SIGTERM to verify colab_exec reap kills it
+            exec_ready = root / "exec_remote_ready.json"
+            exec_remote_py = root / "exec_remote_proc.py"
+            exec_remote_py.write_text(
+                "import json, os, pathlib, signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+                f"tmp = pathlib.Path({str(exec_ready)!r} + '.tmp')\n"
+                "tmp.write_text(json.dumps({'pgid': os.getpgrp(), 'pid': os.getpid(), 'grandchild': gc.pid}))\n"
+                f"os.replace(tmp, {str(exec_ready)!r})\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            exec_remote_proc = subprocess.Popen(
+                [sys.executable, str(exec_remote_py)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            exec_info = self._wait_read_json(exec_ready, timeout_sec=5.0)
+            exec_pgid = int(exec_info["pgid"])
+
+            fake_colab_exec = root / "fake_colab_exec_pgid.py"
+            fake_colab_exec.write_text(
+                f"#!{sys.executable}\n"
+                "import sys, time\n"
+                "_ = sys.stdin.read()\n"
+                "print('__RP_START__', flush=True)\n"
+                f"print('__RP_PGID__={exec_pgid}', flush=True)\n"
+                "print('exec-running', flush=True)\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            fake_colab_exec.chmod(0o755)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-exec-n": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "exec-l4",
+                        "colab_transport": "exec",
+                    }
+                },
+            )
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                colab_lock_dir=root / "gpu_locks",
+                colab_bin_resolver=lambda: str(fake_colab_exec),
+                colab_env_builder=lambda: dict(os.environ),
+                remote_reaper=_real_reaper,
+                watchdog_interval_sec=60.0,
+                reap_grace_sec=0.4,
+                register_colab_hook=False,
+            )
+            try:
+                # Explicit cancel kills real remote process group + SIGTERM-ignoring grandchild
+                sub_c = mgr.submit_exec(node="colab-exec-n", pool="cpu_build", cmd=["sleep", "30"], timeout_sec=30.0)
+                jid_c = sub_c["job_id"]
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if mgr.get_job(jid_c)["job"].get("remote_pgid") == exec_pgid:
+                        break
+                    time.sleep(0.03)
+                jmid_c = mgr.get_job(jid_c)["job"]
+                self.assertEqual(jmid_c["remote_pgid"], exec_pgid)
+                self.assertNotIn("__RP_PGID__", jmid_c["log_chunk"])
+                self.assertIn("exec-running", jmid_c["log_chunk"])
+                cres = mgr.cancel_job(jid_c)
+                self.assertTrue(cres["ok"])
+                self.assertTrue(cres["remote_reaped"])
+                self.assertEqual(len(reap_calls), 1)
+                self.assertEqual(reap_calls[0]["target"], "root@exec-l4")
+                self.assertEqual(reap_calls[0]["remote_pgid"], exec_pgid)
+                self.assertIs(reap_calls[0].get("allow_cold_proxy"), False)
+                self.assertIn('kill -TERM "-$PGID"', captured_scripts[0])
+                self.assertIn('kill -KILL "-$PGID"', captured_scripts[0])
+                self._wait_pids_dead([exec_info["pid"], exec_info["grandchild"]], timeout_sec=3.0)
+
+                # Local timeout (colab_local_timeout) also dispatches guarded remote reap
+                reap_calls.clear()
+                sub_t = mgr.submit_exec(node="colab-exec-n", pool="cpu_build", cmd=["sleep", "30"], timeout_sec=0.6)
+                jid_t = sub_t["job_id"]
+                fin_t = _wait_for_job(mgr, jid_t, timeout_sec=5.0)
+                self.assertEqual(fin_t["status"], "timeout", fin_t)
+                self.assertEqual(len(reap_calls), 1, reap_calls)
+                self.assertEqual(reap_calls[0]["target"], "root@exec-l4")
+                self.assertEqual(reap_calls[0]["remote_pgid"], exec_pgid)
+                self.assertIs(reap_calls[0].get("allow_cold_proxy"), False)
+            finally:
+                mgr.stop()
+                try:
+                    os.killpg(exec_remote_proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    exec_remote_proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+                self._force_kill_recorded(exec_ready)
+
 
 class _StatefulFakeGPUManager(_FakeGPUManager):
     def __init__(self, gpu_states: dict[int, dict[str, Any]] | None = None) -> None:
