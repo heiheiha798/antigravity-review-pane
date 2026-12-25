@@ -254,6 +254,8 @@ def _parse_node_config(node_id: str, raw: dict[str, Any]) -> FleetNodeConfig | N
         if isinstance(forbid_flags_raw, list)
         else []
     )
+    if gpu_mode == "held" and "--allow-idle" not in forbid_flags:
+        forbid_flags.append("--allow-idle")
     gpu_indices_raw = raw.get("gpu_indices")
     gpu_indices: list[int] = []
     if isinstance(gpu_indices_raw, list):
@@ -395,12 +397,37 @@ def _expand_template(template: str, ctx: dict[str, str]) -> str:
     return out
 
 
+def _is_gpu_disallowed_on_cfg(cfg: FleetNodeConfig, gpu: int) -> bool:
+    """Return True if physical GPU index is forbidden or outside allowed pool for cfg."""
+    if gpu in cfg.forbid_gpus:
+        return True
+    if cfg.gpu_mode == "held":
+        allowed = cfg.configured_gpu_indices()
+        return (not allowed) or (gpu not in allowed)
+    if cfg.transport == "local" and cfg.gpu_indices:
+        return gpu not in cfg.gpu_indices
+    return False
+
+
 def _check_forbidden_flags(tokens: list[str], forbid_flags: list[str]) -> str | None:
     if not forbid_flags:
         return None
+    lowered_forbid = [(flag, flag.lower()) for flag in forbid_flags]
     for tok in tokens:
-        for flag in forbid_flags:
-            if tok == flag or tok.startswith(flag + "="):
+        tok_name = tok.split("=", 1)[0].lower()
+        for flag, flag_l in lowered_forbid:
+            if tok_name == flag_l:
+                return flag
+            # Also catch argparse-style prefix abbreviations (e.g. --a, --al, --allow-i for --allow-idle)
+            if (
+                flag_l.startswith("--")
+                and tok_name.startswith("--")
+                and (
+                    (flag_l == "--allow-idle" and len(tok_name) >= 3)
+                    or len(tok_name) >= 6
+                )
+                and flag_l.startswith(tok_name)
+            ):
                 return flag
     return None
 
@@ -1846,7 +1873,18 @@ class FleetManager:
                 reason="invalid_pid",
             )
 
-        # Enforce forbid_gpus across BOTH pools for explicit request args / cmd
+        # Enforce forbid_gpus and held-mode pool across BOTH pools for explicit request args / cmd
+        allowed_pool = node_cfg.configured_gpu_indices()
+        enforce_pool = bool(
+            node_cfg.gpu_mode == "held"
+            or (pool == "gpu_exec" and node_cfg.transport == "local" and node_cfg.gpu_indices)
+        )
+        if pool == "gpu_exec" and node_cfg.gpu_mode == "held" and not allowed_pool:
+            raise FleetValidationError(
+                f"Node {node_cfg.node_id!r} has gpu_mode='held' but no configured gpu_index/gpu_indices",
+                status_code=400,
+                reason="gpu_not_allowed",
+            )
         if gpu_index is not None:
             if gpu_index < 0:
                 raise FleetValidationError(
@@ -1860,6 +1898,13 @@ class FleetManager:
                     status_code=400,
                     reason="forbidden_gpu",
                 )
+            if enforce_pool and (not allowed_pool or gpu_index not in allowed_pool):
+                raise FleetValidationError(
+                    f"GPU {gpu_index} is not in allowed gpu_indices {allowed_pool} "
+                    f"on node {node_cfg.node_id!r}",
+                    status_code=400,
+                    reason="gpu_not_allowed",
+                )
         for g in _extract_gpu_indices_from_cmd(cmd):
             if g in node_cfg.forbid_gpus:
                 raise FleetValidationError(
@@ -1867,14 +1912,9 @@ class FleetManager:
                     status_code=400,
                     reason="forbidden_gpu",
                 )
-            if (
-                pool == "gpu_exec"
-                and node_cfg.transport == "local"
-                and node_cfg.gpu_indices
-                and g not in node_cfg.gpu_indices
-            ):
+            if enforce_pool and (not allowed_pool or g not in allowed_pool):
                 raise FleetValidationError(
-                    f"GPU {g} in cmd is not in allowed gpu_indices {node_cfg.gpu_indices} "
+                    f"GPU {g} in cmd is not in allowed gpu_indices {allowed_pool} "
                     f"on node {node_cfg.node_id!r}",
                     status_code=400,
                     reason="gpu_not_allowed",
@@ -1884,13 +1924,9 @@ class FleetManager:
         auto_gpu = False
         if pool == "gpu_exec":
             if gpu_index is not None:
-                if (
-                    node_cfg.transport == "local"
-                    and node_cfg.gpu_indices
-                    and gpu_index not in node_cfg.gpu_indices
-                ):
+                if enforce_pool and gpu_index not in allowed_pool:
                     raise FleetValidationError(
-                        f"GPU {gpu_index} is not in allowed gpu_indices {node_cfg.gpu_indices} "
+                        f"GPU {gpu_index} is not in allowed gpu_indices {allowed_pool} "
                         f"on node {node_cfg.node_id!r}",
                         status_code=400,
                         reason="gpu_not_allowed",
@@ -1938,15 +1974,10 @@ class FleetManager:
                     status_code=400,
                     reason="forbidden_gpu",
                 )
-            if (
-                pool == "gpu_exec"
-                and node_cfg.transport == "local"
-                and node_cfg.gpu_indices
-                and g not in node_cfg.gpu_indices
-            ):
+            if enforce_pool and (not allowed_pool or g not in allowed_pool):
                 raise FleetValidationError(
                     f"GPU {g} in CUDA_VISIBLE_DEVICES is not in allowed gpu_indices "
-                    f"{node_cfg.gpu_indices} on node {node_cfg.node_id!r}",
+                    f"{allowed_pool} on node {node_cfg.node_id!r}",
                     status_code=400,
                     reason="gpu_not_allowed",
                 )
@@ -2014,7 +2045,7 @@ class FleetManager:
                     )
 
         # Validate expanded gpu_lease_cmd synchronously so violations return 400 (not 202 failure)
-        if pool == "gpu_exec" and node_cfg.transport == "ssh" and node_cfg.gpu_lease_cmd:
+        if pool == "gpu_exec" and node_cfg.gpu_lease_cmd and node_cfg.transport != "local":
             ctx = {
                 "python_bin": node_cfg.python_bin or "python3",
                 "worktree": worktree or effective_cwd or node_cfg.repo_root,
@@ -2038,6 +2069,13 @@ class FleetManager:
                         f"GPU {g} in expanded gpu_lease_cmd is forbidden on node {node_cfg.node_id!r}",
                         status_code=400,
                         reason="forbidden_gpu",
+                    )
+                if enforce_pool and (not allowed_pool or g not in allowed_pool):
+                    raise FleetValidationError(
+                        f"GPU {g} in expanded gpu_lease_cmd is not in allowed gpu_indices "
+                        f"{allowed_pool} on node {node_cfg.node_id!r}",
+                        status_code=400,
+                        reason="gpu_not_allowed",
                     )
         return effective_gpu, auto_gpu, effective_cwd, merged_env
 
@@ -2379,10 +2417,7 @@ class FleetManager:
             cur_cfg = self._nodes.get(job.node)
         eff_cfg = cur_cfg if cur_cfg is not None else cfg
         base = list(job.auto_gpu_candidates) if job.auto_gpu_candidates else eff_cfg.eligible_gpu_indices()
-        if eff_cfg.transport == "local" and eff_cfg.gpu_indices:
-            allowed = set(eff_cfg.eligible_gpu_indices())
-            return [g for g in base if g in allowed]
-        return [g for g in base if g not in eff_cfg.forbid_gpus]
+        return [g for g in base if not _is_gpu_disallowed_on_cfg(eff_cfg, g)]
 
     def _try_switch_auto_gpu_slot(
         self,
@@ -2423,6 +2458,42 @@ class FleetManager:
                 return cand
         return None
 
+    @staticmethod
+    def _revalidate_job_against_live_cfg(eff_cfg: FleetNodeConfig, job: _FleetJobRecord) -> tuple[str, str] | None:
+        """Revalidate job cmd/env/gpu against the live node config after reloads.
+
+        Returns (reason, error_message) if forbidden/disallowed, or None if valid.
+        """
+        bad_flag = _check_forbidden_flags(job.cmd, eff_cfg.forbid_flags)
+        if bad_flag:
+            return (
+                "forbidden_flag",
+                f"Forbidden flag {bad_flag!r} in cmd for node {eff_cfg.node_id!r}",
+            )
+        if job.pool == "gpu_exec" and eff_cfg.gpu_mode == "held" and not eff_cfg.configured_gpu_indices():
+            return (
+                "gpu_not_allowed",
+                f"Node {eff_cfg.node_id!r} has gpu_mode='held' with no allowed GPUs after fleet config reload",
+            )
+        if job.gpu_index is not None and _is_gpu_disallowed_on_cfg(eff_cfg, job.gpu_index):
+            return (
+                "forbidden_gpu" if job.gpu_index in eff_cfg.forbid_gpus else "gpu_not_allowed",
+                f"GPU {job.gpu_index} is no longer allowed on node {eff_cfg.node_id!r} after fleet config reload",
+            )
+        for g in _extract_gpu_indices_from_cmd(job.cmd):
+            if _is_gpu_disallowed_on_cfg(eff_cfg, g):
+                return (
+                    "forbidden_gpu" if g in eff_cfg.forbid_gpus else "gpu_not_allowed",
+                    f"GPU {g} in cmd is no longer allowed on node {eff_cfg.node_id!r} after fleet config reload",
+                )
+        for g in _extract_gpu_indices_from_env(job.env):
+            if _is_gpu_disallowed_on_cfg(eff_cfg, g):
+                return (
+                    "forbidden_gpu" if g in eff_cfg.forbid_gpus else "gpu_not_allowed",
+                    f"GPU {g} in CUDA_VISIBLE_DEVICES is no longer allowed on node {eff_cfg.node_id!r} after fleet config reload",
+                )
+        return None
+
     def _acquire_pool_slot(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> bool:
         rt = self._get_node_runtime(cfg.node_id)
         gpu_slot_key = int(job.gpu_index) if job.gpu_index is not None else -1
@@ -2441,8 +2512,18 @@ class FleetManager:
                         job.cancel_event.set()
                     break
                 if job.pool == "cpu_build":
+                    with self._lock:
+                        cur_cfg = self._nodes.get(job.node)
+                    eff_cfg = cur_cfg if cur_cfg is not None else cfg
+                    bad_live = self._revalidate_job_against_live_cfg(eff_cfg, job)
+                    if bad_live is not None:
+                        with job.updated_cond:
+                            if not job.cancel_reason:
+                                job.cancel_reason = bad_live[1]
+                            job.cancel_event.set()
+                        break
                     if (
-                        len(rt.cpu_running) < cfg.cpu_build_limit
+                        len(rt.cpu_running) < eff_cfg.cpu_build_limit
                         and rt.cpu_queue
                         and rt.cpu_queue[0] == job.id
                     ):
@@ -2453,14 +2534,8 @@ class FleetManager:
                     with self._lock:
                         cur_cfg = self._nodes.get(job.node)
                     eff_cfg = cur_cfg if cur_cfg is not None else cfg
-                    if eff_cfg.transport == "local" and eff_cfg.gpu_indices:
-                        allowed = set(eff_cfg.eligible_gpu_indices())
-                    else:
-                        allowed = None
                     active_preferred = [
-                        g
-                        for g in preferred_order
-                        if (g in allowed if allowed is not None else g not in eff_cfg.forbid_gpus)
+                        g for g in preferred_order if not _is_gpu_disallowed_on_cfg(eff_cfg, g)
                     ]
                     if not active_preferred:
                         with job.updated_cond:
@@ -2507,12 +2582,7 @@ class FleetManager:
                         with self._lock:
                             cur_cfg = self._nodes.get(job.node)
                         eff_cfg = cur_cfg if cur_cfg is not None else cfg
-                        disallowed = job.gpu_index in eff_cfg.forbid_gpus or (
-                            eff_cfg.transport == "local"
-                            and eff_cfg.gpu_indices
-                            and job.gpu_index not in eff_cfg.gpu_indices
-                        )
-                        if disallowed:
+                        if _is_gpu_disallowed_on_cfg(eff_cfg, job.gpu_index):
                             with job.updated_cond:
                                 if not job.cancel_reason:
                                     job.cancel_reason = (
@@ -2929,20 +2999,19 @@ class FleetManager:
         gpu_mgr = self._effective_gpu_manager()
         final_status: tuple[str, str | None, int | None] | None = None
         try:
-            if job.pool == "gpu_exec" and cfg.gpu_mode == "held":
+            with self._lock:
+                live_cfg = self._nodes.get(job.node)
+            eff_cfg_init = live_cfg if live_cfg is not None else cfg
+            if job.pool == "gpu_exec" and eff_cfg_init.gpu_mode == "held":
                 deadline = time.monotonic() + job.timeout_sec
                 tried_busy_gpus: set[int] = set()
                 while not job.cancel_event.is_set():
                     cur_gpu = job.gpu_index
+                    with self._lock:
+                        live_cfg = self._nodes.get(job.node)
+                    eff_cfg = live_cfg if live_cfg is not None else cfg
                     if cur_gpu is not None:
-                        with self._lock:
-                            live_cfg = self._nodes.get(job.node)
-                        eff_cfg = live_cfg if live_cfg is not None else cfg
-                        if cur_gpu in eff_cfg.forbid_gpus or (
-                            eff_cfg.transport == "local"
-                            and eff_cfg.gpu_indices
-                            and cur_gpu not in eff_cfg.gpu_indices
-                        ):
+                        if _is_gpu_disallowed_on_cfg(eff_cfg, cur_gpu):
                             if job.auto_gpu:
                                 tried_busy_gpus.add(int(cur_gpu))
                                 swapped = self._try_switch_auto_gpu_slot(eff_cfg, job, exclude=tried_busy_gpus)
@@ -2956,6 +3025,13 @@ class FleetManager:
                                 None,
                             )
                             return
+                    elif eff_cfg.gpu_mode == "held" and not eff_cfg.configured_gpu_indices():
+                        final_status = (
+                            "cancelled",
+                            f"Node {job.node!r} has gpu_mode='held' with no allowed GPUs after fleet config reload",
+                            None,
+                        )
+                        return
                     res = gpu_mgr.acquire_lease(
                         gpu_index=cur_gpu,
                         owner_pid=os.getpid(),
@@ -2981,7 +3057,7 @@ class FleetManager:
                         return
                     if job.auto_gpu and cur_gpu is not None:
                         tried_busy_gpus.add(int(cur_gpu))
-                        swapped = self._try_switch_auto_gpu_slot(cfg, job, exclude=tried_busy_gpus)
+                        swapped = self._try_switch_auto_gpu_slot(eff_cfg, job, exclude=tried_busy_gpus)
                         if swapped is not None:
                             self._persist_job(job)
                             self._notify_change()
@@ -3001,6 +3077,15 @@ class FleetManager:
                     status = "timeout" if reason.startswith("timeout") else "cancelled"
                     final_status = (status, reason, None)
                     return
+
+            # Final live-config revalidation across BOTH cpu_build and gpu_exec (cmd/env/gpu)
+            with self._lock:
+                final_live_cfg = self._nodes.get(job.node)
+            final_eff_cfg = final_live_cfg if final_live_cfg is not None else cfg
+            bad_live = self._revalidate_job_against_live_cfg(final_eff_cfg, job)
+            if bad_live is not None:
+                final_status = ("cancelled", bad_live[1], None)
+                return
 
             env = dict(os.environ)
             gpu_str = str(job.gpu_index) if job.gpu_index is not None else ""
@@ -3068,31 +3153,48 @@ class FleetManager:
                 self._set_job_status(job, st, error=err_msg, exit_code=exit_c, finished=True)
 
     def _expand_remote_cmd(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> list[str]:
-        if job.pool != "gpu_exec" or not cfg.gpu_lease_cmd:
+        with self._lock:
+            live_cfg = self._nodes.get(job.node)
+        eff_cfg = live_cfg if live_cfg is not None else cfg
+        bad_live = self._revalidate_job_against_live_cfg(eff_cfg, job)
+        if bad_live is not None:
+            raise FleetValidationError(
+                bad_live[1],
+                status_code=400,
+                reason=bad_live[0],
+            )
+        if job.pool != "gpu_exec" or not eff_cfg.gpu_lease_cmd:
             return list(job.cmd)
         ctx = {
-            "python_bin": cfg.python_bin or "python3",
-            "worktree": job.worktree or job.cwd or cfg.repo_root,
-            "repo_root": cfg.repo_root,
-            "cuda_home": cfg.cuda_home,
+            "python_bin": eff_cfg.python_bin or "python3",
+            "worktree": job.worktree or job.cwd or eff_cfg.repo_root,
+            "repo_root": eff_cfg.repo_root,
+            "cuda_home": eff_cfg.cuda_home,
             "gpu": str(job.gpu_index if job.gpu_index is not None else 0),
             "label": job.label or job.id,
             "cwd": job.cwd,
         }
-        prefix = [_expand_template(tok, ctx) for tok in cfg.gpu_lease_cmd]
-        bad_flag = _check_forbidden_flags(prefix, cfg.forbid_flags)
+        prefix = [_expand_template(tok, ctx) for tok in eff_cfg.gpu_lease_cmd]
+        bad_flag = _check_forbidden_flags(prefix, eff_cfg.forbid_flags)
         if bad_flag:
             raise FleetValidationError(
-                f"Forbidden flag {bad_flag!r} in expanded gpu_lease_cmd for node {cfg.node_id!r}",
+                f"Forbidden flag {bad_flag!r} in expanded gpu_lease_cmd for node {eff_cfg.node_id!r}",
                 status_code=400,
                 reason="forbidden_flag",
             )
         for g in _extract_gpu_indices_from_cmd(prefix):
-            if g in cfg.forbid_gpus:
+            if g in eff_cfg.forbid_gpus:
                 raise FleetValidationError(
-                    f"GPU {g} in expanded gpu_lease_cmd is forbidden on node {cfg.node_id!r}",
+                    f"GPU {g} in expanded gpu_lease_cmd is forbidden on node {eff_cfg.node_id!r}",
                     status_code=400,
                     reason="forbidden_gpu",
+                )
+            if _is_gpu_disallowed_on_cfg(eff_cfg, g):
+                raise FleetValidationError(
+                    f"GPU {g} in expanded gpu_lease_cmd is not in allowed gpu_indices "
+                    f"{eff_cfg.configured_gpu_indices()} on node {eff_cfg.node_id!r}",
+                    status_code=400,
+                    reason="gpu_not_allowed",
                 )
         return [*prefix, *job.cmd]
 
