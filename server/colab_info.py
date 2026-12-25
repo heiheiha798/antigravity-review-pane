@@ -248,6 +248,7 @@ def record_colab_telemetry(
     *,
     probed_at: float | None = None,
     ttl_sec: float = _COLAB_TELEMETRY_DEFAULT_TTL_SEC,
+    endpoint: str = "",
 ) -> None:
     name = (session_name or "").strip()
     if not name or not isinstance(telemetry, dict):
@@ -260,6 +261,7 @@ def record_colab_telemetry(
         "gpu_utilization": _parse_optional_nonneg_int(telemetry.get("gpu_utilization")),
         "active_processes": _parse_optional_nonneg_int(telemetry.get("active_processes")),
         "active_process_summary": str(telemetry.get("active_process_summary") or "").strip()[:140],
+        "endpoint": str(endpoint or "").strip(),
         "probed_at": ts,
         "expires_at": ts + safe_ttl,
     }
@@ -267,7 +269,12 @@ def record_colab_telemetry(
         _COLAB_TELEMETRY_CACHE[name] = entry
 
 
-def get_cached_colab_telemetry(session_name: str, *, now: float | None = None) -> dict[str, Any] | None:
+def get_cached_colab_telemetry(
+    session_name: str,
+    *,
+    now: float | None = None,
+    endpoint: str | None = None,
+) -> dict[str, Any] | None:
     name = (session_name or "").strip()
     if not name:
         return None
@@ -279,6 +286,12 @@ def get_cached_colab_telemetry(session_name: str, *, now: float | None = None) -
         if now_ts > float(entry.get("expires_at") or 0.0):
             _COLAB_TELEMETRY_CACHE.pop(name, None)
             return None
+        if endpoint is not None:
+            cached_ep = str(entry.get("endpoint") or "").strip()
+            current_ep = str(endpoint).strip()
+            if cached_ep != current_ep and (cached_ep or current_ep):
+                _COLAB_TELEMETRY_CACHE.pop(name, None)
+                return None
         return dict(entry)
 
 
@@ -1033,9 +1046,8 @@ def _parse_sessions_payload(raw: Any) -> list[dict[str, Any]]:
         for name, info in entries.items():
             if not isinstance(info, dict):
                 info = {"value": info}
-            accel = str(info.get("accelerator") or info.get("gpu") or "").strip()
-            if accel.upper() == "NONE":
-                accel = ""
+            raw_accel = str(info.get("accelerator") or info.get("gpu") or "").strip()
+            accel = "" if raw_accel.upper() == "NONE" else raw_accel
             variant = str(info.get("variant") or "").strip()
             machine_shape = str(info.get("machine_shape") or "").strip()
             last_exec_raw = info.get("last_execution")
@@ -1045,6 +1057,7 @@ def _parse_sessions_payload(raw: Any) -> list[dict[str, Any]]:
                 {
                     "name": str(info.get("name") or name),
                     "accelerator": accel_label,
+                    "raw_accelerator": raw_accel,
                     "accelerator_sm": lookup_colab_gpu_sm(accel_label),
                     "variant": variant,
                     "machine_shape": machine_shape,
@@ -1061,9 +1074,8 @@ def _parse_sessions_payload(raw: Any) -> list[dict[str, Any]]:
     elif isinstance(entries, list):
         for idx, info in enumerate(entries):
             if isinstance(info, dict):
-                accel = str(info.get("accelerator") or info.get("gpu") or "").strip()
-                if accel.upper() == "NONE":
-                    accel = ""
+                raw_accel = str(info.get("accelerator") or info.get("gpu") or "").strip()
+                accel = "" if raw_accel.upper() == "NONE" else raw_accel
                 last_exec_raw = info.get("last_execution")
                 telemetry = _extract_gpu_telemetry(info)
                 accel_label = accel or "CPU"
@@ -1071,6 +1083,7 @@ def _parse_sessions_payload(raw: Any) -> list[dict[str, Any]]:
                     {
                         "name": str(info.get("name") or f"session-{idx + 1}"),
                         "accelerator": accel_label,
+                        "raw_accelerator": raw_accel,
                         "accelerator_sm": lookup_colab_gpu_sm(accel_label),
                         "variant": str(info.get("variant") or ""),
                         "machine_shape": str(info.get("machine_shape") or ""),
@@ -1085,6 +1098,54 @@ def _parse_sessions_payload(raw: Any) -> list[dict[str, Any]]:
                     }
                 )
     return active
+
+
+def read_colab_session_raw_state(
+    session_name: str,
+    *,
+    config_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Read raw session metadata from ``sessions.json`` without probes or CLI calls.
+
+    Returns a dictionary describing file existence, whether ``session_name`` was
+    found, any read/parse error, and the actual ``raw_accelerator`` / ``endpoint``
+    fields so callers can fail closed when a GPU session expires or downgrades to
+    ``accelerator=NONE``.
+    """
+    target = str(session_name or "").strip()
+    sessions_file, active, exists, err = _read_sessions_file(config_dir)
+    base: dict[str, Any] = {
+        "source": str(sessions_file),
+        "exists": bool(exists),
+        "found": False,
+        "error": str(err or ""),
+        "name": target,
+        "accelerator": "",
+        "raw_accelerator": "",
+        "accelerator_label": "",
+        "accelerator_sm": "",
+        "endpoint": "",
+        "variant": "",
+        "status": "",
+    }
+    if not target or not exists or err:
+        return base
+    for sess in active:
+        if str(sess.get("name") or "").strip() == target:
+            raw_accel = str(sess.get("raw_accelerator") or "").strip()
+            accel_label = str(sess.get("accelerator") or "").strip()
+            return {
+                **base,
+                "found": True,
+                "accelerator": raw_accel or accel_label,
+                "raw_accelerator": raw_accel,
+                "accelerator_label": accel_label,
+                "accelerator_sm": str(sess.get("accelerator_sm") or "").strip(),
+                "endpoint": str(sess.get("endpoint") or "").strip(),
+                "variant": str(sess.get("variant") or "").strip(),
+                "status": str(sess.get("status") or "active").strip(),
+            }
+    return base
 
 
 def _read_sessions_file(config_dir: Path | None = None) -> tuple[Path, list[dict[str, Any]], bool, str]:
@@ -1152,7 +1213,14 @@ def get_live_colab_sessions(
             s,
             lock_dir=resolved_lock_dir,
             backend_session_map=backend_map,
-            cached_telemetry=get_cached_colab_telemetry(str(s.get("name") or "")) if live_probes_enabled else None,
+            cached_telemetry=(
+                get_cached_colab_telemetry(
+                    str(s.get("name") or ""),
+                    endpoint=str(s.get("endpoint") or ""),
+                )
+                if live_probes_enabled
+                else None
+            ),
             local_cli_activity=local_cli_map.get(str(s.get("name") or "").strip()) if live_probes_enabled else None,
         )
         for s in active
@@ -1226,6 +1294,10 @@ def probe_colab_sessions_telemetry(
             if _is_session_stopping(name):
                 skipped.append(name)
                 continue
+            cur_state = read_colab_session_raw_state(name, config_dir=config_dir)
+            if not cur_state.get("found"):
+                skipped.append(name)
+                continue
             env = build_colab_subprocess_env(config_dir=config_dir)
             cmd = [colab_bin]
             if config_dir is not None:
@@ -1264,13 +1336,19 @@ def probe_colab_sessions_telemetry(
             if proc.returncode == 0:
                 tel = _parse_colab_telemetry_stdout(stdout_txt or "")
                 if tel is not None:
-                    record_colab_telemetry(name, tel)
+                    record_colab_telemetry(name, tel, endpoint=str(sess.get("endpoint") or ""))
                 probed.append(name)
             else:
+                raw_err = ((stderr_txt or "") + "\n" + (stdout_txt or "")).strip()
                 classified = classify_colab_error(stdout_txt or "", stderr_txt or "", proc.returncode)
                 if classified["kind"] == "auth":
                     COLAB_AUTH_MANAGER.mark_auth_error(classified["summary"])
-                errors[name] = classified["summary"] or f"exit={proc.returncode}"
+                if _is_colab_missing_or_unassign_404(raw_err):
+                    clear_colab_telemetry(name)
+                    base_msg = classified["summary"] or f"exit={proc.returncode}"
+                    errors[name] = f"运行时已过期或已被释放 (404): {base_msg}"
+                else:
+                    errors[name] = classified["summary"] or f"exit={proc.returncode}"
         except Exception as exc:
             errors[name] = str(exc)[:200] or exc.__class__.__name__
         finally:
@@ -2031,6 +2109,24 @@ class ColabKeepaliveManager:
             prev_ping_iso = str(prev.get("last_ping_iso") or "")
             prev_ping_count = int(prev.get("ping_count") or 0)
 
+            cur_endpoint = str(sess.get("endpoint") or "").strip()
+            cur_raw_accel = str(sess.get("raw_accelerator") or "").strip()
+            prev_endpoint = str(prev.get("endpoint") or "").strip()
+            endpoint_changed = bool(prev) and (prev_endpoint != cur_endpoint) and bool(prev_endpoint or cur_endpoint)
+            if endpoint_changed:
+                clear_colab_telemetry(name)
+                prev_status = ""
+                prev_ping_at = 0.0
+                prev_ping_iso = ""
+                prev_ping_count = 0
+                retry_after = 0.0
+                with self._lock:
+                    self._retry_after.pop(name, None)
+                    self._append_log_locked(
+                        f"检测到实例变更：{name}（{prev_endpoint} -> {cur_endpoint}, accelerator={cur_raw_accel or 'NONE'}），已重置保活与 GPU 遥测缓存"
+                    )
+                    changed = True
+
             # 1. Never interrupt a session with an active remote_gpu flock or kernel-running job.
             # Note: SSH/background GPU workloads detected via cached telemetry or local `colab ssh`
             # are intentionally NOT skipped so we keep both kernel liveness and NVML telemetry fresh!
@@ -2044,6 +2140,8 @@ class ColabKeepaliveManager:
                         "last_status": "skipped_busy",
                         "last_error": "",
                         "ping_count": prev_ping_count,
+                        "endpoint": cur_endpoint,
+                        "raw_accelerator": cur_raw_accel,
                     }
                     self._retry_after.pop(name, None)
                     if prev_status != "skipped_busy":
@@ -2063,6 +2161,8 @@ class ColabKeepaliveManager:
                         "last_status": "skipped_recent",
                         "last_error": "",
                         "ping_count": prev_ping_count,
+                        "endpoint": cur_endpoint,
+                        "raw_accelerator": cur_raw_accel,
                     }
                     if prev_status != "skipped_recent":
                         self._state["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -2088,6 +2188,8 @@ class ColabKeepaliveManager:
                         "last_status": "error",
                         "last_error": err_msg,
                         "ping_count": prev_ping_count,
+                        "endpoint": cur_endpoint,
+                        "raw_accelerator": cur_raw_accel,
                     }
                     self._retry_after[name] = now_ts + min(interval_sec, 60.0)
                     self._append_log_locked(f"保活失败：{name} — {err_msg}")
@@ -2153,6 +2255,7 @@ class ColabKeepaliveManager:
                             parsed_tel,
                             probed_at=ping_ts,
                             ttl_sec=max(2.0 * interval_sec, _COLAB_TELEMETRY_DEFAULT_TTL_SEC),
+                            endpoint=str(sess.get("endpoint") or ""),
                         )
                     with self._lock:
                         self._state["sessions"][name] = {
@@ -2162,6 +2265,8 @@ class ColabKeepaliveManager:
                             "last_status": "ok",
                             "last_error": "",
                             "ping_count": new_count,
+                            "endpoint": cur_endpoint,
+                            "raw_accelerator": cur_raw_accel,
                         }
                         self._retry_after.pop(name, None)
                         self._state["total_pings"] = int(self._state["total_pings"]) + 1
@@ -2177,25 +2282,46 @@ class ColabKeepaliveManager:
                     # Cancelled cleanly because the user stopped this session.
                     continue
                 else:
+                    raw_err = ((stderr_txt or "") + "\n" + (stdout_txt or "")).strip()
                     classified = classify_colab_error(stdout_txt or "", stderr_txt or "", proc.returncode)
                     err_msg = classified["summary"] or _format_colab_cli_error(
-                        ((stderr_txt or "") + "\n" + (stdout_txt or "")).strip(),
+                        raw_err,
                         proc.returncode,
                     )
                     if classified["kind"] == "auth":
                         COLAB_AUTH_MANAGER.mark_auth_error(err_msg)
-                    with self._lock:
-                        self._state["sessions"][name] = {
-                            "last_ping_at": prev_ping_at,
-                            "last_ping_iso": prev_ping_iso,
-                            "last_checked_at": now_ts,
-                            "last_status": "error",
-                            "last_error": err_msg,
-                            "ping_count": prev_ping_count,
-                        }
-                        self._retry_after[name] = now_ts + min(interval_sec, 60.0)
-                        self._append_log_locked(f"保活失败：{name} — {err_msg}")
-                        changed = True
+                    if _is_colab_missing_or_unassign_404(raw_err):
+                        clear_colab_telemetry(name)
+                        exp_msg = f"运行时已过期或已被释放 (404): {err_msg}"
+                        with self._lock:
+                            self._state["sessions"][name] = {
+                                "last_ping_at": prev_ping_at,
+                                "last_ping_iso": prev_ping_iso,
+                                "last_checked_at": now_ts,
+                                "last_status": "expired",
+                                "last_error": exp_msg,
+                                "ping_count": prev_ping_count,
+                                "endpoint": cur_endpoint,
+                                "raw_accelerator": cur_raw_accel,
+                            }
+                            self._retry_after[name] = now_ts + max(interval_sec, 300.0)
+                            self._append_log_locked(f"保活检测到实例已过期：{name} — {exp_msg}")
+                            changed = True
+                    else:
+                        with self._lock:
+                            self._state["sessions"][name] = {
+                                "last_ping_at": prev_ping_at,
+                                "last_ping_iso": prev_ping_iso,
+                                "last_checked_at": now_ts,
+                                "last_status": "error",
+                                "last_error": err_msg,
+                                "ping_count": prev_ping_count,
+                                "endpoint": cur_endpoint,
+                                "raw_accelerator": cur_raw_accel,
+                            }
+                            self._retry_after[name] = now_ts + min(interval_sec, 60.0)
+                            self._append_log_locked(f"保活失败：{name} — {err_msg}")
+                            changed = True
             except subprocess.TimeoutExpired:
                 err_msg = "colab exec 超时 (45s)"
                 with self._lock:
@@ -2206,6 +2332,8 @@ class ColabKeepaliveManager:
                         "last_status": "error",
                         "last_error": err_msg,
                         "ping_count": prev_ping_count,
+                        "endpoint": cur_endpoint,
+                        "raw_accelerator": cur_raw_accel,
                     }
                     self._retry_after[name] = now_ts + min(interval_sec, 60.0)
                     self._append_log_locked(f"保活失败：{name} — {err_msg}")
@@ -2220,6 +2348,8 @@ class ColabKeepaliveManager:
                         "last_status": "error",
                         "last_error": err_msg,
                         "ping_count": prev_ping_count,
+                        "endpoint": cur_endpoint,
+                        "raw_accelerator": cur_raw_accel,
                     }
                     self._retry_after[name] = now_ts + min(interval_sec, 60.0)
                     self._append_log_locked(f"保活失败：{name} — {err_msg}")

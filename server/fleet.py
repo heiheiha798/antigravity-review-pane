@@ -33,6 +33,8 @@ from server.colab_info import (
     _session_stopped_at,
     _unregister_own_colab_pid,
     default_gpu_lock_dir,
+    lookup_colab_gpu_sm,
+    read_colab_session_raw_state,
     register_fleet_cancel_hook,
     resolve_colab_bin,
 )
@@ -50,6 +52,8 @@ from server.fleet_ssh import (
     check_ssh_master,
     close_ssh_master,
     communicate_with_cancel,
+    evaluate_colab_gpu_session_guard,
+    evaluate_colab_post_connect_guard,
     make_pdeathsig_preexec,
     parse_pgid_marker,
     reap_remote_pgid,
@@ -1167,6 +1171,7 @@ class FleetManager:
         store: ReviewStateStore | None = None,
         gpu_manager: LocalGPUManager | None = None,
         data_dir: Path | str | None = None,
+        colab_config_dir: Path | str | None = None,
         colab_lock_dir: Path | str | None = None,
         ssh_control_dir: Path | str | None = None,
         watchdog_interval_sec: float = DEFAULT_WATCHDOG_INTERVAL_SEC,
@@ -1185,6 +1190,7 @@ class FleetManager:
         self._store = store
         self._gpu_manager = gpu_manager
         self._explicit_data_dir = Path(data_dir).expanduser() if data_dir is not None else None
+        self._colab_config_dir = Path(colab_config_dir).expanduser() if colab_config_dir is not None else None
         self._colab_lock_dir = Path(colab_lock_dir).expanduser() if colab_lock_dir is not None else None
         self._ssh_control_dir = Path(ssh_control_dir).expanduser() if ssh_control_dir is not None else None
         self._watchdog_interval_sec = max(0.05, float(watchdog_interval_sec))
@@ -1210,6 +1216,7 @@ class FleetManager:
         self._colab_kernel_locks: dict[str, threading.Lock] = {}
         self._colab_procs: dict[str, dict[str, TrackedProc]] = {}
         self._colab_sync_cancels: dict[str, set[threading.Event]] = {}
+        self._observed_colab_gpus: dict[str, str] = {}
         self._ssh_warm_locks: dict[str, threading.Lock] = {}
         self._ssh_status_cache: dict[str, tuple[float, str]] = {}
         self._ssh_probe_inflight: set[str] = set()
@@ -1225,6 +1232,40 @@ class FleetManager:
 
     def _effective_colab_lock_dir(self) -> Path:
         return default_gpu_lock_dir(self._colab_lock_dir)
+
+    def _read_colab_session_state(self, session_name: str) -> dict[str, Any]:
+        sname = str(session_name).strip()
+        state = read_colab_session_raw_state(sname, config_dir=self._colab_config_dir)
+        raw_accel = str(state.get("raw_accelerator") or "").strip()
+        if (
+            state.get("found")
+            and raw_accel
+            and raw_accel.upper() not in ("NONE", "CPU")
+            and not _is_session_stopping(sname)
+        ):
+            with self._lock:
+                self._observed_colab_gpus[sname] = raw_accel
+        return state
+
+    def _get_observed_colab_gpu(self, session_name: str) -> str:
+        with self._lock:
+            return self._observed_colab_gpus.get(str(session_name).strip(), "")
+
+    def _check_colab_ssh_gpu_guard(
+        self,
+        session_name: str,
+        *,
+        expected_cuda_arch: str = "",
+    ) -> tuple[bool, str, str, dict[str, Any]]:
+        state = self._read_colab_session_state(session_name)
+        obs_gpu = self._get_observed_colab_gpu(session_name)
+        ok, reason, err = evaluate_colab_gpu_session_guard(
+            session_name,
+            expected_cuda_arch=expected_cuda_arch,
+            session_state=state,
+            observed_gpu_accelerator=obs_gpu,
+        )
+        return ok, reason, err, state
 
     def _log_dir(self) -> Path:
         if self._explicit_data_dir is not None:
@@ -1711,6 +1752,12 @@ class FleetManager:
         for nid, cfg in nodes.items():
             ssh_master = "n/a"
             eff_colab_transport: str | None = None
+            colab_accelerator: str | None = None
+            colab_accelerator_sm: str | None = None
+            colab_endpoint: str | None = None
+            colab_session_status: str | None = None
+            colab_mismatch = False
+            colab_warning: str | None = None
             probe_target = ""
             if cfg.transport == "ssh" and cfg.ssh_target:
                 probe_target = cfg.ssh_target
@@ -1719,20 +1766,64 @@ class FleetManager:
                 eff_colab_transport = c_mode
                 if c_mode == "ssh" and c_spec is not None:
                     probe_target = str(c_spec["ssh_target"])
-            if probe_target:
-                cached = ssh_cache.get(probe_target)
-                if blocking_ssh and refresh_ssh:
-                    ssh_master = self._ssh_master_checker(probe_target, control_dir=self._ssh_control_dir)
-                    with self._lock:
-                        self._ssh_status_cache[probe_target] = (time.monotonic(), ssh_master)
-                elif cached is not None:
-                    ssh_master = cached[1]
-                    if refresh_ssh and (now_mono - cached[0]) >= self._ssh_status_ttl_sec:
-                        self._probe_ssh_status_async(probe_target)
+                sess_name = cfg.colab_session or cfg.node_id
+                sess_state = self._read_colab_session_state(sess_name)
+                obs_gpu = self._get_observed_colab_gpu(sess_name)
+                guard_ok, guard_reason, guard_err = evaluate_colab_gpu_session_guard(
+                    sess_name,
+                    expected_cuda_arch=cfg.cuda_arch,
+                    session_state=sess_state,
+                    observed_gpu_accelerator=obs_gpu,
+                )
+                if sess_state.get("error"):
+                    colab_session_status = "error"
+                elif not sess_state.get("exists") or not sess_state.get("found"):
+                    colab_session_status = "missing"
                 else:
-                    ssh_master = "unknown"
-                    if refresh_ssh:
-                        self._probe_ssh_status_async(probe_target)
+                    raw_acc = str(sess_state.get("raw_accelerator") or "").strip()
+                    colab_accelerator = raw_acc or str(sess_state.get("accelerator_label") or "").strip() or None
+                    colab_accelerator_sm = (
+                        str(sess_state.get("accelerator_sm") or "").strip()
+                        or (lookup_colab_gpu_sm(colab_accelerator) if colab_accelerator else "")
+                        or None
+                    )
+                    colab_endpoint = str(sess_state.get("endpoint") or "").strip() or None
+                    if not guard_ok and guard_reason == "colab_session_downgraded_to_cpu":
+                        colab_session_status = "cpu_downgraded"
+                    else:
+                        colab_session_status = str(sess_state.get("status") or "active").strip() or "active"
+                if not guard_ok:
+                    colab_mismatch = True
+                    colab_warning = guard_err or None
+                    if probe_target:
+                        cached_entry = ssh_cache.get(probe_target)
+                        if cached_entry is not None and cached_entry[1] == "alive":
+                            with self._lock:
+                                self._ssh_status_cache[probe_target] = (time.monotonic(), "down")
+                            ssh_cache[probe_target] = (time.monotonic(), "down")
+                            threading.Thread(
+                                target=close_ssh_master,
+                                kwargs={"ssh_target": probe_target, "control_dir": self._ssh_control_dir},
+                                name=f"fleet-ssh-cls-{safe_job_id(probe_target)[:16]}",
+                                daemon=True,
+                            ).start()
+            if probe_target:
+                if colab_mismatch:
+                    ssh_master = "down"
+                else:
+                    cached = ssh_cache.get(probe_target)
+                    if blocking_ssh and refresh_ssh:
+                        ssh_master = self._ssh_master_checker(probe_target, control_dir=self._ssh_control_dir)
+                        with self._lock:
+                            self._ssh_status_cache[probe_target] = (time.monotonic(), ssh_master)
+                    elif cached is not None:
+                        ssh_master = cached[1]
+                        if refresh_ssh and (now_mono - cached[0]) >= self._ssh_status_ttl_sec:
+                            self._probe_ssh_status_async(probe_target)
+                    else:
+                        ssh_master = "unknown"
+                        if refresh_ssh:
+                            self._probe_ssh_status_async(probe_target)
 
             rt = runtimes.get(nid)
             if rt is not None:
@@ -1776,6 +1867,12 @@ class FleetManager:
                 "colab_session": cfg.colab_session if cfg.transport == "colab" else None,
                 "colab_transport": cfg.colab_transport if cfg.transport == "colab" else None,
                 "effective_colab_transport": eff_colab_transport,
+                "colab_accelerator": colab_accelerator if cfg.transport == "colab" else None,
+                "colab_accelerator_sm": colab_accelerator_sm if cfg.transport == "colab" else None,
+                "colab_endpoint": colab_endpoint if cfg.transport == "colab" else None,
+                "colab_session_status": colab_session_status if cfg.transport == "colab" else None,
+                "colab_mismatch": colab_mismatch if cfg.transport == "colab" else False,
+                "colab_warning": colab_warning if cfg.transport == "colab" else None,
                 "cuda_arch": cfg.cuda_arch or None,
                 "gpu_index": cfg.gpu_index,
                 "gpu_indices": cfg.configured_gpu_indices(),
@@ -1849,6 +1946,12 @@ class FleetManager:
                 "colab_session": None,
                 "colab_transport": None,
                 "effective_colab_transport": None,
+                "colab_accelerator": None,
+                "colab_accelerator_sm": None,
+                "colab_endpoint": None,
+                "colab_session_status": None,
+                "colab_mismatch": False,
+                "colab_warning": None,
                 "cuda_arch": None,
                 "gpu_index": None,
                 "gpu_indices": [],
@@ -3329,35 +3432,57 @@ class FleetManager:
         env: dict[str, str] | None = None,
         colab_session: str = "",
         stop_ref_mono: float | None = None,
-    ) -> None:
-        """Warm ControlMaster with DEVNULL stdio so piped job/sync subprocesses never become the master."""
+        expected_cuda_arch: str = "",
+    ) -> tuple[bool, str, str]:
+        """Warm ControlMaster with DEVNULL stdio so piped job/sync subprocesses never become the master.
+
+        Returns ``(ok, guard_reason, guard_error)``. For Colab GPU sessions,
+        enforces fail-closed pre-connect and post-connect guards so an expired
+        or downgraded ``accelerator=NONE`` runtime never silently stays alive.
+        """
         if cancel_event is not None and cancel_event.is_set():
-            return
+            return (False, "", "")
         if timeout_sec is not None and timeout_sec <= 0:
-            return
+            return (False, "", "")
         if colab_session and (
             _is_session_stopping(colab_session)
             or (stop_ref_mono is not None and _session_stopped_at(colab_session) >= stop_ref_mono)
         ):
-            return
+            return (False, "", "")
         warm_lock = self._get_ssh_warm_lock(ssh_target)
         cap_sec = min(float(warm_timeout_sec), float(timeout_sec)) if timeout_sec is not None else float(warm_timeout_sec)
         lock_deadline = time.monotonic() + max(0.05, cap_sec)
         if not self._acquire_lock_with_cancel(warm_lock, deadline=lock_deadline, cancel_event=cancel_event):
-            return
+            return (False, "", "")
         try:
             if colab_session and (
                 _is_session_stopping(colab_session)
                 or (stop_ref_mono is not None and _session_stopped_at(colab_session) >= stop_ref_mono)
             ):
-                return
+                return (False, "", "")
+            before_state: dict[str, Any] | None = None
+            obs_gpu = ""
+            if colab_session:
+                guard_ok, guard_reason, guard_err, before_state = self._check_colab_ssh_gpu_guard(
+                    colab_session,
+                    expected_cuda_arch=expected_cuda_arch,
+                )
+                obs_gpu = self._get_observed_colab_gpu(colab_session)
+                if not guard_ok:
+                    try:
+                        close_ssh_master(ssh_target, control_dir=self._ssh_control_dir)
+                    except Exception:
+                        pass
+                    with self._lock:
+                        self._ssh_status_cache[ssh_target] = (time.monotonic(), "down")
+                    return (False, guard_reason, guard_err)
             with self._lock:
                 cached = self._ssh_status_cache.get(ssh_target)
             if cached is not None and cached[1] == "alive" and (time.monotonic() - cached[0]) < self._ssh_status_ttl_sec:
-                return
+                return (True, "", "")
             rem_timeout = lock_deadline - time.monotonic()
             if rem_timeout <= 0:
-                return
+                return (False, "", "")
             kwargs: dict[str, Any] = {
                 "control_dir": self._ssh_control_dir,
                 "timeout_sec": min(float(warm_timeout_sec), rem_timeout),
@@ -3372,13 +3497,44 @@ class FleetManager:
                 kwargs["extra_ssh_options"] = list(extra_ssh_options)
             if env is not None:
                 kwargs["env"] = env
+            if colab_session:
+                def _pre_retry_guard() -> bool:
+                    cur_after = self._read_colab_session_state(colab_session)
+                    retry_ok, _rr, _re = evaluate_colab_post_connect_guard(
+                        colab_session,
+                        expected_cuda_arch=expected_cuda_arch,
+                        before_state=before_state,
+                        after_state=cur_after,
+                        observed_gpu_accelerator=obs_gpu,
+                    )
+                    return retry_ok
+
+                kwargs["pre_retry_check"] = _pre_retry_guard
             ok = bool(call_with_supported_kwargs(self._ssh_master_warmer, ssh_target, **kwargs))
+            if colab_session:
+                after_state = self._read_colab_session_state(colab_session)
+                post_ok, post_reason, post_err = evaluate_colab_post_connect_guard(
+                    colab_session,
+                    expected_cuda_arch=expected_cuda_arch,
+                    before_state=before_state,
+                    after_state=after_state,
+                    observed_gpu_accelerator=obs_gpu,
+                )
+                if not post_ok:
+                    try:
+                        close_ssh_master(ssh_target, control_dir=self._ssh_control_dir)
+                    except Exception:
+                        pass
+                    with self._lock:
+                        self._ssh_status_cache[ssh_target] = (time.monotonic(), "down")
+                    return (False, post_reason, post_err)
             if cancel_event is not None and cancel_event.is_set():
-                return
+                return (False, "", "")
             with self._lock:
                 self._ssh_status_cache[ssh_target] = (time.monotonic(), "alive" if ok else "down")
+            return (ok, "", "")
         except Exception:
-            pass
+            return (False, "", "")
         finally:
             warm_lock.release()
 
@@ -3605,7 +3761,7 @@ class FleetManager:
                 if rem_exec <= 0:
                     final_status = ("timeout", f"timeout after {job.timeout_sec:.1f}s", None)
                     return
-                self._ensure_ssh_master(
+                warm_ok, guard_reason, guard_err = self._ensure_ssh_master(
                     ssh_target,
                     timeout_sec=min(_COLAB_SSH_WARM_TIMEOUT_SEC, rem_exec),
                     warm_timeout_sec=_COLAB_SSH_WARM_TIMEOUT_SEC,
@@ -3615,9 +3771,22 @@ class FleetManager:
                     env=colab_env,
                     colab_session=session,
                     stop_ref_mono=job.created_mono,
+                    expected_cuda_arch=cfg.cuda_arch,
                 )
+                if guard_reason:
+                    final_status = ("failed", guard_err, 127)
+                    return
                 if job.cancel_event.is_set():
                     break
+                expects_gpu_now = bool(cfg.cuda_arch.strip() or self._get_observed_colab_gpu(session))
+                if not warm_ok and expects_gpu_now:
+                    final_status = (
+                        "failed",
+                        f"colab_ssh_warm_failed: failed to establish SSH ControlMaster for Colab GPU session "
+                        f"{session!r}; refusing to invoke ProxyCommand directly.",
+                        127,
+                    )
+                    return
 
                 sess_lock = _get_session_lock(session)
                 if not self._acquire_lock_with_cancel(
@@ -3642,6 +3811,20 @@ class FleetManager:
                         if _is_session_stopping(session) or stopped_at >= job.created_mono or job.cancel_event.is_set():
                             reason = job.cancel_reason or f"Colab session {session} is stopping or stopped"
                             final_status = ("cancelled", reason, None)
+                            return
+                        pre_ok, _pre_reason, pre_err, pre_exec_state = self._check_colab_ssh_gpu_guard(
+                            session,
+                            expected_cuda_arch=cfg.cuda_arch,
+                        )
+                        pre_exec_obs_gpu = self._get_observed_colab_gpu(session)
+                        if not pre_ok:
+                            try:
+                                close_ssh_master(ssh_target, control_dir=self._ssh_control_dir)
+                            except Exception:
+                                pass
+                            with self._lock:
+                                self._ssh_status_cache[ssh_target] = (time.monotonic(), "down")
+                            final_status = ("failed", pre_err, 127)
                             return
                         argv = [
                             *build_ssh_base_argv(
@@ -3699,6 +3882,38 @@ class FleetManager:
                     raise
                 finally:
                     _cleanup_attempt(proc, proc_entry)
+
+                # Detect silent CPU downgrade / disappearance if OpenSSH re-invoked ProxyCommand
+                # during the job subprocess itself (including when already_started triggered);
+                # reap any started remote PGID while the master is still alive, then tear down.
+                post_exec_state = self._read_colab_session_state(session)
+                post_ok, post_reason, post_err = evaluate_colab_post_connect_guard(
+                    session,
+                    expected_cuda_arch=cfg.cuda_arch,
+                    before_state=pre_exec_state,
+                    after_state=post_exec_state,
+                    observed_gpu_accelerator=pre_exec_obs_gpu,
+                )
+                if not post_ok:
+                    if ran_any_attempt and (
+                        job.remote_pgid is not None
+                        or rc == 255
+                        or bool(stream_state.get("already_started"))
+                    ):
+                        self._reap_remote_for_job(
+                            job,
+                            reason=post_reason,
+                            remote_pgid=job.remote_pgid,
+                            timeout_sec=5.0,
+                        )
+                    try:
+                        close_ssh_master(ssh_target, control_dir=self._ssh_control_dir)
+                    except Exception:
+                        pass
+                    with self._lock:
+                        self._ssh_status_cache[ssh_target] = (time.monotonic(), "down")
+                    final_status = ("failed", post_err, 127)
+                    return
 
                 if stream_state.get("already_started"):
                     saw_already_started = True
@@ -3941,6 +4156,16 @@ class FleetManager:
                     )
                     return
 
+                guard_ok, guard_reason, guard_err, pre_exec_state = self._check_colab_ssh_gpu_guard(
+                    session,
+                    expected_cuda_arch=cfg.cuda_arch,
+                )
+                pre_exec_obs_gpu = self._get_observed_colab_gpu(session)
+                if not guard_ok:
+                    termination_reason = guard_reason
+                    final_status = ("failed", guard_err, 127)
+                    return
+
                 remote_timeout_for_attempt = _compute_colab_remote_timeout(rem_exec)
                 py_code = _build_colab_exec_python(
                     job.cmd,
@@ -3989,6 +4214,15 @@ class FleetManager:
                                 f"colab_local_timeout: timeout after {job.timeout_sec:.1f}s",
                                 None,
                             )
+                            return
+                        pre_ok, pre_reason, pre_err, pre_exec_state = self._check_colab_ssh_gpu_guard(
+                            session,
+                            expected_cuda_arch=cfg.cuda_arch,
+                        )
+                        pre_exec_obs_gpu = self._get_observed_colab_gpu(session)
+                        if not pre_ok:
+                            termination_reason = pre_reason
+                            final_status = ("failed", pre_err, 127)
                             return
                         preexec = make_pdeathsig_preexec(os.getpid())
                         proc = subprocess.Popen(
@@ -4063,6 +4297,19 @@ class FleetManager:
                             reason=job.cancel_reason or "colab_local_timeout",
                             remote_pgid=cur_pgid,
                         )
+
+                post_exec_state = self._read_colab_session_state(session)
+                post_ok, post_reason, post_err = evaluate_colab_post_connect_guard(
+                    session,
+                    expected_cuda_arch=cfg.cuda_arch,
+                    before_state=pre_exec_state,
+                    after_state=post_exec_state,
+                    observed_gpu_accelerator=pre_exec_obs_gpu,
+                )
+                if not post_ok:
+                    termination_reason = post_reason
+                    final_status = ("failed", post_err, 127)
+                    return
 
                 if attempt_meta.get("remote_timeout_elapsed") is not None:
                     rc = parsed_exit if parsed_exit is not None else 124
@@ -4430,6 +4677,7 @@ class FleetManager:
         if not target:
             return
         with self._lock:
+            self._observed_colab_gpus.pop(target, None)
             job_ids = [
                 jid
                 for jid, rec in self._jobs.items()
@@ -4737,7 +4985,7 @@ class FleetManager:
                             "error": f"sync timed out after {timeout_sec:.1f}s",
                             "elapsed_ms": int((time.monotonic() - t0) * 1000),
                         }
-                    self._ensure_ssh_master(
+                    warm_ok, guard_reason, guard_err = self._ensure_ssh_master(
                         ssh_target,
                         timeout_sec=min(_COLAB_SSH_WARM_TIMEOUT_SEC, rem_warm),
                         warm_timeout_sec=_COLAB_SSH_WARM_TIMEOUT_SEC,
@@ -4748,7 +4996,27 @@ class FleetManager:
                         env=colab_env,
                         colab_session=session,
                         stop_ref_mono=t0,
+                        expected_cuda_arch=cfg.cuda_arch,
                     )
+                    if guard_reason:
+                        return {
+                            "ok": False,
+                            "method": "colab_ssh",
+                            "reason": guard_reason,
+                            "error": guard_err,
+                            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                        }
+                    if not warm_ok and (cfg.cuda_arch.strip() or self._get_observed_colab_gpu(session)) and not combined_cancel.is_set():
+                        return {
+                            "ok": False,
+                            "method": "colab_ssh",
+                            "reason": "colab_ssh_warm_failed",
+                            "error": (
+                                f"colab_ssh_warm_failed: failed to establish SSH ControlMaster for Colab GPU session "
+                                f"{session!r}; refusing to invoke ProxyCommand directly."
+                            ),
+                            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                        }
                     if (
                         combined_cancel.is_set()
                         or _is_session_stopping(session)
@@ -4768,7 +5036,26 @@ class FleetManager:
                             "error": f"sync timed out after {timeout_sec:.1f}s",
                             "elapsed_ms": int((time.monotonic() - t0) * 1000),
                         }
-                    return call_with_supported_kwargs(
+                    pre_ok, pre_reason, pre_err, pre_sync_state = self._check_colab_ssh_gpu_guard(
+                        session,
+                        expected_cuda_arch=cfg.cuda_arch,
+                    )
+                    pre_sync_obs_gpu = self._get_observed_colab_gpu(session)
+                    if not pre_ok:
+                        try:
+                            close_ssh_master(ssh_target, control_dir=self._ssh_control_dir)
+                        except Exception:
+                            pass
+                        with self._lock:
+                            self._ssh_status_cache[ssh_target] = (time.monotonic(), "down")
+                        return {
+                            "ok": False,
+                            "method": "colab_ssh",
+                            "reason": pre_reason,
+                            "error": pre_err,
+                            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                        }
+                    sync_result = call_with_supported_kwargs(
                         self._ssh_syncer,
                         ssh_target,
                         str(wt),
@@ -4782,6 +5069,29 @@ class FleetManager:
                         extra_ssh_options=extra_opts,
                         env=colab_env,
                     )
+                    post_sync_state = self._read_colab_session_state(session)
+                    post_ok, post_reason, post_err = evaluate_colab_post_connect_guard(
+                        session,
+                        expected_cuda_arch=cfg.cuda_arch,
+                        before_state=pre_sync_state,
+                        after_state=post_sync_state,
+                        observed_gpu_accelerator=pre_sync_obs_gpu,
+                    )
+                    if not post_ok:
+                        try:
+                            close_ssh_master(ssh_target, control_dir=self._ssh_control_dir)
+                        except Exception:
+                            pass
+                        with self._lock:
+                            self._ssh_status_cache[ssh_target] = (time.monotonic(), "down")
+                        return {
+                            "ok": False,
+                            "method": "colab_ssh",
+                            "reason": post_reason,
+                            "error": post_err,
+                            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                        }
+                    return sync_result
                 finally:
                     with self._lock:
                         ev_set = self._colab_sync_cancels.get(session)
@@ -4920,6 +5230,14 @@ class FleetManager:
                         or _session_stopped_at(session) >= sync_started_mono
                     ):
                         return False, -1, "", f"Colab session {session} is stopping, stopped, or cancelled"
+                    guard_ok, guard_reason, guard_err, pre_snip_state = self._check_colab_ssh_gpu_guard(
+                        session,
+                        expected_cuda_arch=cfg.cuda_arch,
+                    )
+                    pre_snip_obs_gpu = self._get_observed_colab_gpu(session)
+                    if not guard_ok:
+                        snip_guard["reason"] = guard_reason
+                        return False, 127, "", guard_err
                     timeout_arg = str(max(1, min(60, int(math.ceil(snippet_timeout)))))
                     proc = subprocess.Popen(
                         [colab_bin, "exec", "-s", session, "--timeout", timeout_arg],
@@ -4948,6 +5266,17 @@ class FleetManager:
                     )
                     out = out_b.decode("utf-8", errors="replace")
                     err = err_b.decode("utf-8", errors="replace")
+                    post_snip_state = self._read_colab_session_state(session)
+                    post_ok, post_reason, post_err = evaluate_colab_post_connect_guard(
+                        session,
+                        expected_cuda_arch=cfg.cuda_arch,
+                        before_state=pre_snip_state,
+                        after_state=post_snip_state,
+                        observed_gpu_accelerator=pre_snip_obs_gpu,
+                    )
+                    if not post_ok:
+                        snip_guard["reason"] = post_reason
+                        return False, 127, out, post_err
                     if not completed:
                         msg = (
                             "colab sync cancelled after deadline"
@@ -4971,6 +5300,7 @@ class FleetManager:
                             except OSError:
                                 pass
 
+            snip_guard: dict[str, str] = {"reason": ""}
             for idx, chunk in enumerate(chunks):
                 if cancel_event is not None and cancel_event.is_set():
                     return {
@@ -4986,12 +5316,15 @@ class FleetManager:
                 )
                 ran, rc, out, err = _run_colab_snippet(py)
                 if not ran or rc != 0 or f"CHUNK_OK={idx}" not in out:
-                    return {
+                    res: dict[str, Any] = {
                         "ok": False,
                         "method": "colab_tar",
                         "error": ((err or out) or f"chunk {idx} failed").strip()[:400],
                         "elapsed_ms": int((time.monotonic() - t0) * 1000),
                     }
+                    if snip_guard["reason"]:
+                        res["reason"] = snip_guard["reason"]
+                    return res
 
             extract_py = (
                 "import base64, hashlib, io, os, tarfile\n"
@@ -5007,7 +5340,7 @@ class FleetManager:
             )
             ran, rc, out, err = _run_colab_snippet(extract_py)
             ok = ran and rc == 0 and "SYNC_OK" in out
-            return {
+            extract_res: dict[str, Any] = {
                 "ok": ok,
                 "method": "colab_tar",
                 "dest": remote_dest,
@@ -5016,6 +5349,9 @@ class FleetManager:
                 "error": "" if ok else ((err or out) or "extract failed").strip()[:400],
                 "elapsed_ms": int((time.monotonic() - t0) * 1000),
             }
+            if not ok and snip_guard["reason"]:
+                extract_res["reason"] = snip_guard["reason"]
+            return extract_res
         finally:
             if kernel_acquired:
                 kernel_lock.release()

@@ -2187,6 +2187,9 @@ function renderKeepaliveSessionPill(kaSess: any): string {
   if (kaSess.last_status === 'skipped_recent') {
     return `<span class="pill ${kaSess.ping_count > 0 ? 'pill-ok' : 'pill-info'}">近期活跃</span>`;
   }
+  if (kaSess.last_status === 'expired') {
+    return `<span class="pill pill-err" title="${esc(kaSess.last_error || '')}">已过期 (404)</span>`;
+  }
   if (kaSess.last_status === 'error') {
     return `<span class="pill pill-err" title="${esc(kaSess.last_error || '')}">保活 error</span>`;
   }
@@ -2958,11 +2961,19 @@ function renderColabTab(): string {
             const kaSess = kaSessions[s.name];
             const kaPill = renderKeepaliveSessionPill(kaSess);
             const occupied = isColabSessionOccupied(s);
-            const cardTone = occupied
-              ? 'card-warn card-leased'
-              : kaSess?.last_status === 'error'
+            const matchingColabFleetNodes = getFleetNodesList(snap).filter(
+              (n: any) =>
+                String(n?.transport || '') === 'colab' &&
+                String(n?.colab_session || n?.id || '') === String(s.name || ''),
+            );
+            const mismatchNode = matchingColabFleetNodes.find((n: any) => Boolean(n?.colab_mismatch));
+            const isExpired = kaSess?.last_status === 'expired';
+            const cardTone =
+              mismatchNode || isExpired || kaSess?.last_status === 'error'
                 ? 'card-err'
-                : 'card-ok';
+                : occupied
+                  ? 'card-warn card-leased'
+                  : 'card-ok';
             const kaMetaParts: string[] = [];
             if (kaSess?.last_ping_iso) {
               kaMetaParts.push(`上次保活 ${relTime(kaSess.last_ping_iso)}`);
@@ -2970,14 +2981,16 @@ function renderColabTab(): string {
             if (kaSess?.ping_count > 0) {
               kaMetaParts.push(`已保活 ${kaSess.ping_count} 次`);
             }
-            const colabFleetJobs = getFleetNodesList(snap)
-              .filter(
-                (n: any) =>
-                  String(n?.transport || '') === 'colab' &&
-                  String(n?.colab_session || n?.id || '') === String(s.name || ''),
-              )
-              .flatMap((n: any) => getFleetActiveJobs(n));
+            const colabFleetJobs = matchingColabFleetNodes.flatMap((n: any) => getFleetActiveJobs(n));
             const colabFleetBadgesHtml = renderFleetJobBadges(colabFleetJobs);
+            const rawAccel = String(s?.raw_accelerator || '').trim();
+            const baseAccelLabel =
+              s.accelerator && rawAccel.toUpperCase() === 'NONE'
+                ? `${s.accelerator} (NONE)`
+                : formatColabGpuLabel(s.accelerator, gpuSmMap, s.accelerator_sm);
+            const accelLabelText = isExpired ? `${baseAccelLabel} (已过期)` : baseAccelLabel;
+            const accelPillClass =
+              mismatchNode || isExpired || rawAccel.toUpperCase() === 'NONE' ? 'pill-err' : 'pill-info';
             return `
               <div class="card ${cardTone}">
                 <div class="card-top">
@@ -2985,7 +2998,8 @@ function renderColabTab(): string {
                     <div class="card-title">${esc(s.name)}</div>
                     <div class="card-meta">
                       ${renderColabStatusPill(s)}
-                      ${s.accelerator ? `<span class="pill pill-info">${esc(formatColabGpuLabel(s.accelerator, gpuSmMap, s.accelerator_sm))}</span>` : ''}
+                      ${s.accelerator ? `<span class="pill ${accelPillClass}">${esc(accelLabelText)}</span>` : ''}
+                      ${mismatchNode ? '<span class="pill pill-err">GPU 不匹配 / CPU 降级</span>' : ''}
                       ${s.machine_shape === 'HIGH_MEM' ? '<span class="pill pill-muted">大内存</span>' : ''}
                       ${kaPill}
                       ${colabFleetBadgesHtml}
@@ -2993,13 +3007,18 @@ function renderColabTab(): string {
                     </div>
                     ${renderColabUsageDetailHtml(s)}
                     ${
+                      mismatchNode?.colab_warning
+                        ? `<div class="card-meta" style="color:var(--err-fg)">${esc(mismatchNode.colab_warning)}</div>`
+                        : ''
+                    }
+                    ${
                       kaMetaParts.length > 0
                         ? `<div class="card-meta"><span>${esc(kaMetaParts.join(' · '))}</span></div>`
                         : ''
                     }
                     ${
-                      kaSess?.last_status === 'error' && kaSess?.last_error
-                        ? `<div class="card-meta" style="color:var(--err-fg)">保活错误：${esc(kaSess.last_error)}</div>`
+                      (kaSess?.last_status === 'error' || isExpired) && kaSess?.last_error
+                        ? `<div class="card-meta" style="color:var(--err-fg)">${isExpired ? '实例过期：' : '保活错误：'}${esc(kaSess.last_error)}</div>`
                         : ''
                     }
                     ${s.endpoint ? `<div class="card-meta"><code>${esc(s.endpoint)}</code></div>` : ''}
