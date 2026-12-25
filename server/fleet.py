@@ -41,6 +41,7 @@ from server.fleet_ssh import (
     SyncProcTracker,
     TrackedProc,
     _ALREADY_STARTED_MARKER,
+    _PGID_MARKER_PREFIX,
     build_colab_ssh_options,
     build_colab_ssh_target,
     build_remote_pgid_launcher,
@@ -540,8 +541,52 @@ def _build_colab_exec_python(
         grace_val = float(kill_grace_sec)
 
     guard_block = ""
+    pgid_file_setup_block = "    _rp_pgid_name = None\n    _rp_pgid_dfd = -1\n    _rp_pgid_owned = False\n"
     if job_id:
         safe_id = safe_job_id(job_id)
+        pgid_file_setup_block = (
+            "    _rp_pgid_name = None\n"
+            "    _rp_pgid_dfd = -1\n"
+            "    _rp_pgid_owned = False\n"
+            "    try:\n"
+            "        _rp_uid = os.getuid()\n"
+            "        _rp_dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)\n"
+            "        _rp_dfd = os.open(os.path.expanduser('~'), _rp_dir_flags)\n"
+            "        _rp_dir_ok = True\n"
+            "        for _rp_part in ('.cache', 'review-pane', 'jobs'):\n"
+            "            try:\n"
+            "                os.mkdir(_rp_part, 0o700, dir_fd=_rp_dfd)\n"
+            "            except FileExistsError:\n"
+            "                pass\n"
+            "            try:\n"
+            "                _rp_ndfd = os.open(_rp_part, _rp_dir_flags, dir_fd=_rp_dfd)\n"
+            "            except OSError:\n"
+            "                os.close(_rp_dfd)\n"
+            "                _rp_dfd = -1\n"
+            "                _rp_dir_ok = False\n"
+            "                break\n"
+            "            os.close(_rp_dfd)\n"
+            "            _rp_dfd = _rp_ndfd\n"
+            "            _rp_dst = os.fstat(_rp_dfd)\n"
+            "            if not stat.S_ISDIR(_rp_dst.st_mode) or _rp_dst.st_uid != _rp_uid:\n"
+            "                os.close(_rp_dfd)\n"
+            "                _rp_dfd = -1\n"
+            "                _rp_dir_ok = False\n"
+            "                break\n"
+            "            if _rp_part == 'jobs' and (_rp_dst.st_mode & 0o077) != 0:\n"
+            "                os.fchmod(_rp_dfd, 0o700)\n"
+            "        if _rp_dir_ok and _rp_dfd >= 0:\n"
+            "            _rp_pgid_dfd = _rp_dfd\n"
+            f"            _rp_pgid_name = {safe_id + '.pgid'!r}\n"
+            "    except OSError:\n"
+            "        if _rp_pgid_dfd >= 0:\n"
+            "            try:\n"
+            "                os.close(_rp_pgid_dfd)\n"
+            "            except OSError:\n"
+            "                pass\n"
+            "        _rp_pgid_dfd = -1\n"
+            "        _rp_pgid_name = None\n"
+        )
         guard_block = (
             "    _rp_guard_dir = os.path.join(os.path.expanduser('~'), '.cache', 'review-pane', 'exec-guards')\n"
             "    os.makedirs(os.path.dirname(_rp_guard_dir), exist_ok=True)\n"
@@ -591,6 +636,7 @@ def _build_colab_exec_python(
         "def _rp_main():\n"
         "    import codecs, json, os, selectors, signal, stat, subprocess, sys, time\n"
         + guard_block
+        + pgid_file_setup_block
         + f"    _cfg = json.loads({payload!r})\n"
         f"    _remote_timeout = {remote_timeout_val!r}\n"
         f"    _kill_grace = {grace_val!r}\n"
@@ -701,6 +747,30 @@ def _build_colab_exec_python(
         "                stderr=subprocess.STDOUT,\n"
         "                start_new_session=True,\n"
         "            )\n"
+        "            if _rp_pgid_name and _rp_pgid_dfd >= 0:\n"
+        "                try:\n"
+        "                    _rp_pflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0)\n"
+        "                    try:\n"
+        "                        _pfd = os.open(_rp_pgid_name, _rp_pflags, 0o600, dir_fd=_rp_pgid_dfd)\n"
+        "                    except FileExistsError:\n"
+        "                        _rp_fst = os.stat(_rp_pgid_name, dir_fd=_rp_pgid_dfd, follow_symlinks=False)\n"
+        "                        if stat.S_ISLNK(_rp_fst.st_mode) or not stat.S_ISREG(_rp_fst.st_mode) or _rp_fst.st_uid != os.getuid():\n"
+        "                            _pfd = -1\n"
+        "                        else:\n"
+        "                            _pfd = os.open(_rp_pgid_name, os.O_TRUNC | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=_rp_pgid_dfd)\n"
+        "                            _rp_ofd = os.fstat(_pfd)\n"
+        "                            if not stat.S_ISREG(_rp_ofd.st_mode) or _rp_ofd.st_uid != os.getuid():\n"
+        "                                os.close(_pfd)\n"
+        "                                _pfd = -1\n"
+        "                    if _pfd >= 0:\n"
+        "                        try:\n"
+        "                            os.write(_pfd, f'{_p.pid}\\n'.encode('ascii'))\n"
+        "                            _rp_pgid_owned = True\n"
+        "                        finally:\n"
+        "                            os.close(_pfd)\n"
+        "                except OSError:\n"
+        "                    pass\n"
+        f"            print('{_PGID_MARKER_PREFIX}' + str(_p.pid), flush=True)\n"
         "        except Exception as _exc:\n"
         "            sys.stderr.write(f'fleet colab exec error: {_exc}\\n')\n"
         "            sys.stderr.flush()\n"
@@ -809,6 +879,18 @@ def _build_colab_exec_python(
         "                signal.signal(signal.SIGTERM, _prev_sigterm)\n"
         "            except (ValueError, OSError):\n"
         "                pass\n"
+        "        if _rp_pgid_dfd >= 0:\n"
+        "            if _rp_pgid_name and _rp_pgid_owned:\n"
+        "                try:\n"
+        "                    _rp_ust = os.stat(_rp_pgid_name, dir_fd=_rp_pgid_dfd, follow_symlinks=False)\n"
+        "                    if not stat.S_ISLNK(_rp_ust.st_mode) and stat.S_ISREG(_rp_ust.st_mode) and _rp_ust.st_uid == os.getuid():\n"
+        "                        os.unlink(_rp_pgid_name, dir_fd=_rp_pgid_dfd)\n"
+        "                except OSError:\n"
+        "                    pass\n"
+        "            try:\n"
+        "                os.close(_rp_pgid_dfd)\n"
+        "            except OSError:\n"
+        "                pass\n"
         "    if not _last_nl:\n"
         "        sys.stdout.write('\\n')\n"
         "        sys.stdout.flush()\n"
@@ -896,6 +978,11 @@ class _FleetJobRecord:
     proc_entry: TrackedProc | None = None
     cancel_reason: str = ""
     reaped: bool = False
+    remote_reaped: bool = False
+    remote_reap_attempted: bool = False
+    remote_reap_attempted_pgid: int | None = None
+    remote_reap_got_no_pgid: bool = False
+    remote_reap_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     queue_timeout_sec: float | None = None
     waiting_for_lock: bool = False
     lock_wait_started_at: float | None = None
@@ -1495,11 +1582,23 @@ class FleetManager:
             elif node_cfg is not None and node_cfg.transport == "colab":
                 c_mode, c_spec = self._resolve_colab_ssh_spec(node_cfg)
                 if c_mode == "ssh" and c_spec is not None:
+                    reap_target = str(c_spec["ssh_target"])
+                    reap_extra = list(c_spec["extra_ssh_options"])
+                elif colab_sess:
+                    try:
+                        reap_target = build_colab_ssh_target(colab_sess)
+                    except ValueError:
+                        reap_target = ""
+                    reap_extra = []
+                else:
+                    reap_target = ""
+                    reap_extra = []
+                if reap_target:
                     def _reap_colab_bg(
-                        target: str = c_spec["ssh_target"],
+                        target: str = reap_target,
                         job_id: str = jid,
                         pgid: int | None = remote_pgid,
-                        extra_opts: list[str] = list(c_spec["extra_ssh_options"]),
+                        extra_opts: list[str] = reap_extra,
                     ) -> None:
                         try:
                             # Guarded reap: only reuse an already-alive ControlMaster socket
@@ -2753,6 +2852,12 @@ class FleetManager:
                 if attempt_meta is not None:
                     attempt_meta["already_started"] = True
                 return
+            pgid = parse_pgid_marker(text_line)
+            if pgid is not None:
+                with job.updated_cond:
+                    job.remote_pgid = pgid
+                self._persist_job(job)
+                return
             if stripped.startswith(_COLAB_REMOTE_TIMEOUT_MARKER):
                 raw_el = stripped[len(_COLAB_REMOTE_TIMEOUT_MARKER):].strip()
                 if attempt_meta is not None:
@@ -3337,6 +3442,19 @@ class FleetManager:
             )
 
         if job.cancel_event.is_set():
+            if not job.remote_reaped:
+                with job.updated_cond:
+                    cur_pgid = job.remote_pgid
+                    attempted = job.remote_reap_attempted
+                    attempted_pgid = job.remote_reap_attempted_pgid
+                    got_no_pgid = job.remote_reap_got_no_pgid
+                if (not attempted) or got_no_pgid or (cur_pgid is not None and attempted_pgid != cur_pgid):
+                    self._reap_remote_for_job(
+                        job,
+                        reason=job.cancel_reason or "cancelled",
+                        remote_pgid=cur_pgid,
+                        ssh_target_override=cfg.ssh_target,
+                    )
             reason = job.cancel_reason or "cancelled"
             status = "timeout" if reason.startswith("timeout") else "cancelled"
             self._set_job_status(job, status, error=reason, exit_code=rc, finished=True)
@@ -3559,22 +3677,12 @@ class FleetManager:
                 except Exception:
                     # Best-effort guarded remote reap if local streaming raised after spawn
                     if job.remote_pgid is not None or proc is not None:
-                        try:
-                            call_with_supported_kwargs(
-                                self._remote_reaper,
-                                ssh_target,
-                                job.id,
-                                remote_pgid=job.remote_pgid,
-                                control_dir=self._ssh_control_dir,
-                                grace_sec=self._reap_grace_sec,
-                                timeout_sec=5.0,
-                                connect_timeout_sec=DEFAULT_COLAB_CONNECT_TIMEOUT_SEC,
-                                extra_ssh_options=extra_opts,
-                                env=colab_env,
-                                allow_cold_proxy=False,
-                            )
-                        except Exception:
-                            pass
+                        self._reap_remote_for_job(
+                            job,
+                            reason="streaming error",
+                            remote_pgid=job.remote_pgid,
+                            timeout_sec=5.0,
+                        )
                     raise
                 finally:
                     _cleanup_attempt(proc, proc_entry)
@@ -3603,22 +3711,26 @@ class FleetManager:
             # atomic .started guard triggered on retry), best-effort guarded reap so
             # the orphaned remote process does not run indefinitely.
             if ran_any_attempt and (saw_already_started or rc == 255) and not job.cancel_event.is_set():
-                try:
-                    call_with_supported_kwargs(
-                        self._remote_reaper,
-                        ssh_target,
-                        job.id,
-                        remote_pgid=job.remote_pgid,
-                        control_dir=self._ssh_control_dir,
-                        grace_sec=self._reap_grace_sec,
-                        timeout_sec=5.0,
-                        connect_timeout_sec=DEFAULT_COLAB_CONNECT_TIMEOUT_SEC,
-                        extra_ssh_options=extra_opts,
-                        env=colab_env,
-                        allow_cold_proxy=False,
+                self._reap_remote_for_job(
+                    job,
+                    reason="ssh disconnect after remote start",
+                    remote_pgid=job.remote_pgid,
+                    timeout_sec=5.0,
+                )
+            elif ran_any_attempt and job.cancel_event.is_set() and not job.remote_reaped:
+                # Close the race where cancel_job ran before job.proc was assigned or
+                # returned NO_PGID before the remote .pgid file / __RP_PGID__ marker appeared.
+                with job.updated_cond:
+                    cur_pgid = job.remote_pgid
+                    attempted = job.remote_reap_attempted
+                    attempted_pgid = job.remote_reap_attempted_pgid
+                    got_no_pgid = job.remote_reap_got_no_pgid
+                if (not attempted) or got_no_pgid or (cur_pgid is not None and attempted_pgid != cur_pgid):
+                    self._reap_remote_for_job(
+                        job,
+                        reason=job.cancel_reason or "cancelled",
+                        remote_pgid=cur_pgid,
                     )
-                except Exception:
-                    pass
 
             if ran_any_attempt and not job.cancel_event.is_set():
                 if rc == 255 and job.remote_pgid is None and not saw_already_started:
@@ -3653,6 +3765,9 @@ class FleetManager:
 
     def _exec_colab(self, cfg: FleetNodeConfig, job: _FleetJobRecord) -> None:
         session = cfg.colab_session or cfg.node_id
+        with job.updated_cond:
+            job.effective_transport = "colab_exec"
+            job.colab_session = session
         colab_bin = self._colab_bin_resolver()
         if not colab_bin:
             with job.updated_cond:
@@ -3918,6 +4033,24 @@ class FleetManager:
                 finally:
                     _cleanup_attempt(proc, proc_entry)
 
+                if (
+                    (attempt_meta.get("local_timed_out") or job.cancel_event.is_set())
+                    and attempt_meta.get("remote_timeout_elapsed") is None
+                    and (job.remote_pgid is not None or attempt_meta.get("saw_start") or job.remote_reap_got_no_pgid)
+                    and not job.remote_reaped
+                ):
+                    with job.updated_cond:
+                        cur_pgid = job.remote_pgid
+                        attempted = job.remote_reap_attempted
+                        attempted_pgid = job.remote_reap_attempted_pgid
+                        got_no_pgid = job.remote_reap_got_no_pgid
+                    if (not attempted) or got_no_pgid or (cur_pgid is not None and attempted_pgid != cur_pgid):
+                        self._reap_remote_for_job(
+                            job,
+                            reason=job.cancel_reason or "colab_local_timeout",
+                            remote_pgid=cur_pgid,
+                        )
+
                 if attempt_meta.get("remote_timeout_elapsed") is not None:
                     rc = parsed_exit if parsed_exit is not None else 124
                     r_elapsed = float(attempt_meta["remote_timeout_elapsed"])
@@ -4073,6 +4206,114 @@ class FleetManager:
                     )
                 self._set_job_status(job, st, error=err_msg, exit_code=exit_c, finished=True)
 
+    def _reap_remote_for_job(
+        self,
+        rec: _FleetJobRecord,
+        *,
+        reason: str = "",
+        remote_pgid: int | None = None,
+        ssh_target_override: str = "",
+        timeout_sec: float | None = None,
+        log_failure: bool = True,
+    ) -> dict[str, Any] | None:
+        """Send SIGTERM -> grace -> SIGKILL to the job's remote PGID over a control command.
+
+        For ``colab_ssh`` and ``colab_exec`` transports, always sets
+        ``allow_cold_proxy=False`` so timeout/cancel/stop can never auto-create a
+        stopped Colab runtime via ``colab ssh --proxy-mode --force``.
+
+        Note: On exec-only Colab sessions with no OpenSSH ``ControlMaster`` socket,
+        Jupyter's single kernel cannot be preempted by a second ``colab exec`` call;
+        reap logs the skip explicitly and the remote self-timeout watchdog baked into
+        ``_build_colab_exec_python`` bounds orphan child lifetime.
+        """
+        with rec.updated_cond:
+            eff_transport = rec.effective_transport
+            colab_session = rec.colab_session
+            pgid = remote_pgid if remote_pgid is not None else rec.remote_pgid
+            ssh_target = ssh_target_override or rec.ssh_target
+            extra_opts = list(rec.ssh_extra_options)
+            ssh_env = rec.ssh_env
+
+        if ssh_target_override:
+            mode = "ssh"
+            target = ssh_target_override
+        elif eff_transport == "ssh" and ssh_target:
+            mode = "ssh"
+            target = ssh_target
+        elif eff_transport == "colab_ssh" and ssh_target:
+            mode = "colab_ssh"
+            target = ssh_target
+        elif eff_transport in ("colab_exec", "colab") and colab_session:
+            try:
+                target = build_colab_ssh_target(colab_session)
+            except ValueError:
+                return None
+            mode = "colab_exec"
+        else:
+            return None
+
+        is_stopping = _is_session_stopping(colab_session) or (
+            bool(colab_session) and f"colab session {colab_session} stopping" in reason
+        )
+        eff_timeout = float(timeout_sec) if timeout_sec is not None else (5.0 if is_stopping else 15.0)
+
+        with rec.remote_reap_lock:
+            with rec.updated_cond:
+                if rec.remote_reaped:
+                    return {"ok": True, "reaped": True, "skipped": True}
+                rec.remote_reap_attempted = True
+                rec.remote_reap_attempted_pgid = pgid
+            try:
+                if mode == "ssh":
+                    res = self._remote_reaper(
+                        target,
+                        rec.id,
+                        remote_pgid=pgid,
+                        control_dir=self._ssh_control_dir,
+                        grace_sec=self._reap_grace_sec,
+                    )
+                else:
+                    res = call_with_supported_kwargs(
+                        self._remote_reaper,
+                        target,
+                        rec.id,
+                        remote_pgid=pgid,
+                        control_dir=self._ssh_control_dir,
+                        grace_sec=self._reap_grace_sec,
+                        timeout_sec=eff_timeout,
+                        connect_timeout_sec=DEFAULT_COLAB_CONNECT_TIMEOUT_SEC,
+                        extra_ssh_options=extra_opts,
+                        env=ssh_env,
+                        allow_cold_proxy=False,
+                    )
+            except Exception as exc:
+                res = {"ok": False, "returncode": -1, "output": "", "error": str(exc), "reaped": False}
+
+            ok = bool(res.get("ok"))
+            out_txt = str(res.get("output") or "")
+            is_no_pgid = ok and pgid is None and "NO_PGID" in out_txt
+            with rec.updated_cond:
+                rec.remote_reap_got_no_pgid = is_no_pgid
+                if ok and not is_no_pgid:
+                    rec.remote_reaped = True
+            if log_failure and not ok:
+                err_txt = str(res.get("error") or out_txt or "unknown error").strip()
+                rc_val = res.get("returncode")
+                suffix = (
+                    " (remote self-timeout watchdog bounds exec-only child lifetime)"
+                    if mode == "colab_exec" and "ssh master not alive" in err_txt
+                    else ""
+                )
+                self._append_log(
+                    rec,
+                    (
+                        f"[fleet] remote PGID reap failed "
+                        f"(transport={mode} target={target} pgid={pgid} rc={rc_val} err={err_txt}){suffix}\n"
+                    ).encode("utf-8"),
+                )
+            return res
+
     def cancel_job(self, job_id: str, *, reason: str = "cancelled by client") -> dict[str, Any]:
         with self._lock:
             rec = self._jobs.get(job_id)
@@ -4086,6 +4327,7 @@ class FleetManager:
                 "job_id": job_id,
                 "status": stored.get("status"),
                 "reaped": True,
+                "remote_reaped": False,
             }
 
         with rec.updated_cond:
@@ -4095,6 +4337,7 @@ class FleetManager:
                     "job_id": job_id,
                     "status": rec.status,
                     "reaped": True,
+                    "remote_reaped": bool(rec.remote_reaped),
                 }
             if not rec.cancel_reason:
                 rec.cancel_reason = reason
@@ -4115,43 +4358,25 @@ class FleetManager:
             )
         )
         if eff_ssh_target:
-            try:
-                res = self._remote_reaper(
-                    eff_ssh_target,
-                    job_id,
-                    remote_pgid=remote_pgid,
-                    control_dir=self._ssh_control_dir,
-                    grace_sec=self._reap_grace_sec,
-                )
-                reaped_remote = bool(res.get("ok"))
-            except Exception:
-                pass
-        elif rec.effective_transport == "colab_ssh" and rec.ssh_target:
+            self._reap_remote_for_job(
+                rec,
+                reason=reason,
+                remote_pgid=remote_pgid,
+                ssh_target_override=eff_ssh_target,
+            )
+            with rec.updated_cond:
+                reaped_remote = bool(rec.remote_reaped)
+        elif rec.effective_transport in ("colab_ssh", "colab_exec", "colab") and (
+            proc is not None or proc_entry is not None or remote_pgid is not None
+        ):
             # Skip reaping when nothing was spawned locally or remotely (e.g. cancelled in queue/lock wait).
-            if proc is not None or proc_entry is not None or remote_pgid is not None:
-                try:
-                    is_stopping = _is_session_stopping(rec.colab_session) or (
-                        rec.colab_session and f"colab session {rec.colab_session} stopping" in reason
-                    )
-                    # Always disable cold proxy creation during cancel/stop on Colab SSH:
-                    # reuse an alive ControlMaster when present, and never auto-create a
-                    # stopped Colab runtime via `colab ssh --proxy-mode --force`.
-                    res = call_with_supported_kwargs(
-                        self._remote_reaper,
-                        rec.ssh_target,
-                        job_id,
-                        remote_pgid=remote_pgid,
-                        control_dir=self._ssh_control_dir,
-                        grace_sec=self._reap_grace_sec,
-                        timeout_sec=5.0 if is_stopping else 15.0,
-                        connect_timeout_sec=DEFAULT_COLAB_CONNECT_TIMEOUT_SEC,
-                        extra_ssh_options=list(rec.ssh_extra_options),
-                        env=rec.ssh_env,
-                        allow_cold_proxy=False,
-                    )
-                    reaped_remote = bool(res.get("ok"))
-                except Exception:
-                    pass
+            self._reap_remote_for_job(
+                rec,
+                reason=reason,
+                remote_pgid=remote_pgid,
+            )
+            with rec.updated_cond:
+                reaped_remote = bool(rec.remote_reaped)
 
         reaped_local = False
         if proc_entry is not None:
@@ -4183,6 +4408,7 @@ class FleetManager:
             "job_id": job_id,
             "status": rec.status,
             "reaped": bool(reaped_local or reaped_remote or rec.reaped or rec.status in TERMINAL_STATUSES),
+            "remote_reaped": bool(reaped_remote or rec.remote_reaped),
         }
 
     def cancel_jobs_for_colab_session(self, session_name: str) -> None:
@@ -4218,13 +4444,31 @@ class FleetManager:
 
     def _watchdog_loop(self) -> None:
         while not self._stop_event.wait(timeout=self._watchdog_interval_sec):
-            self.run_watchdog_tick()
+            self.run_watchdog_tick(async_cancel=True)
 
-    def run_watchdog_tick(self) -> list[str]:
+    def run_watchdog_tick(self, *, async_cancel: bool = False) -> list[str]:
         """Inspect active jobs for dead owner_pid or timeout; returns cancelled job IDs."""
         now = time.time()
         with self._lock:
             active = [rec for rec in self._jobs.values() if rec.status in ACTIVE_STATUSES]
+
+        def _dispatch_cancel(target_rec: _FleetJobRecord, reason: str) -> None:
+            if not async_cancel:
+                self.cancel_job(target_rec.id, reason=reason)
+                return
+            with target_rec.updated_cond:
+                if target_rec.status in TERMINAL_STATUSES:
+                    return
+                if not target_rec.cancel_reason:
+                    target_rec.cancel_reason = reason
+                target_rec.cancel_event.set()
+                target_rec.updated_cond.notify_all()
+            threading.Thread(
+                target=self.cancel_job,
+                kwargs={"job_id": target_rec.id, "reason": reason},
+                name=f"fleet-cancel-{safe_job_id(target_rec.id)[:16]}",
+                daemon=True,
+            ).start()
 
         cancelled: list[str] = []
         for rec in active:
@@ -4232,7 +4476,7 @@ class FleetManager:
                 continue
             if rec.owner_pid is not None and not _pid_is_alive_non_zombie(rec.owner_pid):
                 cancelled.append(rec.id)
-                self.cancel_job(rec.id, reason=f"owner_pid {rec.owner_pid} exited")
+                _dispatch_cancel(rec, f"owner_pid {rec.owner_pid} exited")
                 continue
             with rec.updated_cond:
                 status = rec.status
@@ -4253,15 +4497,15 @@ class FleetManager:
                     lock_ref = lock_wait_started_at if lock_wait_started_at is not None else started_at
                     if (now - lock_ref) >= q_timeout:
                         cancelled.append(rec.id)
-                        self.cancel_job(rec.id, reason=f"timeout waiting for lock after {q_timeout:.1f}s")
+                        _dispatch_cancel(rec, f"timeout waiting for lock after {q_timeout:.1f}s")
                 else:
                     run_ref = exec_started_at if exec_started_at is not None else started_at
                     if (now - run_ref) >= timeout_sec:
                         cancelled.append(rec.id)
-                        self.cancel_job(rec.id, reason=f"timeout after {timeout_sec:.1f}s")
+                        _dispatch_cancel(rec, f"timeout after {timeout_sec:.1f}s")
             elif status == "queued" and (now - created_at) >= timeout_sec:
                 cancelled.append(rec.id)
-                self.cancel_job(rec.id, reason=f"timeout waiting in queue after {rec.timeout_sec:.1f}s")
+                _dispatch_cancel(rec, f"timeout waiting in queue after {rec.timeout_sec:.1f}s")
         return cancelled
 
     @staticmethod
