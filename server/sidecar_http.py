@@ -724,6 +724,8 @@ def create_sidecar_server(
                         "invalid_wait_sec",
                     ):
                         status_code = 400
+                    elif result.get("reason") == "unheld_gpu_denied":
+                        status_code = 403
                     elif result.get("reason") == "unavailable":
                         status_code = 503
                     else:

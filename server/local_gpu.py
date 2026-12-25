@@ -126,6 +126,12 @@ class _NvmlPciInfo(ctypes.Structure):
 VALID_NUMA_POLICIES: tuple[str, ...] = ("one-per-numa", "spread", "any")
 VALID_WORKLOAD_CLASSES: tuple[str, ...] = ("default", "benchmark", "verify")
 MAX_HTTP_ACQUIRE_WAIT_SEC = 25.0
+ENV_ALLOW_UNHELD_GPU_WHEN_HELD = "REVIEW_PANE_ALLOW_UNHELD_GPU_WHEN_HELD"
+
+
+def _allow_unheld_gpu_when_held() -> bool:
+    """Operator-only escape hatch allowing unheld idle GPU leases while GPUs are held."""
+    return os.environ.get(ENV_ALLOW_UNHELD_GPU_WHEN_HELD, "").strip() == "1"
 
 PCI_SYSFS_ROOT = Path("/sys/bus/pci/devices")
 _NUMA_NODE_CACHE: dict[str, int | None] = {}
@@ -2401,6 +2407,167 @@ class LocalGPUManager:
         )
         return held + len(self._leases) + len(self._pending_reholds)
 
+    def _strict_held_gpu_indices_locked(self) -> list[int]:
+        """Return sorted GPU indices with active holders, was_held leases, or pending reholds."""
+        indices: set[int] = set()
+        for k, entry in self._holders.items():
+            pid = entry.get("pid")
+            if isinstance(pid, int) and pid > 0:
+                idx = _safe_int(entry.get("gpu_index"), _safe_int(k, -1))
+                if idx >= 0:
+                    indices.add(idx)
+        for lease in self._leases.values():
+            if bool(lease.get("was_held")):
+                idx = _safe_int(lease.get("gpu_index"), -1)
+                if idx >= 0:
+                    indices.add(idx)
+        for k, entry in self._pending_reholds.items():
+            idx = _safe_int(entry.get("gpu_index"), _safe_int(k, -1))
+            if idx >= 0:
+                indices.add(idx)
+        return sorted(indices)
+
+    def _managed_held_gpu_indices_locked(self) -> list[int]:
+        """Return sorted GPU indices currently belonging to the self-held pool."""
+        indices: set[int] = set(self._strict_held_gpu_indices_locked())
+        for lease in self._leases.values():
+            if bool(lease.get("claim_idle")):
+                idx = _safe_int(lease.get("gpu_index"), -1)
+                if idx >= 0:
+                    indices.add(idx)
+        return sorted(indices)
+
+    def _find_unheld_numa_conflict_locked(
+        self,
+        target_idx: int,
+        target_gpu: dict[str, Any],
+        gpus_by_idx: dict[int, dict[str, Any]],
+    ) -> tuple[int, int, str] | None:
+        """Return (numa_node, conflict_gpu, role) if target_idx shares a NUMA node
+        with any other currently held, actively leased, or pending-rehold GPU.
+        """
+        target_numa = _parse_numa_node_value(target_gpu.get("numa_node"))
+        if target_numa is None:
+            pci = normalize_pci_bus_id(target_gpu.get("pci_bus_id") or "")
+            if pci:
+                target_numa = resolve_numa_node(pci, gpu_uuid=str(target_gpu.get("uuid") or ""))
+        if target_numa is None:
+            return None
+
+        roles_by_gpu: dict[int, set[str]] = {}
+        numa_by_gpu: dict[int, int] = {}
+
+        def _record(
+            other_idx: int,
+            role: str,
+            raw_numa: Any = None,
+            raw_pci: Any = "",
+            raw_uuid: str = "",
+        ) -> None:
+            if other_idx < 0 or other_idx == target_idx:
+                return
+            nn = _parse_numa_node_value(raw_numa)
+            if nn is None:
+                g_other = gpus_by_idx.get(other_idx)
+                if g_other is not None:
+                    nn = _parse_numa_node_value(g_other.get("numa_node"))
+                    if nn is None and not raw_pci:
+                        raw_pci = g_other.get("pci_bus_id") or ""
+                        raw_uuid = raw_uuid or str(g_other.get("uuid") or "")
+            if nn is None:
+                pci = normalize_pci_bus_id(raw_pci)
+                if pci:
+                    nn = resolve_numa_node(pci, gpu_uuid=raw_uuid)
+            if nn is None:
+                return
+            numa_by_gpu[other_idx] = nn
+            roles_by_gpu.setdefault(other_idx, set()).add(role)
+
+        for k, entry in self._holders.items():
+            pid = entry.get("pid")
+            if isinstance(pid, int) and pid > 0:
+                _record(
+                    _safe_int(entry.get("gpu_index"), _safe_int(k, -1)),
+                    "held",
+                    raw_numa=entry.get("numa_node"),
+                    raw_pci=entry.get("pci_bus_id") or "",
+                    raw_uuid=str(entry.get("uuid") or ""),
+                )
+        for lease in self._leases.values():
+            _record(
+                _safe_int(lease.get("gpu_index"), -1),
+                "leased",
+                raw_numa=lease.get("numa_node"),
+                raw_pci=lease.get("pci_bus_id") or "",
+                raw_uuid=str(lease.get("uuid") or ""),
+            )
+        for k, entry in self._pending_reholds.items():
+            _record(
+                _safe_int(entry.get("gpu_index"), _safe_int(k, -1)),
+                "pending-rehold",
+                raw_numa=entry.get("numa_node"),
+                raw_pci=entry.get("pci_bus_id") or "",
+                raw_uuid=str(entry.get("uuid") or ""),
+            )
+        for g_other in gpus_by_idx.values():
+            o_idx = _safe_int(g_other.get("index"), -1)
+            if o_idx == target_idx:
+                continue
+            if g_other.get("is_held"):
+                _record(
+                    o_idx,
+                    "held",
+                    raw_numa=g_other.get("numa_node"),
+                    raw_pci=g_other.get("pci_bus_id") or "",
+                    raw_uuid=str(g_other.get("uuid") or ""),
+                )
+            if g_other.get("is_leased"):
+                _record(
+                    o_idx,
+                    "leased",
+                    raw_numa=g_other.get("numa_node"),
+                    raw_pci=g_other.get("pci_bus_id") or "",
+                    raw_uuid=str(g_other.get("uuid") or ""),
+                )
+            if g_other.get("is_pending_rehold"):
+                _record(
+                    o_idx,
+                    "pending-rehold",
+                    raw_numa=g_other.get("numa_node"),
+                    raw_pci=g_other.get("pci_bus_id") or "",
+                    raw_uuid=str(g_other.get("uuid") or ""),
+                )
+
+        for other_idx in sorted(roles_by_gpu):
+            if numa_by_gpu.get(other_idx) == target_numa:
+                roles = roles_by_gpu[other_idx]
+                if "held" in roles and "leased" in roles:
+                    role_str = "held/leased"
+                elif "held" in roles:
+                    role_str = "held"
+                elif "leased" in roles:
+                    role_str = "leased"
+                else:
+                    role_str = "pending-rehold"
+                return target_numa, other_idx, role_str
+        return None
+
+    @staticmethod
+    def _format_unheld_denied_error(held_pool: list[int], requested_gpu: int | None = None) -> str:
+        held_str = ", ".join(str(i) for i in held_pool)
+        wait_examples = " or ".join(f"--gpu {i} --wait" for i in held_pool[:3])
+        target_desc = (
+            f"unheld idle GPU {requested_gpu}"
+            if requested_gpu is not None
+            else "an unheld idle GPU"
+        )
+        return (
+            f"Refused {target_desc}: host has active held GPUs [{held_str}]. "
+            f"Drop --allow-idle and target one of the held GPUs with --wait "
+            f"(e.g. {wait_examples}). "
+            f"Operator-only override: {ENV_ALLOW_UNHELD_GPU_WHEN_HELD}=1."
+        )
+
     @staticmethod
     def _public_pending_rehold(entry: dict[str, Any], *, now_mono: float) -> dict[str, Any]:
         remaining_sec = max(0, int(round(float(entry.get("deadline_monotonic", 0.0)) - now_mono)))
@@ -2547,6 +2714,7 @@ class LocalGPUManager:
                 "updated_at": _utc_now_iso(),
                 "max_hold_cards": self.max_hold_cards,
                 "default_hold_mib": self.default_hold_mib,
+                "allow_unheld_when_held": _allow_unheld_gpu_when_held(),
                 "total_gpus": 0,
                 "held_count": held_cnt,
                 "leased_count": leased_cnt,
@@ -2726,6 +2894,7 @@ class LocalGPUManager:
             "updated_at": _utc_now_iso(),
             "max_hold_cards": self.max_hold_cards,
             "default_hold_mib": self.default_hold_mib,
+            "allow_unheld_when_held": _allow_unheld_gpu_when_held(),
             "total_gpus": len(classified),
             "held_count": held_count,
             "leased_count": leased_count,
@@ -3431,6 +3600,18 @@ class LocalGPUManager:
 
             chosen_idx: int | None = None
             was_held = False
+            strict_held_set = set(self._strict_held_gpu_indices_locked())
+            held_pool = self._managed_held_gpu_indices_locked()
+            allow_unheld_when_held = _allow_unheld_gpu_when_held()
+            # Keep held_pool in sync if mock/state reports held GPUs not yet tracked in _holders
+            held_pool_set = set(held_pool)
+            for gg in state_before["gpus"]:
+                if gg.get("is_held") or gg.get("is_pending_rehold"):
+                    gi = int(gg["index"])
+                    held_pool_set.add(gi)
+                    strict_held_set.add(gi)
+            strict_held_pool = sorted(strict_held_set)
+            held_pool = sorted(held_pool_set)
 
             if gpu_index is not None:
                 idx = int(gpu_index)
@@ -3450,6 +3631,52 @@ class LocalGPUManager:
                             "ok": False,
                             "reason": "no_held_gpu",
                             "error": f"No self-held local GPU available (GPU {idx} is unheld idle)",
+                            "state": state_before,
+                        }
+                    would_rehold = bool(claim_idle) and (
+                        True if rehold_on_release is None else bool(rehold_on_release)
+                    )
+                    # Real held pool (holders / was_held leases / pending_reholds) always takes
+                    # precedence over max_hold_cards so unheld requests return 403 unheld_gpu_denied.
+                    if strict_held_pool and idx not in strict_held_set and not allow_unheld_when_held:
+                        return {
+                            "ok": False,
+                            "reason": "unheld_gpu_denied",
+                            "error": self._format_unheld_denied_error(strict_held_pool, idx),
+                            "held_gpus": strict_held_pool,
+                            "state": state_before,
+                        }
+                    if (
+                        would_rehold
+                        and self.max_hold_cards is not None
+                        and self._active_managed_count_locked() >= self.max_hold_cards
+                    ):
+                        return {
+                            "ok": False,
+                            "reason": "max_hold_cards",
+                            "error": f"At max hold limit ({self.max_hold_cards}); cannot acquire idle GPU {idx}",
+                            "state": state_before,
+                        }
+                    if held_pool and idx not in held_pool_set and not allow_unheld_when_held:
+                        return {
+                            "ok": False,
+                            "reason": "unheld_gpu_denied",
+                            "error": self._format_unheld_denied_error(held_pool, idx),
+                            "held_gpus": held_pool,
+                            "state": state_before,
+                        }
+                    numa_conflict = self._find_unheld_numa_conflict_locked(idx, g, gpus_by_idx)
+                    if numa_conflict is not None:
+                        conflict_numa, conflict_gpu, conflict_role = numa_conflict
+                        return {
+                            "ok": False,
+                            "reason": "numa_conflict",
+                            "error": (
+                                f"Refused unheld GPU {idx}: gpu {idx} shares NUMA {conflict_numa} "
+                                f"with {conflict_role} gpu {conflict_gpu}"
+                            ),
+                            "numa_node": conflict_numa,
+                            "conflict_gpu": conflict_gpu,
                             "state": state_before,
                         }
                     was_held = False
@@ -3474,9 +3701,10 @@ class LocalGPUManager:
                 chosen_idx = idx
             else:
                 held_gpus = [g for g in state_before["gpus"] if g["is_held"]]
+                idle_blocked_by_held = bool(held_pool and not allow_unheld_when_held)
                 idle_gpus = (
                     [g for g in state_before["gpus"] if g["is_idle"]]
-                    if not held_only
+                    if (not held_only and not idle_blocked_by_held)
                     else []
                 )
                 if numa_policy == "spread":
@@ -3489,8 +3717,17 @@ class LocalGPUManager:
                 else:
                     tiers = [(held_gpus, None), (idle_gpus, None)]
                 chosen_gpu: dict[str, Any] | None = None
+                first_unheld_numa_conflict: tuple[int, int, int, str] | None = None
                 for group, free_req in tiers:
                     for gg in group:
+                        if not gg["is_held"]:
+                            nc = self._find_unheld_numa_conflict_locked(
+                                int(gg["index"]), gg, gpus_by_idx
+                            )
+                            if nc is not None:
+                                if first_unheld_numa_conflict is None:
+                                    first_unheld_numa_conflict = (int(gg["index"]), nc[0], nc[1], nc[2])
+                                continue
                         allowed, free_domain = _policy_eval(gg)
                         if not allowed:
                             continue
@@ -3507,6 +3744,49 @@ class LocalGPUManager:
                     chosen_idx = int(chosen_gpu["index"])
                     was_held = bool(chosen_gpu["is_held"])
                 else:
+                    if not held_only and idle_blocked_by_held:
+                        if strict_held_pool:
+                            return {
+                                "ok": False,
+                                "reason": "unheld_gpu_denied",
+                                "error": self._format_unheld_denied_error(strict_held_pool, None),
+                                "held_gpus": strict_held_pool,
+                                "state": state_before,
+                            }
+                        would_rehold = bool(claim_idle) and (
+                            True if rehold_on_release is None else bool(rehold_on_release)
+                        )
+                        if (
+                            would_rehold
+                            and self.max_hold_cards is not None
+                            and self._active_managed_count_locked() >= self.max_hold_cards
+                        ):
+                            return {
+                                "ok": False,
+                                "reason": "max_hold_cards",
+                                "error": f"At max hold limit ({self.max_hold_cards}); cannot acquire an idle GPU",
+                                "state": state_before,
+                            }
+                        return {
+                            "ok": False,
+                            "reason": "unheld_gpu_denied",
+                            "error": self._format_unheld_denied_error(held_pool, None),
+                            "held_gpus": held_pool,
+                            "state": state_before,
+                        }
+                    if first_unheld_numa_conflict is not None and not held_gpus:
+                        c_idx, c_numa, c_other, c_role = first_unheld_numa_conflict
+                        return {
+                            "ok": False,
+                            "reason": "numa_conflict",
+                            "error": (
+                                f"Refused unheld GPU {c_idx}: gpu {c_idx} shares NUMA {c_numa} "
+                                f"with {c_role} gpu {c_other}"
+                            ),
+                            "numa_node": c_numa,
+                            "conflict_gpu": c_other,
+                            "state": state_before,
+                        }
                     if (held_gpus or idle_gpus) and numa_policy != "any":
                         return {
                             "ok": False,
@@ -4300,6 +4580,219 @@ def _sidecar_post_json(
         return int(exc.code), body
 
 
+def _sidecar_get_json(
+    base_url: str,
+    path: str,
+    *,
+    token: str | None = None,
+    timeout: float = 5.0,
+) -> tuple[int, dict[str, Any]]:
+    headers: dict[str, str] = {}
+    if token:
+        headers["X-Sidecar-Token"] = token
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}{path}",
+        headers=headers,
+        method="GET",
+    )
+    try:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return int(resp.status), json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+            body = json.loads(raw) if raw else {"ok": False, "error": str(exc)}
+        except Exception:
+            body = {"ok": False, "error": str(exc)}
+        finally:
+            exc.close()
+        return int(exc.code), body
+
+
+def _check_allow_idle_state_precheck(
+    state: dict[str, Any],
+    gpu_index: int | None,
+    *,
+    numa_policy: str = "one-per-numa",
+) -> tuple[str, str] | None:
+    """Fail-closed CLI pre-check against sidecar state for --allow-idle/--claim-idle.
+
+    Protects even when talking to an older running sidecar before restart.
+    Reads operator override strictly from server-reported state['allow_unheld_when_held']
+    (defaults to False for older sidecars so CLI env cannot bypass them).
+    Returns (reason, error_message) to refuse, or None if pre-check passes.
+    """
+    if not isinstance(state, dict) or not state.get("ok"):
+        return None
+    server_override = state.get("allow_unheld_when_held")
+    allow_unheld_when_held = server_override if isinstance(server_override, bool) else False
+    gpus = state.get("gpus") if isinstance(state.get("gpus"), list) else []
+    gpus_by_idx: dict[int, dict[str, Any]] = {}
+    held_set: set[int] = set()
+    occupied_roles: dict[int, set[str]] = {}
+    numa_by_gpu: dict[int, int] = {}
+    leased_numas: set[int] = set()
+    benchmark_numas: set[int] = set()
+
+    for g in gpus:
+        if not isinstance(g, dict):
+            continue
+        idx = _safe_int(g.get("index"), -1)
+        if idx < 0:
+            continue
+        gpus_by_idx[idx] = g
+        nn = _parse_numa_node_value(g.get("numa_node"))
+        if nn is not None:
+            numa_by_gpu[idx] = nn
+        if g.get("is_held"):
+            held_set.add(idx)
+            occupied_roles.setdefault(idx, set()).add("held")
+        if g.get("is_pending_rehold"):
+            held_set.add(idx)
+            occupied_roles.setdefault(idx, set()).add("pending-rehold")
+        if g.get("is_leased"):
+            occupied_roles.setdefault(idx, set()).add("leased")
+            if nn is not None:
+                leased_numas.add(nn)
+            lease_info = g.get("lease")
+            if isinstance(lease_info, dict):
+                if lease_info.get("was_held") or lease_info.get("claim_idle"):
+                    held_set.add(idx)
+                if nn is not None and str(lease_info.get("workload_class") or "") == "benchmark":
+                    benchmark_numas.add(nn)
+
+    leases = state.get("leases") if isinstance(state.get("leases"), list) else []
+    for lease in leases:
+        if not isinstance(lease, dict):
+            continue
+        idx = _safe_int(lease.get("gpu_index"), -1)
+        if idx < 0:
+            continue
+        occupied_roles.setdefault(idx, set()).add("leased")
+        nn = _parse_numa_node_value(lease.get("numa_node"))
+        if nn is None and idx in numa_by_gpu:
+            nn = numa_by_gpu[idx]
+        if nn is not None:
+            numa_by_gpu.setdefault(idx, nn)
+            leased_numas.add(nn)
+            if str(lease.get("workload_class") or "") == "benchmark":
+                benchmark_numas.add(nn)
+        if lease.get("was_held") or lease.get("claim_idle"):
+            held_set.add(idx)
+
+    pending = state.get("pending_reholds") if isinstance(state.get("pending_reholds"), list) else []
+    for pr in pending:
+        if not isinstance(pr, dict):
+            continue
+        idx = _safe_int(pr.get("gpu_index"), -1)
+        if idx < 0:
+            continue
+        held_set.add(idx)
+        occupied_roles.setdefault(idx, set()).add("pending-rehold")
+
+    def _held_gpu_acquirable(idx: int) -> bool:
+        g_entry = gpus_by_idx.get(idx)
+        if not g_entry or not g_entry.get("is_held"):
+            return False
+        if numa_policy == "any":
+            return True
+        nn = _parse_numa_node_value(g_entry.get("numa_node"))
+        if nn is None:
+            return True
+        if numa_policy == "one-per-numa":
+            return nn not in leased_numas
+        if numa_policy == "spread":
+            return nn not in benchmark_numas
+        return True
+
+    held_list = sorted(held_set)
+    if held_list and not allow_unheld_when_held:
+        if gpu_index is not None:
+            if gpu_index not in held_set:
+                return (
+                    "unheld_gpu_denied",
+                    LocalGPUManager._format_unheld_denied_error(held_list, gpu_index),
+                )
+        else:
+            has_acquirable_held = any(_held_gpu_acquirable(i) for i in held_list)
+            if not has_acquirable_held:
+                return (
+                    "unheld_gpu_denied",
+                    LocalGPUManager._format_unheld_denied_error(held_list, None),
+                )
+
+    if gpu_index is None and not held_list:
+        idle_candidates = [g for g in gpus_by_idx.values() if g.get("is_idle")]
+        if idle_candidates:
+            first_conflict: tuple[str, str] | None = None
+            has_conflict_free_idle = False
+            for cand in idle_candidates:
+                c_idx = _safe_int(cand.get("index"), -1)
+                c_numa = _parse_numa_node_value(cand.get("numa_node"))
+                if c_numa is None:
+                    pci = normalize_pci_bus_id(cand.get("pci_bus_id") or "")
+                    if pci:
+                        c_numa = resolve_numa_node(pci, gpu_uuid=str(cand.get("uuid") or ""))
+                conflict = None
+                if c_numa is not None:
+                    for other_idx in sorted(occupied_roles):
+                        if other_idx == c_idx:
+                            continue
+                        if numa_by_gpu.get(other_idx) == c_numa:
+                            roles = occupied_roles[other_idx]
+                            if "held" in roles and "leased" in roles:
+                                role_str = "held/leased"
+                            elif "held" in roles:
+                                role_str = "held"
+                            elif "leased" in roles:
+                                role_str = "leased"
+                            else:
+                                role_str = "pending-rehold"
+                            conflict = (
+                                "numa_conflict",
+                                f"Refused unheld GPU {c_idx}: gpu {c_idx} shares "
+                                f"NUMA {c_numa} with {role_str} gpu {other_idx}",
+                            )
+                            break
+                if conflict is None:
+                    has_conflict_free_idle = True
+                    break
+                if first_conflict is None:
+                    first_conflict = conflict
+            if not has_conflict_free_idle and first_conflict is not None:
+                return first_conflict
+
+    if gpu_index is not None and gpu_index not in held_set:
+        g = gpus_by_idx.get(gpu_index)
+        if g is not None and not g.get("is_held"):
+            target_numa = _parse_numa_node_value(g.get("numa_node"))
+            if target_numa is None:
+                pci = normalize_pci_bus_id(g.get("pci_bus_id") or "")
+                if pci:
+                    target_numa = resolve_numa_node(pci, gpu_uuid=str(g.get("uuid") or ""))
+            if target_numa is not None:
+                for other_idx in sorted(occupied_roles):
+                    if other_idx == gpu_index:
+                        continue
+                    if numa_by_gpu.get(other_idx) == target_numa:
+                        roles = occupied_roles[other_idx]
+                        if "held" in roles and "leased" in roles:
+                            role_str = "held/leased"
+                        elif "held" in roles:
+                            role_str = "held"
+                        elif "leased" in roles:
+                            role_str = "leased"
+                        else:
+                            role_str = "pending-rehold"
+                        return (
+                            "numa_conflict",
+                            f"Refused unheld GPU {gpu_index}: gpu {gpu_index} shares "
+                            f"NUMA {target_numa} with {role_str} gpu {other_idx}",
+                        )
+    return None
+
+
 def _terminate_process_group(child: subprocess.Popen[Any], timeout_sec: float = DEFAULT_TERMINATE_TIMEOUT_SEC) -> int:
     if child.poll() is not None:
         return int(child.returncode)
@@ -4424,6 +4917,7 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
         return 2
 
     label = (args.label or "").strip() or " ".join(cmd[:4])
+    allow_idle_flag = bool(getattr(args, "allow_idle", False))
     claim_idle = bool(getattr(args, "claim_idle", False))
     numa_policy_arg = getattr(args, "numa_policy", None)
     if not numa_policy_arg:
@@ -4433,7 +4927,7 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
     workload_class_arg = str(getattr(args, "workload_class", None) or "default").strip() or "default"
     acquire_payload: dict[str, Any] = {
         "owner_pid": os.getpid(),
-        "held_only": not (bool(getattr(args, "allow_idle", False)) or claim_idle),
+        "held_only": not (allow_idle_flag or claim_idle),
         "claim_idle": claim_idle,
         "label": label,
         "worktree": os.getcwd(),
@@ -4530,6 +5024,52 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
                 else:
                     http_timeout = 20.0
 
+                # Fail-closed CLI pre-check on every attempt (after base_url is resolved)
+                # so even an older live sidecar (prior to restart) cannot grant unheld or
+                # same-NUMA GPUs.
+                if allow_idle_flag or claim_idle:
+                    try:
+                        st_code, st_body = _sidecar_get_json(
+                            base_url, "/api/gpu/local/state", token=token, timeout=5.0
+                        )
+                    except _RunInterrupted:
+                        raise
+                    except Exception as exc:
+                        if not wait_enabled:
+                            sys.stderr.write(
+                                f"[local-gpu] failed to verify sidecar GPU state at {base_url}: {exc} "
+                                "(reason=state_check_failed)\n"
+                            )
+                            return 2
+                        if not _sleep_bounded(0.5):
+                            sys.stderr.write(
+                                "[local-gpu] timed out verifying sidecar GPU state "
+                                f"({wait_timeout_sec:.1f}s): {exc}\n"
+                            )
+                            return 2
+                        fresh_url = _resolve_sidecar_url(args.url)
+                        if fresh_url:
+                            base_url = fresh_url
+                            token = _resolve_sidecar_token(args.token)
+                        continue
+                    if st_code != 200 or not isinstance(st_body, dict) or not st_body.get("ok"):
+                        sys.stderr.write(
+                            f"[local-gpu] refused --allow-idle/--claim-idle: unable to verify "
+                            f"held-GPU state from sidecar (HTTP {st_code}) (reason=state_check_failed)\n"
+                        )
+                        return 2
+                    pre_err = _check_allow_idle_state_precheck(
+                        st_body,
+                        int(args.gpu) if getattr(args, "gpu", None) is not None else None,
+                        numa_policy=numa_policy,
+                    )
+                    if pre_err is not None:
+                        reason, msg = pre_err
+                        sys.stderr.write(
+                            f"[local-gpu] failed to acquire local GPU lease: {msg} (reason={reason})\n"
+                        )
+                        return 2
+
                 try:
                     status, acq = _sidecar_post_json(
                         base_url,
@@ -4593,7 +5133,7 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
                 reason = acq.get("reason") or ""
                 suffix = f" (reason={reason})" if reason else ""
                 sys.stderr.write(f"[local-gpu] failed to acquire local GPU lease: {err}{suffix}\n")
-                return 2 if status == 409 else 1
+                return 2 if status in (403, 409) else 1
         except _RunInterrupted as exc:
             if wait_enabled and waiter_id and base_url:
                 try:
@@ -4761,7 +5301,10 @@ def _main(argv: list[str] | None = None) -> int:
     else:
         parse_argv = raw_argv
 
-    parser = argparse.ArgumentParser(description="Local GPU elastic placeholder worker and lease runner")
+    parser = argparse.ArgumentParser(
+        description="Local GPU elastic placeholder worker and lease runner",
+        allow_abbrev=False,
+    )
     parser.add_argument("--hold-worker", action="store_true", help="Run as CUDA VRAM placeholder worker")
     parser.add_argument("--control-stdin", action="store_true", help="Accept SHRINK/EXPAND/HOLD/QUIT commands on stdin (--hold-worker)")
     parser.add_argument("--standby", action="store_true", help="Start in 0-VRAM pre-warmed standby mode until HOLD (--hold-worker)")

@@ -4669,6 +4669,239 @@ class TestFleetReloadAndMultiGPU(unittest.TestCase):
                 rt.gpu_queue.remove("e-old")
                 rt.gpu_running_by_idx.pop(7, None)
 
+    def test_held_mode_rejects_allow_idle_and_out_of_pool_gpu_on_all_transports(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "local-held": {
+                        "enabled": True,
+                        "transport": "local",
+                        "gpu_index": 2,
+                        "gpu_indices": [2, 7],
+                        "forbid_flags": ["--no-rehold"],
+                        "forbid_gpus": [3],
+                        "gpu_mode": "held",
+                        "gpu_lease_cmd": ["python3", "-m", "server.local_gpu", "--run", "--gpu", "{gpu}", "--"],
+                    },
+                    "ssh-held": {
+                        "enabled": True,
+                        "transport": "ssh",
+                        "ssh_target": "fake-ssh",
+                        "gpu_index": 1,
+                        "forbid_gpus": [3],
+                        "gpu_mode": "held",
+                        "gpu_lease_cmd": ["python3", "-m", "server.local_gpu", "--run", "--gpu", "{gpu}", "--"],
+                    },
+                    "held-empty-pool": {
+                        "enabled": True,
+                        "transport": "local",
+                        "gpu_mode": "held",
+                        "gpu_lease_cmd": ["placeholder"],
+                    },
+                    "ssh-bad-prefix": {
+                        "enabled": True,
+                        "transport": "ssh",
+                        "ssh_target": "fake-ssh",
+                        "gpu_index": 1,
+                        "gpu_mode": "held",
+                        "gpu_lease_cmd": ["python3", "-m", "server.local_gpu", "--run", "--allow-idle", "--gpu", "{gpu}", "--"],
+                    },
+                },
+            )
+            fake_gpu = _FakeGPUManager()
+            mgr = FleetManager(
+                config_path=cfg,
+                gpu_manager=fake_gpu,  # type: ignore[arg-type]
+                data_dir=root / "data",
+                register_colab_hook=False,
+            )
+
+            # Default forbid_flags automatically includes --allow-idle on all held nodes
+            self.assertIn("--allow-idle", mgr._nodes["local-held"].forbid_flags)
+            self.assertIn("--allow-idle", mgr._nodes["ssh-held"].forbid_flags)
+
+            # Reject --allow-idle and --allow-idle=1 in cmd on held nodes (local & SSH)
+            for nid in ("local-held", "ssh-held"):
+                for bad_flag in ("--allow-idle", "--allow-idle=true"):
+                    with self.assertRaises(FleetValidationError) as ctx:
+                        mgr.submit_exec(
+                            node=nid,
+                            needs_gpu=True,
+                            cmd=["python3", "-m", "server.local_gpu", "--run", bad_flag, "--", "true"],
+                        )
+                    self.assertEqual(ctx.exception.status_code, 400)
+                    self.assertEqual(ctx.exception.reason, "forbidden_flag")
+
+            # Reject --allow-idle inside gpu_lease_cmd
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(node="ssh-bad-prefix", needs_gpu=True, cmd=["true"])
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.reason, "forbidden_flag")
+
+            # Reject out-of-pool gpu_index, --gpu, and CUDA_VISIBLE_DEVICES on SSH held node
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(node="ssh-held", needs_gpu=True, gpu_index=2, cmd=["true"])
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.reason, "gpu_not_allowed")
+
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(node="ssh-held", needs_gpu=True, cmd=["python3", "train.py", "--gpu", "2"])
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.reason, "gpu_not_allowed")
+
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(
+                    node="ssh-held",
+                    needs_gpu=True,
+                    env={"CUDA_VISIBLE_DEVICES": "4"},
+                    cmd=["true"],
+                )
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.reason, "gpu_not_allowed")
+
+            # Reject gpu_exec on held node with empty GPU pool
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(node="held-empty-pool", needs_gpu=True, cmd=["true"])
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.reason, "gpu_not_allowed")
+
+            # Reject out-of-pool gpu_index on local held node
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(node="local-held", needs_gpu=True, gpu_index=1, cmd=["true"])
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.reason, "gpu_not_allowed")
+
+            # Reject abbreviated --a / --al / --allow-i (and case-insensitive --ALLOW-IDLE)
+            for bad_abbrev in ("--a", "--al", "--allow-i", "--ALLOW-IDLE"):
+                with self.assertRaises(FleetValidationError) as ctx:
+                    mgr.submit_exec(
+                        node="local-held",
+                        needs_gpu=True,
+                        cmd=["python3", "-m", "server.local_gpu", "--run", bad_abbrev, "--", "true"],
+                    )
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertEqual(ctx.exception.reason, "forbidden_flag")
+
+            # Reject cpu_build targeting an out-of-pool GPU on a held node
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(
+                    node="local-held",
+                    pool="cpu_build",
+                    cmd=["python3", "x.py", "--gpu", "1"],
+                )
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.reason, "gpu_not_allowed")
+
+            with self.assertRaises(FleetValidationError) as ctx:
+                mgr.submit_exec(
+                    node="local-held",
+                    pool="cpu_build",
+                    env={"CUDA_VISIBLE_DEVICES": "1"},
+                    cmd=["python3", "x.py"],
+                )
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.reason, "gpu_not_allowed")
+
+            # Reloading held node to empty pool cancels queued explicit job (fail-closed!)
+            hold7 = root / "hold7_empty"
+            rel7 = root / "rel7_empty"
+            py_hold = (
+                "import pathlib, sys, time\n"
+                "pathlib.Path(sys.argv[1]).write_text('1')\n"
+                "rel = pathlib.Path(sys.argv[2])\n"
+                "t0 = time.monotonic()\n"
+                "while not rel.exists() and time.monotonic() - t0 < 10.0:\n"
+                "    time.sleep(0.02)\n"
+            )
+            j_hold = mgr.submit_exec(
+                node="local-held",
+                needs_gpu=True,
+                gpu_index=7,
+                cmd=[sys.executable, "-c", py_hold, str(hold7), str(rel7)],
+            )
+            deadline = time.monotonic() + 5.0
+            while not hold7.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(hold7.exists())
+
+            j_queued = mgr.submit_exec(
+                node="local-held",
+                needs_gpu=True,
+                gpu_index=7,
+                cmd=[sys.executable, "-c", "print('MUST-NOT-RUN')"],
+            )
+            self._write_cfg(
+                root / "hosts.json",
+                {
+                    "local-held": {
+                        "enabled": True,
+                        "transport": "local",
+                        "gpu_mode": "held",
+                        "gpu_lease_cmd": ["placeholder"],
+                    }
+                },
+            )
+            mgr.reload_config(strict=True)
+            rel7.write_text("go")
+            self.assertEqual(_wait_for_job(mgr, j_hold["job_id"])["status"], "succeeded")
+            q_fin = _wait_for_job(mgr, j_queued["job_id"])
+            self.assertEqual(q_fin["status"], "cancelled", q_fin)
+            self.assertIn("no longer allowed", q_fin["error"])
+
+            # cpu_build job with CUDA_VISIBLE_DEVICES=2 is also cancelled after reload to empty held pool
+            self._write_cfg(
+                root / "hosts.json",
+                {
+                    "local-held": {
+                        "enabled": True,
+                        "transport": "local",
+                        "cpu_build_limit": 1,
+                        "gpu_index": 2,
+                        "gpu_indices": [2, 7],
+                        "gpu_mode": "held",
+                        "gpu_lease_cmd": ["placeholder"],
+                    }
+                },
+            )
+            mgr.reload_config(strict=True)
+            cpu_hold = root / "cpu_hold"
+            cpu_rel = root / "cpu_rel"
+            c_hold = mgr.submit_exec(
+                node="local-held",
+                pool="cpu_build",
+                cmd=[sys.executable, "-c", py_hold, str(cpu_hold), str(cpu_rel)],
+            )
+            deadline = time.monotonic() + 5.0
+            while not cpu_hold.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(cpu_hold.exists())
+            c_queued = mgr.submit_exec(
+                node="local-held",
+                pool="cpu_build",
+                env={"CUDA_VISIBLE_DEVICES": "2"},
+                cmd=[sys.executable, "-c", "print('MUST-NOT-RUN-CPU')"],
+            )
+            self._write_cfg(
+                root / "hosts.json",
+                {
+                    "local-held": {
+                        "enabled": True,
+                        "transport": "local",
+                        "cpu_build_limit": 1,
+                        "gpu_mode": "held",
+                        "gpu_lease_cmd": ["placeholder"],
+                    }
+                },
+            )
+            mgr.reload_config(strict=True)
+            cpu_rel.write_text("go")
+            self.assertEqual(_wait_for_job(mgr, c_hold["job_id"])["status"], "succeeded")
+            c_fin = _wait_for_job(mgr, c_queued["job_id"])
+            self.assertEqual(c_fin["status"], "cancelled", c_fin)
+            self.assertIn("no longer allowed", c_fin["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
