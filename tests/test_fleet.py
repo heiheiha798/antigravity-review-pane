@@ -27,7 +27,12 @@ from server.colab_info import (
     _get_session_lock,
     _probe_colab_session_lock,
     cancel_fleet_jobs_for_colab_session,
+    clear_colab_telemetry,
+    get_cached_colab_telemetry,
+    get_live_colab_sessions,
     probe_colab_sessions_telemetry,
+    read_colab_session_raw_state,
+    record_colab_telemetry,
     _reap_colab_exec_timeout,
     register_fleet_cancel_hook,
     stop_colab_session,
@@ -53,6 +58,8 @@ from server.fleet_ssh import (
     build_ssh_base_argv,
     build_ssh_control_argv,
     control_socket_dir,
+    evaluate_colab_gpu_session_guard,
+    evaluate_colab_post_connect_guard,
     parse_pgid_marker,
     reap_remote_pgid,
     resolve_colab_ssh_identity,
@@ -5417,6 +5424,669 @@ class TestFleetReloadAndMultiGPU(unittest.TestCase):
             c_fin = _wait_for_job(mgr, c_queued["job_id"])
             self.assertEqual(c_fin["status"], "cancelled", c_fin)
             self.assertIn("no longer allowed", c_fin["error"])
+
+    def test_colab_gpu_guard_refuses_missing_session_and_cpu_downgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            colab_cfg = root / "colab-cli"
+            colab_cfg.mkdir(parents=True)
+            sessions_path = colab_cfg / "sessions.json"
+            ed_priv = root / "id_ed25519_colab"
+            ed_pub = root / "id_ed25519_colab.pub"
+            ed_priv.write_text("ED\n", encoding="utf-8")
+            ed_pub.write_text("ssh-ed25519 AAAACOLAB test@host\n", encoding="utf-8")
+            wt_dir = root / "wt"
+            wt_dir.mkdir()
+
+            # Pure guard helper coverage
+            ok, reason, _err = evaluate_colab_gpu_session_guard(
+                "colab-l4",
+                expected_cuda_arch="",
+                session_state={"exists": False, "found": False, "error": ""},
+            )
+            self.assertTrue(ok)
+            self.assertEqual(reason, "")
+
+            ok_corrupt, reason_corrupt, _ = evaluate_colab_gpu_session_guard(
+                "colab-l4",
+                expected_cuda_arch="8.9",
+                session_state={"exists": True, "found": False, "error": "Expecting value"},
+            )
+            self.assertFalse(ok_corrupt)
+            self.assertEqual(reason_corrupt, "colab_session_unavailable")
+
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-l4": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "colab-l4",
+                        "colab_transport": "ssh",
+                        "ssh_identity": str(ed_priv),
+                        "worktree_root": "/content/wt",
+                        "cuda_arch": "8.9",
+                        "gpu_index": 0,
+                    }
+                },
+            )
+            warm_calls: list[str] = []
+            sync_calls: list[str] = []
+
+            def fake_warmer(target: str, **kw: Any) -> bool:
+                warm_calls.append(target)
+                return True
+
+            def fake_syncer(target: str, local_wt: str, remote_dest: str, **kw: Any) -> dict[str, Any]:
+                sync_calls.append(target)
+                return {"ok": True, "method": "rsync", "dest": remote_dest}
+
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                colab_config_dir=colab_cfg,
+                colab_lock_dir=root / "gpu_locks",
+                ssh_control_dir=root / "ssh-ctrl",
+                ssh_master_checker=lambda tgt, **kw: "alive",
+                ssh_master_warmer=fake_warmer,
+                ssh_syncer=fake_syncer,
+                colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                register_colab_hook=False,
+            )
+
+            # 1) Missing sessions.json -> refuses auto-create & flags mismatch in /fleet/nodes
+            nodes_missing = mgr.get_nodes_state(refresh_ssh=False)["nodes"]
+            n_miss = nodes_missing["colab-l4"]
+            self.assertEqual(n_miss["colab_session_status"], "missing")
+            self.assertIsNone(n_miss["colab_accelerator"])
+            self.assertIsNone(n_miss["colab_endpoint"])
+            self.assertTrue(n_miss["colab_mismatch"])
+            self.assertIn("colab_session_missing_or_no_gpu", n_miss["colab_warning"])
+            self.assertEqual(n_miss["ssh_master"], "down")
+
+            fake_ssh = root / "fake_ssh.py"
+            fake_ssh.write_text(f"#!{sys.executable}\nimport sys; print('ok'); sys.exit(0)\n", encoding="utf-8")
+            fake_ssh.chmod(0o755)
+            with mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh)):
+                sub_miss = mgr.submit_exec(node="colab-l4", pool="cpu_build", cmd=["echo", "hi"])
+                fin_miss = _wait_for_job(mgr, sub_miss["job_id"], timeout_sec=3.0)
+                self.assertEqual(fin_miss["status"], "failed", fin_miss)
+                self.assertEqual(fin_miss["exit_code"], 127)
+                self.assertIn("colab_session_missing_or_no_gpu", fin_miss["error"])
+                sync_miss = mgr.sync_worktree(worktree=str(wt_dir), nodes=["colab-l4"])["results"]["colab-l4"]
+                self.assertFalse(sync_miss["ok"])
+                self.assertEqual(sync_miss["reason"], "colab_session_missing_or_no_gpu")
+            self.assertEqual(warm_calls, [])
+            self.assertEqual(sync_calls, [])
+
+            # 2) Corrupted sessions.json -> fails closed with colab_session_unavailable
+            sessions_path.write_text("{not-json", encoding="utf-8")
+            nodes_bad = mgr.get_nodes_state(refresh_ssh=False)["nodes"]["colab-l4"]
+            self.assertEqual(nodes_bad["colab_session_status"], "error")
+            self.assertTrue(nodes_bad["colab_mismatch"])
+            self.assertIn("colab_session_unavailable", nodes_bad["colab_warning"])
+
+            # 3) accelerator=NONE on cuda_arch=8.9 node -> refuses warm/Popen/sync & clears stale alive cache
+            mgr._ssh_status_cache["root@colab-l4"] = (time.monotonic(), "alive")
+            sessions_path.write_text(
+                json.dumps(
+                    {
+                        "colab-l4": {
+                            "name": "colab-l4",
+                            "accelerator": "NONE",
+                            "variant": "DEFAULT",
+                            "endpoint": "m-s-use4a0-3smjwr7yd95ux",
+                            "status": "active",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            closed_on_mismatch = threading.Event()
+            mismatch_closed_targets: list[str] = []
+
+            def _mock_close_mismatch(*a: Any, **kw: Any) -> bool:
+                mismatch_closed_targets.append(str(kw.get("ssh_target") or (a[0] if a else "")))
+                closed_on_mismatch.set()
+                return True
+
+            with mock.patch("server.fleet.close_ssh_master", side_effect=_mock_close_mismatch):
+                nodes_cpu = mgr.get_nodes_state(refresh_ssh=False)["nodes"]["colab-l4"]
+                self.assertTrue(closed_on_mismatch.wait(timeout=2.0), "stale alive master must be closed on mismatch")
+                self.assertEqual(mismatch_closed_targets, ["root@colab-l4"])
+            self.assertEqual(nodes_cpu["colab_accelerator"], "NONE")
+            self.assertIsNone(nodes_cpu["colab_accelerator_sm"])
+            self.assertEqual(nodes_cpu["colab_endpoint"], "m-s-use4a0-3smjwr7yd95ux")
+            self.assertEqual(nodes_cpu["colab_session_status"], "cpu_downgraded")
+            self.assertTrue(nodes_cpu["colab_mismatch"])
+            self.assertIn("colab_session_downgraded_to_cpu", nodes_cpu["colab_warning"])
+            self.assertEqual(nodes_cpu["ssh_master"], "down")
+
+            with mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh)):
+                sub_cpu = mgr.submit_exec(node="colab-l4", pool="cpu_build", cmd=["echo", "hi"])
+                fin_cpu = _wait_for_job(mgr, sub_cpu["job_id"], timeout_sec=3.0)
+                self.assertEqual(fin_cpu["status"], "failed", fin_cpu)
+                self.assertEqual(fin_cpu["exit_code"], 127)
+                self.assertIn("colab_session_downgraded_to_cpu", fin_cpu["error"])
+                sync_cpu = mgr.sync_worktree(worktree=str(wt_dir), nodes=["colab-l4"])["results"]["colab-l4"]
+                self.assertFalse(sync_cpu["ok"])
+                self.assertEqual(sync_cpu["reason"], "colab_session_downgraded_to_cpu")
+            self.assertEqual(warm_calls, [])
+            self.assertEqual(sync_calls, [])
+
+            # 4) Valid L4 session -> works cleanly end-to-end and surfaces L4/sm89 metadata
+            sessions_path.write_text(
+                json.dumps(
+                    {
+                        "colab-l4": {
+                            "name": "colab-l4",
+                            "accelerator": "L4",
+                            "variant": "GPU",
+                            "endpoint": "gpu-l4-s-ut-ass1a1-lnbitvygfhcy",
+                            "status": "active",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            nodes_ok = mgr.get_nodes_state(refresh_ssh=False)["nodes"]["colab-l4"]
+            self.assertEqual(nodes_ok["colab_accelerator"], "L4")
+            self.assertEqual(nodes_ok["colab_accelerator_sm"], "sm89")
+            self.assertEqual(nodes_ok["colab_endpoint"], "gpu-l4-s-ut-ass1a1-lnbitvygfhcy")
+            self.assertEqual(nodes_ok["colab_session_status"], "active")
+            self.assertFalse(nodes_ok["colab_mismatch"])
+            self.assertIsNone(nodes_ok["colab_warning"])
+
+            with mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh)):
+                sub_ok = mgr.submit_exec(node="colab-l4", pool="cpu_build", cmd=["echo", "hi"])
+                fin_ok = _wait_for_job(mgr, sub_ok["job_id"], timeout_sec=3.0)
+                self.assertEqual(fin_ok["status"], "succeeded", fin_ok)
+                sync_ok = mgr.sync_worktree(worktree=str(wt_dir), nodes=["colab-l4"])["results"]["colab-l4"]
+                self.assertTrue(sync_ok["ok"], sync_ok)
+            self.assertEqual(warm_calls, ["root@colab-l4"])
+            self.assertEqual(sync_calls, ["root@colab-l4"])
+
+            # Verify raw state helper exposes NONE verbatim while live sessions label remains CPU
+            sessions_path.write_text(
+                json.dumps({"colab-l4": {"name": "colab-l4", "accelerator": "NONE", "endpoint": "m-s-cpu"}}),
+                encoding="utf-8",
+            )
+            raw_state = read_colab_session_raw_state("colab-l4", config_dir=colab_cfg)
+            self.assertTrue(raw_state["found"])
+            self.assertEqual(raw_state["raw_accelerator"], "NONE")
+            self.assertEqual(raw_state["accelerator_label"], "CPU")
+            self.assertEqual(raw_state["endpoint"], "m-s-cpu")
+
+    def test_colab_gpu_guard_post_connect_and_telemetry_endpoint_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            colab_cfg = root / "colab-cli"
+            colab_cfg.mkdir(parents=True)
+            sessions_path = colab_cfg / "sessions.json"
+            ed_priv = root / "id_ed25519_colab"
+            ed_pub = root / "id_ed25519_colab.pub"
+            ed_priv.write_text("ED\n", encoding="utf-8")
+            ed_pub.write_text("ssh-ed25519 AAAACOLAB test@host\n", encoding="utf-8")
+            wt_dir = root / "wt"
+            wt_dir.mkdir()
+
+            def write_session(accel: str, endpoint: str) -> None:
+                sessions_path.write_text(
+                    json.dumps(
+                        {
+                            "colab-l4": {
+                                "name": "colab-l4",
+                                "accelerator": accel,
+                                "endpoint": endpoint,
+                                "status": "active",
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            cfg = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "colab-l4": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "colab-l4",
+                        "colab_transport": "ssh",
+                        "ssh_identity": str(ed_priv),
+                        "worktree_root": "/content/wt",
+                        "cuda_arch": "8.9",
+                    }
+                },
+            )
+            closed_targets: list[str] = []
+            downgrade_on_warm = {"enabled": True}
+
+            def fake_warmer(target: str, **kw: Any) -> bool:
+                if downgrade_on_warm["enabled"]:
+                    write_session("NONE", "m-s-cpu-downgraded")
+                return True
+
+            mgr = FleetManager(
+                config_path=cfg,
+                data_dir=root / "data",
+                colab_config_dir=colab_cfg,
+                colab_lock_dir=root / "gpu_locks",
+                ssh_control_dir=root / "ssh-ctrl",
+                ssh_master_checker=lambda tgt, **kw: "alive",
+                ssh_master_warmer=fake_warmer,
+                ssh_syncer=lambda *a, **kw: {"ok": True, "method": "rsync"},
+                colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                register_colab_hook=False,
+            )
+
+            # 1) Silent CPU downgrade during warm_ssh_master -> closes master immediately & fails closed
+            write_session("L4", "gpu-l4-original")
+            fake_ssh_calls = root / "ssh_calls.txt"
+            fake_ssh = root / "fake_ssh_post.py"
+            fake_ssh.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                "if '-O' in sys.argv:\n"
+                "    sys.exit(1)\n"
+                f"cf = pathlib.Path({str(fake_ssh_calls)!r})\n"
+                "n = len(cf.read_text().splitlines()) + 1 if cf.exists() else 1\n"
+                "cf.write_text((cf.read_text() if cf.exists() else '') + f'{n}\\n')\n"
+                f"pathlib.Path({str(sessions_path)!r}).write_text(json.dumps({{'colab-l4': {{'name': 'colab-l4', 'accelerator': 'NONE', 'endpoint': 'm-s-post-exec-cpu', 'status': 'active'}}}}))\n"
+                "sys.exit(255)\n",
+                encoding="utf-8",
+            )
+            fake_ssh.chmod(0o755)
+
+            with (
+                mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh)),
+                mock.patch(
+                    "server.fleet.close_ssh_master",
+                    side_effect=lambda tgt, **kw: (closed_targets.append(tgt) or True),
+                ),
+            ):
+                sub = mgr.submit_exec(node="colab-l4", pool="cpu_build", cmd=["echo", "hi"])
+                fin = _wait_for_job(mgr, sub["job_id"], timeout_sec=3.0)
+                self.assertEqual(fin["status"], "failed", fin)
+                self.assertEqual(fin["exit_code"], 127)
+                self.assertIn("colab_session_downgraded_to_cpu", fin["error"])
+                self.assertIn("gpu-l4-original -> m-s-cpu-downgraded", fin["error"])
+                self.assertIn("L4 -> NONE", fin["error"])
+                self.assertEqual(closed_targets, ["root@colab-l4"])
+                self.assertFalse(fake_ssh_calls.exists(), "SSH command must not run after post-connect downgrade")
+                self.assertEqual(mgr._ssh_status_cache["root@colab-l4"][1], "down")
+
+            # 2) Silent CPU downgrade during SSH subprocess (rc=255) -> closes master, NO retry, fails closed
+            closed_targets.clear()
+            downgrade_on_warm["enabled"] = False
+            write_session("L4", "gpu-l4-before-exec")
+            mgr._ssh_status_cache.clear()
+            with (
+                mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh)),
+                mock.patch(
+                    "server.fleet.close_ssh_master",
+                    side_effect=lambda tgt, **kw: (closed_targets.append(tgt) or True),
+                ),
+            ):
+                sub2 = mgr.submit_exec(node="colab-l4", pool="cpu_build", cmd=["echo", "hi"])
+                fin2 = _wait_for_job(mgr, sub2["job_id"], timeout_sec=3.0)
+                self.assertEqual(fin2["status"], "failed", fin2)
+                self.assertEqual(fin2["exit_code"], 127)
+                self.assertIn("colab_session_downgraded_to_cpu", fin2["error"])
+                self.assertIn("gpu-l4-before-exec -> m-s-post-exec-cpu", fin2["error"])
+                self.assertEqual(closed_targets, ["root@colab-l4"])
+                self.assertEqual(len(fake_ssh_calls.read_text().splitlines()), 1, "must not retry after CPU downgrade")
+
+            # 3) Silent CPU downgrade during sync_worktree -> closes master and returns ok=False
+            closed_targets.clear()
+            write_session("L4", "gpu-l4-before-sync")
+            mgr._ssh_status_cache.clear()
+
+            def downgrading_syncer(*a: Any, **kw: Any) -> dict[str, Any]:
+                write_session("NONE", "m-s-during-sync")
+                return {"ok": True, "method": "rsync"}
+
+            mgr._ssh_syncer = downgrading_syncer
+            with mock.patch(
+                "server.fleet.close_ssh_master",
+                side_effect=lambda tgt, **kw: (closed_targets.append(tgt) or True),
+            ):
+                sync_res = mgr.sync_worktree(worktree=str(wt_dir), nodes=["colab-l4"])["results"]["colab-l4"]
+                self.assertFalse(sync_res["ok"])
+                self.assertEqual(sync_res["reason"], "colab_session_downgraded_to_cpu")
+                self.assertEqual(closed_targets, ["root@colab-l4"])
+
+            # 4) Observed GPU downgrade even when cuda_arch is omitted, cleared on stop hook
+            cfg_no_arch = self._write_cfg(
+                root / "hosts_no_arch.json",
+                {
+                    "colab-obs": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "colab-obs",
+                        "colab_transport": "ssh",
+                        "ssh_identity": str(ed_priv),
+                        "worktree_root": "/content/wt",
+                    }
+                },
+            )
+            obs_sessions = root / "obs-colab"
+            obs_sessions.mkdir()
+            (obs_sessions / "sessions.json").write_text(
+                json.dumps({"colab-obs": {"name": "colab-obs", "accelerator": "L4", "endpoint": "gpu-l4-obs"}}),
+                encoding="utf-8",
+            )
+            mgr_obs = FleetManager(
+                config_path=cfg_no_arch,
+                data_dir=root / "data_obs",
+                colab_config_dir=obs_sessions,
+                colab_lock_dir=root / "gpu_locks_obs",
+                ssh_control_dir=root / "ssh-ctrl-obs",
+                ssh_master_checker=lambda tgt, **kw: "alive",
+                ssh_master_warmer=lambda *a, **kw: True,
+                colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                register_colab_hook=False,
+            )
+            self.assertFalse(mgr_obs.get_nodes_state(refresh_ssh=False)["nodes"]["colab-obs"]["colab_mismatch"])
+            (obs_sessions / "sessions.json").write_text(
+                json.dumps({"colab-obs": {"name": "colab-obs", "accelerator": "NONE", "endpoint": "m-s-obs-cpu"}}),
+                encoding="utf-8",
+            )
+            obs_node = mgr_obs.get_nodes_state(refresh_ssh=False)["nodes"]["colab-obs"]
+            self.assertTrue(obs_node["colab_mismatch"])
+            self.assertEqual(obs_node["colab_session_status"], "cpu_downgraded")
+            mgr_obs.cancel_jobs_for_colab_session("colab-obs")
+            self.assertFalse(mgr_obs.get_nodes_state(refresh_ssh=False)["nodes"]["colab-obs"]["colab_mismatch"])
+
+            # 5) Telemetry cache invalidates stale GPU usage when endpoint changes
+            #    (including when cached endpoint is empty and current endpoint is non-empty)
+            clear_colab_telemetry()
+            try:
+                record_colab_telemetry(
+                    "colab-l4",
+                    {
+                        "gpu_memory_used_mib": 14000,
+                        "gpu_memory_total_mib": 23034,
+                        "gpu_utilization": 92,
+                        "active_processes": 1,
+                        "active_process_summary": "python train.py",
+                    },
+                    endpoint="gpu-l4-old",
+                )
+                self.assertIsNotNone(get_cached_colab_telemetry("colab-l4", endpoint="gpu-l4-old"))
+                self.assertIsNone(get_cached_colab_telemetry("colab-l4", endpoint="m-s-new-cpu"))
+                # Empty cached endpoint must also invalidate once a non-empty endpoint appears
+                record_colab_telemetry("colab-l4", {"gpu_memory_used_mib": 9000, "gpu_utilization": 50}, endpoint="")
+                self.assertIsNone(get_cached_colab_telemetry("colab-l4", endpoint="m-s-new-cpu"))
+
+                write_session("NONE", "m-s-new-cpu")
+                record_colab_telemetry(
+                    "colab-l4",
+                    {"gpu_memory_used_mib": 14000, "gpu_utilization": 92, "active_processes": 1},
+                    endpoint="gpu-l4-old",
+                )
+                fake_cli_opts = {
+                    "available": True,
+                    "colab_bin": "/usr/local/bin/colab",
+                    "gpus": ["T4", "L4", "A100"],
+                    "tpus": [],
+                    "supports_high_mem": True,
+                    "supports_session": True,
+                    "supports_gpu_flag": True,
+                    "error": "",
+                }
+                with mock.patch("server.colab_info.get_colab_cli_options", return_value=fake_cli_opts):
+                    live = get_live_colab_sessions(
+                        config_dir=colab_cfg,
+                        lock_dir=root / "gpu_locks",
+                        backends_config=root / "no_backends.json",
+                        use_live_probes=True,
+                    )
+                self.assertEqual(len(live["active_sessions"]), 1)
+                sess = live["active_sessions"][0]
+                self.assertEqual(sess["accelerator"], "CPU")
+                self.assertEqual(sess["raw_accelerator"], "NONE")
+                self.assertEqual(sess["endpoint"], "m-s-new-cpu")
+                self.assertIsNone(sess.get("gpu_memory_used_mib"))
+                self.assertIsNone(sess.get("gpu_utilization"))
+            finally:
+                clear_colab_telemetry()
+
+    def test_colab_exec_keepalive_probe_and_warm_retry_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            colab_cfg = root / "colab-cli"
+            colab_cfg.mkdir(parents=True)
+            sessions_path = colab_cfg / "sessions.json"
+            wt_dir = root / "wt"
+            wt_dir.mkdir()
+            (wt_dir / "a.txt").write_text("hello", encoding="utf-8")
+
+            # 1) warm_ssh_master respects pre_retry_check and does not retry on rc=255
+            warm_attempts = root / "warm_attempts.txt"
+            fake_ssh_255 = root / "fake_ssh_255.py"
+            fake_ssh_255.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                f"cf = pathlib.Path({str(warm_attempts)!r})\n"
+                "cf.write_text((cf.read_text() if cf.exists() else '') + '1\\n')\n"
+                "sys.exit(255)\n",
+                encoding="utf-8",
+            )
+            fake_ssh_255.chmod(0o755)
+            with mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh_255)):
+                ok = warm_ssh_master(
+                    "root@colab-l4",
+                    control_dir=root / "ctrl",
+                    timeout_sec=5.0,
+                    pre_retry_check=lambda: False,
+                )
+            self.assertFalse(ok)
+            self.assertEqual(len(warm_attempts.read_text().splitlines()), 1)
+
+            # 2) _exec_colab_ssh fails closed when warm_ssh_master returns False on GPU node
+            ed_priv = root / "id_ed25519_colab"
+            ed_pub = root / "id_ed25519_colab.pub"
+            ed_priv.write_text("ED\n", encoding="utf-8")
+            ed_pub.write_text("ssh-ed25519 AAAACOLAB test@host\n", encoding="utf-8")
+            sessions_path.write_text(
+                json.dumps({"colab-l4": {"name": "colab-l4", "accelerator": "L4", "endpoint": "gpu-l4-1"}}),
+                encoding="utf-8",
+            )
+            cfg_ssh = self._write_cfg(
+                root / "hosts_ssh.json",
+                {
+                    "colab-l4": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "colab-l4",
+                        "colab_transport": "ssh",
+                        "ssh_identity": str(ed_priv),
+                        "worktree_root": "/content/wt",
+                        "cuda_arch": "8.9",
+                    }
+                },
+            )
+            mgr_warm_fail = FleetManager(
+                config_path=cfg_ssh,
+                data_dir=root / "data_wf",
+                colab_config_dir=colab_cfg,
+                colab_lock_dir=root / "gpu_locks_wf",
+                ssh_control_dir=root / "ctrl_wf",
+                ssh_master_checker=lambda tgt, **kw: "down",
+                ssh_master_warmer=lambda *a, **kw: False,
+                colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                register_colab_hook=False,
+            )
+            wf_calls = root / "wf_ssh_calls.txt"
+            fake_ssh_wf = root / "fake_ssh_wf.py"
+            fake_ssh_wf.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                f"pathlib.Path({str(wf_calls)!r}).write_text('called')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            fake_ssh_wf.chmod(0o755)
+            with mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh_wf)):
+                sub_wf = mgr_warm_fail.submit_exec(node="colab-l4", pool="cpu_build", cmd=["echo", "hi"])
+                fin_wf = _wait_for_job(mgr_warm_fail, sub_wf["job_id"], timeout_sec=3.0)
+                self.assertEqual(fin_wf["status"], "failed", fin_wf)
+                self.assertEqual(fin_wf["exit_code"], 127)
+                self.assertIn("colab_ssh_warm_failed", fin_wf["error"])
+                self.assertFalse(wf_calls.exists())
+
+            # 3) Post-exec downgrade with remote_pgid reaps BEFORE closing ControlMaster
+            event_order: list[str] = []
+            fake_ssh_pgid = root / "fake_ssh_pgid.py"
+            fake_ssh_pgid.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                "print('__RP_PGID__=42424', flush=True)\n"
+                f"pathlib.Path({str(sessions_path)!r}).write_text(json.dumps({{'colab-l4': {{'name': 'colab-l4', 'accelerator': 'NONE', 'endpoint': 'm-s-down'}}}}))\n"
+                "sys.exit(255)\n",
+                encoding="utf-8",
+            )
+            fake_ssh_pgid.chmod(0o755)
+            mgr_reap = FleetManager(
+                config_path=cfg_ssh,
+                data_dir=root / "data_rp",
+                colab_config_dir=colab_cfg,
+                colab_lock_dir=root / "gpu_locks_rp",
+                ssh_control_dir=root / "ctrl_rp",
+                ssh_master_checker=lambda tgt, **kw: "alive",
+                ssh_master_warmer=lambda *a, **kw: True,
+                remote_reaper=lambda *a, **kw: (event_order.append("reap") or {"ok": True, "reaped": True}),
+                colab_bin_resolver=lambda: "/usr/local/bin/colab",
+                register_colab_hook=False,
+            )
+            sessions_path.write_text(
+                json.dumps({"colab-l4": {"name": "colab-l4", "accelerator": "L4", "endpoint": "gpu-l4-rp"}}),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch("server.fleet_ssh.resolve_ssh_bin", return_value=str(fake_ssh_pgid)),
+                mock.patch(
+                    "server.fleet.close_ssh_master",
+                    side_effect=lambda *a, **kw: (event_order.append("close") or True),
+                ),
+            ):
+                sub_rp = mgr_reap.submit_exec(node="colab-l4", pool="cpu_build", cmd=["echo", "hi"])
+                fin_rp = _wait_for_job(mgr_reap, sub_rp["job_id"], timeout_sec=3.0)
+                self.assertEqual(fin_rp["status"], "failed", fin_rp)
+                self.assertEqual(fin_rp["exit_code"], 127)
+                self.assertIn("colab_session_downgraded_to_cpu", fin_rp["error"])
+                self.assertEqual(event_order, ["reap", "close"])
+
+            # 4) colab_exec transport (_exec_colab & _sync_colab_node) refuses missing / NONE sessions
+            exec_calls = root / "colab_exec_calls.txt"
+            fake_colab_exec = root / "fake_colab_exec.py"
+            fake_colab_exec.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                f"cf = pathlib.Path({str(exec_calls)!r})\n"
+                "cf.write_text((cf.read_text() if cf.exists() else '') + ' '.join(sys.argv[1:]) + '\\n')\n"
+                "print('HTTP 404 Not Found: /api/kernels', file=sys.stderr)\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_colab_exec.chmod(0o755)
+            cfg_exec = self._write_cfg(
+                root / "hosts_exec.json",
+                {
+                    "colab-exec-l4": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "colab-exec-l4",
+                        "colab_transport": "exec",
+                        "worktree_root": "/content/wt",
+                        "cuda_arch": "8.9",
+                    }
+                },
+            )
+            mgr_exec = FleetManager(
+                config_path=cfg_exec,
+                data_dir=root / "data_ex",
+                colab_config_dir=colab_cfg,
+                colab_lock_dir=root / "gpu_locks_ex",
+                ssh_control_dir=root / "ctrl_ex",
+                colab_bin_resolver=lambda: str(fake_colab_exec),
+                register_colab_hook=False,
+            )
+            sessions_path.write_text(
+                json.dumps({"colab-exec-l4": {"name": "colab-exec-l4", "accelerator": "NONE", "endpoint": "m-s-ex-cpu"}}),
+                encoding="utf-8",
+            )
+            sub_ex = mgr_exec.submit_exec(node="colab-exec-l4", pool="cpu_build", cmd=["echo", "hi"])
+            fin_ex = _wait_for_job(mgr_exec, sub_ex["job_id"], timeout_sec=3.0)
+            self.assertEqual(fin_ex["status"], "failed", fin_ex)
+            self.assertEqual(fin_ex["exit_code"], 127)
+            self.assertIn("colab_session_downgraded_to_cpu", fin_ex["error"])
+            sync_ex = mgr_exec.sync_worktree(worktree=str(wt_dir), nodes=["colab-exec-l4"])["results"]["colab-exec-l4"]
+            self.assertFalse(sync_ex["ok"])
+            self.assertEqual(sync_ex["reason"], "colab_session_downgraded_to_cpu")
+            self.assertFalse(exec_calls.exists(), "colab exec must not run on CPU-downgraded GPU node")
+
+            # 5) Keepalive & telemetry probe mark 404 expired, clear telemetry, and reset on endpoint change
+            clear_colab_telemetry()
+            try:
+                ka = ColabKeepaliveManager(
+                    config_dir=colab_cfg,
+                    lock_dir=root / "gpu_locks_ka",
+                    backends_config=root / "no_backends.json",
+                )
+                sessions_path.write_text(
+                    json.dumps({"colab-exec-l4": {"name": "colab-exec-l4", "accelerator": "L4", "endpoint": "gpu-l4-ka"}}),
+                    encoding="utf-8",
+                )
+                record_colab_telemetry(
+                    "colab-exec-l4",
+                    {"gpu_memory_used_mib": 8000, "gpu_utilization": 50},
+                    endpoint="gpu-l4-ka",
+                )
+                with mock.patch("server.colab_info.resolve_colab_bin", return_value=str(fake_colab_exec)):
+                    st_404 = ka.tick_once()
+                    self.assertEqual(st_404["sessions"]["colab-exec-l4"]["last_status"], "expired")
+                    self.assertIn("404", st_404["sessions"]["colab-exec-l4"]["last_error"])
+                    self.assertIsNone(get_cached_colab_telemetry("colab-exec-l4"))
+
+                    # Endpoint change resets prior keepalive status and logs transition on next tick
+                    sessions_path.write_text(
+                        json.dumps({"colab-exec-l4": {"name": "colab-exec-l4", "accelerator": "NONE", "endpoint": "m-s-ka-cpu"}}),
+                        encoding="utf-8",
+                    )
+                    st_reset = ka.tick_once()
+                    self.assertTrue(any("检测到实例变更" in ln for ln in st_reset.get("logs") or []))
+                    self.assertEqual(st_reset["sessions"]["colab-exec-l4"]["endpoint"], "m-s-ka-cpu")
+                    self.assertEqual(st_reset["sessions"]["colab-exec-l4"]["raw_accelerator"], "NONE")
+                    probe_res = probe_colab_sessions_telemetry(
+                        "colab-exec-l4",
+                        config_dir=colab_cfg,
+                        lock_dir=root / "gpu_locks_ka",
+                        backends_config=root / "no_backends.json",
+                    )
+                    self.assertFalse(probe_res["ok"])
+                    self.assertIn("404", probe_res["errors"]["colab-exec-l4"])
+                    # Missing session is skipped cleanly without calling colab exec
+                    prev_count = len(exec_calls.read_text().splitlines()) if exec_calls.exists() else 0
+                    res_miss = probe_colab_sessions_telemetry(
+                        "nonexistent-sess",
+                        config_dir=colab_cfg,
+                        lock_dir=root / "gpu_locks_ka",
+                        backends_config=root / "no_backends.json",
+                    )
+                    self.assertFalse(res_miss["ok"])
+                    cur_count = len(exec_calls.read_text().splitlines()) if exec_calls.exists() else 0
+                    self.assertEqual(cur_count, prev_count)
+            finally:
+                clear_colab_telemetry()
+
+            # 6) Built UI bundle contains expired/mismatch labels
+            dist_html = Path(__file__).resolve().parent.parent / "dist" / "sidecar.html"
+            bundle_txt = dist_html.read_text(encoding="utf-8")
+            self.assertIn("已过期 (404)", bundle_txt)
+            self.assertIn("GPU 不匹配 / CPU 降级", bundle_txt)
+            self.assertIn("(已过期)", bundle_txt)
 
 
 if __name__ == "__main__":

@@ -177,6 +177,122 @@ def build_colab_ssh_options(
     ]
 
 
+def _extract_raw_colab_accelerator(session_state: dict[str, Any] | None) -> str:
+    if not isinstance(session_state, dict):
+        return ""
+    if "raw_accelerator" in session_state:
+        return str(session_state.get("raw_accelerator") or "").strip()
+    return str(session_state.get("accelerator") or "").strip()
+
+
+def evaluate_colab_gpu_session_guard(
+    session: str,
+    *,
+    expected_cuda_arch: str = "",
+    session_state: dict[str, Any] | None = None,
+    observed_gpu_accelerator: str = "",
+) -> tuple[bool, str, str]:
+    """Fail-closed check before invoking ``colab ssh --proxy-mode`` on a GPU node.
+
+    Because ``colab ssh --proxy-mode -s <session>`` silently auto-creates a new
+    ``variant=DEFAULT&accelerator=NONE`` CPU-only runtime when a session is
+    missing or expired, refuse to launch when a GPU is expected (``cuda_arch``
+    configured or a non-CPU accelerator was previously observed) and the session
+    is unreadable, missing, or reports ``accelerator=NONE``/``CPU``/empty.
+    """
+    expected_arch = str(expected_cuda_arch or "").strip()
+    obs_gpu = str(observed_gpu_accelerator or "").strip()
+    if obs_gpu.upper() in ("NONE", "CPU"):
+        obs_gpu = ""
+    if not expected_arch and not obs_gpu:
+        return (True, "", "")
+
+    expect_desc = (
+        f"cuda_arch={expected_arch}"
+        if expected_arch
+        else f"previously observed accelerator={obs_gpu}"
+    )
+    if session_state is None:
+        return (
+            False,
+            "colab_session_unavailable",
+            f"colab_session_unavailable: cannot inspect sessions.json for Colab GPU session "
+            f"{session!r} ({expect_desc}); refusing to invoke 'colab ssh --proxy-mode' "
+            f"(would risk auto-creating an accelerator=NONE CPU runtime).",
+        )
+    read_err = str(session_state.get("error") or "").strip()
+    if read_err:
+        return (
+            False,
+            "colab_session_unavailable",
+            f"colab_session_unavailable: failed to parse sessions.json for Colab GPU session "
+            f"{session!r} ({expect_desc}): {read_err}; refusing to invoke 'colab ssh --proxy-mode'.",
+        )
+    if not session_state.get("exists") or not session_state.get("found"):
+        return (
+            False,
+            "colab_session_missing_or_no_gpu",
+            f"colab_session_missing_or_no_gpu: Colab session {session!r} is missing from "
+            f"sessions.json (expected GPU: {expect_desc}); refusing to invoke "
+            f"'colab ssh --proxy-mode' (which auto-creates an accelerator=NONE CPU runtime). "
+            f"Provision a GPU runtime explicitly first.",
+        )
+    raw_accel = _extract_raw_colab_accelerator(session_state)
+    accel_upper = raw_accel.upper()
+    if not accel_upper or accel_upper in ("NONE", "CPU"):
+        ep = str(session_state.get("endpoint") or "").strip() or "unknown"
+        return (
+            False,
+            "colab_session_downgraded_to_cpu",
+            f"colab_session_downgraded_to_cpu: Colab session {session!r} has "
+            f"accelerator={raw_accel or 'NONE'} (endpoint={ep}) while node expects GPU "
+            f"({expect_desc}); refusing to launch SSH ControlMaster. "
+            f"Stop the CPU runtime and provision a GPU runtime explicitly.",
+        )
+    return (True, "", "")
+
+
+def evaluate_colab_post_connect_guard(
+    session: str,
+    *,
+    expected_cuda_arch: str = "",
+    before_state: dict[str, Any] | None = None,
+    after_state: dict[str, Any] | None = None,
+    observed_gpu_accelerator: str = "",
+) -> tuple[bool, str, str]:
+    """Detect silent CPU downgrade or disappearance immediately after SSH proxy startup."""
+    before_accel = _extract_raw_colab_accelerator(before_state)
+    before_gpu = "" if before_accel.upper() in ("NONE", "CPU") else before_accel
+    eff_obs_gpu = str(observed_gpu_accelerator or "").strip() or before_gpu
+    ok, reason, err = evaluate_colab_gpu_session_guard(
+        session,
+        expected_cuda_arch=expected_cuda_arch,
+        session_state=after_state,
+        observed_gpu_accelerator=eff_obs_gpu,
+    )
+    if ok:
+        return (True, "", "")
+    if isinstance(before_state, dict) and before_state.get("found"):
+        b_ep = str(before_state.get("endpoint") or "").strip() or "unknown"
+        b_acc = before_accel or "NONE"
+        a_ep = (
+            str(after_state.get("endpoint") or "").strip() or "missing"
+            if isinstance(after_state, dict) and after_state.get("found")
+            else "missing"
+        )
+        a_acc = (
+            (_extract_raw_colab_accelerator(after_state) or "NONE")
+            if isinstance(after_state, dict) and after_state.get("found")
+            else "missing"
+        )
+        if b_ep != a_ep or b_acc != a_acc:
+            err = (
+                f"{err} (changed during SSH connect: endpoint {b_ep} -> {a_ep}, "
+                f"accelerator {b_acc} -> {a_acc})"
+            )
+    return (False, reason, err)
+
+
 def safe_job_id(job_id: str) -> str:
     clean = _SAFE_ID_RE.sub("_", str(job_id or "").strip()).strip("._")
     return clean or "job"
@@ -897,12 +1013,14 @@ def warm_ssh_master(
     proc_tracker: SyncProcTracker | None = None,
     extra_ssh_options: list[str] | tuple[str, ...] | None = None,
     env: dict[str, str] | None = None,
+    pre_retry_check: Callable[[], bool] | None = None,
 ) -> bool:
     """Establish the OpenSSH ControlMaster socket with DEVNULL stdio so it never hangs pipes.
 
     If the first attempt fails (e.g. stale ControlMaster socket or dropped proxy),
-    cleanly closes any dead socket and retries once within the remaining timeout.
-    On success, leaves the daemonized ControlMaster process group alive.
+    cleanly closes any dead socket and retries once within the remaining timeout
+    (unless ``pre_retry_check`` returns False). On success, leaves the daemonized
+    ControlMaster process group alive.
     """
     if cancel_event is not None and cancel_event.is_set():
         return False
@@ -936,6 +1054,8 @@ def warm_ssh_master(
             if completed and rc == 0 and (cancel_event is None or not cancel_event.is_set()):
                 return True
             if attempt == 0 and rc == 255 and (cancel_event is None or not cancel_event.is_set()):
+                if pre_retry_check is not None and not pre_retry_check():
+                    return False
                 rem_after = deadline - time.monotonic()
                 if rem_after > 0.5:
                     close_ssh_master(
