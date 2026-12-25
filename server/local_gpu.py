@@ -2100,6 +2100,7 @@ class LocalGPUManager:
         self,
         raw_gpus: list[dict[str, Any]],
         *,
+        raw_apps: list[dict[str, Any]] | None = None,
         now_mono: float | None = None,
     ) -> list[dict[str, Any]]:
         """Non-destructive idle-GPU lease check; emits structured warnings without killing."""
@@ -2125,7 +2126,24 @@ class LocalGPUManager:
                     continue
                 mem_used = _safe_int(gpu.get("memory_used_mib"), 0)
                 util_gpu = _safe_int(gpu.get("utilization_gpu"), 0)
-                is_idle = mem_used < self.idle_lease_mem_mib and util_gpu == 0
+                effective_mem_used = mem_used
+                sentinel_pid = lease.get("handoff_sentinel_pid")
+                sentinel_mib = _safe_int(lease.get("handoff_sentinel_mib"), 0)
+                if (
+                    isinstance(sentinel_pid, int)
+                    and sentinel_pid > 1
+                    and sentinel_mib > 0
+                    and raw_apps is not None
+                ):
+                    uuid_key = gpu_uuid or lease_uuid
+                    ext_apps = [
+                        a
+                        for a in raw_apps
+                        if a.get("gpu_uuid") == uuid_key and int(a.get("pid", 0)) != sentinel_pid
+                    ]
+                    if not ext_apps and util_gpu == 0:
+                        effective_mem_used = max(0, mem_used - sentinel_mib)
+                is_idle = effective_mem_used < self.idle_lease_mem_mib and util_gpu == 0
                 if is_idle:
                     idle_since = self._lease_idle_since.setdefault(lid, check_now)
                     idle_sec = max(0.0, check_now - idle_since)
@@ -2141,7 +2159,9 @@ class LocalGPUManager:
                             "active": True,
                             "gpu_index": gpu_idx,
                             "lease_id": lid,
-                            "memory_used_mib": mem_used,
+                            "memory_used_mib": effective_mem_used,
+                            "total_memory_used_mib": mem_used,
+                            "sentinel_mib": sentinel_mib if isinstance(sentinel_pid, int) and sentinel_pid > 1 else 0,
                             "utilization_gpu": util_gpu,
                             "idle_sec": round(idle_sec, 1),
                             "threshold_sec": self.idle_lease_warn_sec,
@@ -2149,7 +2169,7 @@ class LocalGPUManager:
                             "warned_at": warned_at,
                             "message": (
                                 f"GPU {gpu_idx} held by lease {lid} has been idle "
-                                f"({mem_used} MiB < {self.idle_lease_mem_mib} MiB, 0% util) "
+                                f"({effective_mem_used} MiB < {self.idle_lease_mem_mib} MiB, 0% util) "
                                 f"for {idle_sec:.1f}s > {self.idle_lease_warn_sec:.1f}s. "
                                 "Possible Build-Outside-Lease violation (compilation inside lease)."
                             ),
@@ -2175,6 +2195,67 @@ class LocalGPUManager:
                 pass
         return emitted
 
+    def _rearm_idle_lease_sentinels(
+        self,
+        raw_gpus: list[dict[str, Any]],
+        raw_apps: list[dict[str, Any]],
+        candidates: list[tuple[str, int, str, int]],
+    ) -> None:
+        """Re-arm warm-standby anti-poach sentinel during 0-app gaps inside an active lease (#35)."""
+        if self.handoff_sentinel_mib <= 0 or not candidates:
+            return
+        gpu_by_idx = {int(g.get("index", -1)): g for g in raw_gpus}
+        for lid, gpu_idx, gpu_uuid, hold_mib in candidates:
+            if self._watchdog_stop.is_set():
+                return
+            target_gpu = gpu_by_idx.get(gpu_idx)
+            if target_gpu is None:
+                continue
+            uuid_key = str(target_gpu.get("uuid") or "") or gpu_uuid
+            if any(a.get("gpu_uuid") == uuid_key for a in raw_apps):
+                continue
+            if _safe_int(target_gpu.get("memory_used_mib"), 0) > self.idle_mem_threshold_mib:
+                continue
+            if _safe_int(target_gpu.get("utilization_gpu"), 0) > 0:
+                continue
+            with self._lock:
+                lease_ref = self._leases.get(lid)
+                if (
+                    lease_ref is None
+                    or not bool(lease_ref.get("rehold_on_release", False))
+                    or isinstance(lease_ref.get("handoff_sentinel_pid"), int)
+                ):
+                    continue
+                proc = self._standby_procs.pop(gpu_idx, None)
+                if proc is None or proc.poll() is not None:
+                    self._ensure_standby_holder_locked(gpu_idx)
+                    continue
+                sentinel_target = max(64, min(self.handoff_sentinel_mib, max(64, hold_mib)))
+                ok_h, actual_mib, h_err = self._send_proc_command(
+                    proc,
+                    f"HOLD {sentinel_target}",
+                    timeout_sec=min(self.spawn_timeout_sec, 2.0),
+                )
+                if ok_h and actual_mib > 0 and proc.poll() is None:
+                    self._procs[proc.pid] = proc
+                    lease_ref["handoff_sentinel_pid"] = proc.pid
+                    lease_ref["handoff_sentinel_mib"] = actual_mib
+                    self._save_registry()
+                    self.invalidate_cache()
+                    sys.stderr.write(
+                        f"[local-gpu] re-armed anti-poach sentinel PID {proc.pid} "
+                        f"({actual_mib} MiB) on GPU {gpu_idx} during inter-subprocess gap "
+                        f"(lease={lid})\n"
+                    )
+                    sys.stderr.flush()
+                else:
+                    sys.stderr.write(
+                        f"[local-gpu] failed to re-arm sentinel on GPU {gpu_idx} "
+                        f"(lease={lid}): {h_err}\n"
+                    )
+                    self._terminate_proc(proc)
+                    self._ensure_standby_holder_locked(gpu_idx)
+
     def _watchdog_loop(self) -> None:
         while not self._watchdog_stop.is_set():
             with self._lock:
@@ -2195,6 +2276,25 @@ class LocalGPUManager:
                     if isinstance(lease.get("handoff_sentinel_pid"), int)
                     and lease["handoff_sentinel_pid"] > 1
                 ]
+                rearm_leases = (
+                    [
+                        (
+                            lid,
+                            int(lease["gpu_index"]),
+                            str(lease.get("uuid") or ""),
+                            _safe_int(lease.get("hold_mib"), self.default_hold_mib),
+                        )
+                        for lid, lease in self._leases.items()
+                        if bool(lease.get("rehold_on_release", False))
+                        and not isinstance(lease.get("handoff_sentinel_pid"), int)
+                        and (
+                            self._enable_warm_standby
+                            or int(lease["gpu_index"]) in self._standby_procs
+                        )
+                    ]
+                    if self.handoff_sentinel_mib > 0
+                    else []
+                )
                 leases_to_check = [
                     (
                         lid,
@@ -2208,10 +2308,12 @@ class LocalGPUManager:
                 has_any_leases = bool(self._leases)
 
             sampled_gpus_for_idle: list[dict[str, Any]] | None = None
-            if sentinel_leases and not self._watchdog_stop.is_set():
+            sampled_apps_for_idle: list[dict[str, Any]] | None = None
+            if (sentinel_leases or rearm_leases) and not self._watchdog_stop.is_set():
                 ok_s, raw_gpus_s, raw_apps_s, _err_s = self._get_raw_smi(force=True)
                 if ok_s:
                     sampled_gpus_for_idle = raw_gpus_s
+                    sampled_apps_for_idle = raw_apps_s
                 our_uid = self._get_our_uid()
                 for lid, gpu_idx, gpu_uuid, sentinel_pid, want_rehold in sentinel_leases:
                     if self._watchdog_stop.is_set():
@@ -2283,6 +2385,16 @@ class LocalGPUManager:
                                 f"[local-gpu] watchdog reap error for lease {lid}: {exc}\n"
                             )
 
+            if rearm_leases and sampled_gpus_for_idle is not None and not self._watchdog_stop.is_set():
+                try:
+                    self._rearm_idle_lease_sentinels(
+                        sampled_gpus_for_idle,
+                        sampled_apps_for_idle or [],
+                        rearm_leases,
+                    )
+                except Exception as exc:
+                    sys.stderr.write(f"[local-gpu] sentinel re-arm error: {exc}\n")
+
             now_idle_mono = time.monotonic()
             if (
                 has_any_leases
@@ -2294,13 +2406,18 @@ class LocalGPUManager:
                 )
             ):
                 if sampled_gpus_for_idle is None:
-                    ok_i, raw_gpus_i, _raw_apps_i, _err_i = self._get_raw_smi(force=True)
+                    ok_i, raw_gpus_i, raw_apps_i, _err_i = self._get_raw_smi(force=True)
                     if ok_i:
                         sampled_gpus_for_idle = raw_gpus_i
+                        sampled_apps_for_idle = raw_apps_i
                 self._last_idle_check_mono = now_idle_mono
                 if sampled_gpus_for_idle is not None:
                     try:
-                        self._evaluate_idle_leases(sampled_gpus_for_idle, now_mono=now_idle_mono)
+                        self._evaluate_idle_leases(
+                            sampled_gpus_for_idle,
+                            raw_apps=sampled_apps_for_idle,
+                            now_mono=now_idle_mono,
+                        )
                     except Exception as exc:
                         sys.stderr.write(f"[local-gpu] idle-lease watchdog error: {exc}\n")
 
@@ -2338,6 +2455,15 @@ class LocalGPUManager:
                     and lease["handoff_sentinel_pid"] > 1
                     for lease in self._leases.values()
                 )
+                has_rearm_watch = self.handoff_sentinel_mib > 0 and any(
+                    bool(lease.get("rehold_on_release", False))
+                    and not isinstance(lease.get("handoff_sentinel_pid"), int)
+                    and (
+                        self._enable_warm_standby
+                        or int(lease["gpu_index"]) in self._standby_procs
+                    )
+                    for lease in self._leases.values()
+                )
                 has_watched_pid = any(
                     isinstance(lease.get("owner_pid"), int) and lease["owner_pid"] > 1
                     for lease in self._leases.values()
@@ -2346,7 +2472,7 @@ class LocalGPUManager:
                 self._watchdog_wake.clear()
 
             waits: list[float] = []
-            if has_sentinel:
+            if has_sentinel or has_rearm_watch:
                 waits.append(self.handoff_poll_sec)
             if has_pending:
                 waits.append(self.pending_rehold_poll_sec)

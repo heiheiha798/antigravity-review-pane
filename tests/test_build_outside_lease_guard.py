@@ -257,6 +257,100 @@ class BuildOutsideLeaseGuardTests(unittest.TestCase):
                 mgr._evaluate_idle_leases(active_gpus, now_mono=150.0)
                 self.assertIsNone(mgr._leases[lid].get("idle_lease_warning"))
                 self.assertNotIn(lid, mgr._lease_idle_since)
+
+                # Sample 6: Sentinel holds 1024 MiB (total 1133 MiB, 0% util, NO external apps)
+                # -> idle_lease_warning MUST subtract sentinel_mib and still detect idle lease!
+                mgr._leases[lid]["handoff_sentinel_pid"] = 777777
+                mgr._leases[lid]["handoff_sentinel_mib"] = 1024
+                mgr.gpu_mem_mib = 1133
+                mgr.gpu_util = 0
+                _, sent_gpus, _, _ = mgr._query_nvidia_smi()
+                sent_apps = [
+                    {
+                        "gpu_uuid": "GPU-22222222-2222-2222-2222-222222222222",
+                        "pid": 777777,
+                        "process_name": "python3",
+                        "used_memory_mib": 1024,
+                    }
+                ]
+                mgr._evaluate_idle_leases(sent_gpus, raw_apps=sent_apps, now_mono=200.0)
+                err3 = io.StringIO()
+                with redirect_stderr(err3):
+                    emitted3 = mgr._evaluate_idle_leases(sent_gpus, raw_apps=sent_apps, now_mono=231.0)
+                self.assertEqual(len(emitted3), 1)
+                self.assertEqual(emitted3[0]["memory_used_mib"], 109)
+                self.assertEqual(emitted3[0]["sentinel_mib"], 1024)
+                self.assertIn("[local-gpu] IDLE_LEASE_WARNING ", err3.getvalue())
+            finally:
+                mgr.stop_watchdog()
+
+    def test_rearm_idle_lease_sentinel_during_inter_subprocess_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            reg = Path(td) / "holders.json"
+            mgr = _IdleWatchMockManager(
+                registry_path=reg,
+                idle_lease_warn_sec=30.0,
+                idle_lease_mem_mib=512,
+                enable_watchdog=False,
+            )
+            try:
+                acq = mgr.acquire_lease(
+                    gpu_index=2,
+                    owner_pid=os.getpid(),
+                    held_only=False,
+                    claim_idle=True,
+                    rehold_on_release=True,
+                    label="multi-cell-bench",
+                )
+                self.assertTrue(acq["ok"], acq)
+                lid = acq["lease_id"]
+                self.assertIsNone(mgr._leases[lid].get("handoff_sentinel_pid"))
+
+                class _FakeStandby:
+                    pid = 999123
+
+                    def poll(self) -> int | None:
+                        return None
+
+                standby = _FakeStandby()
+                mgr._standby_procs[2] = standby  # type: ignore[assignment]
+                sent_cmds: list[str] = []
+
+                def _fake_send(proc: Any, cmd: str, *, timeout_sec: float = 5.0) -> tuple[bool, int, str]:
+                    sent_cmds.append(cmd)
+                    return True, 1024, ""
+
+                with mock.patch.object(mgr, "_send_proc_command", side_effect=_fake_send):
+                    # Active app present -> must NOT re-arm yet
+                    mgr.gpu_mem_mib = 4096
+                    mgr.gpu_util = 40
+                    _, busy_gpus, _, _ = mgr._query_nvidia_smi()
+                    busy_apps = [
+                        {
+                            "gpu_uuid": "GPU-22222222-2222-2222-2222-222222222222",
+                            "pid": 555001,
+                            "process_name": "python3",
+                            "used_memory_mib": 4096,
+                        }
+                    ]
+                    mgr._rearm_idle_lease_sentinels(
+                        busy_gpus, busy_apps, [(lid, 2, "GPU-22222222-2222-2222-2222-222222222222", 16384)]
+                    )
+                    self.assertEqual(sent_cmds, [])
+                    self.assertIsNone(mgr._leases[lid].get("handoff_sentinel_pid"))
+
+                    # Inter-subprocess gap: 0 apps, 109 MiB, 0% util -> MUST re-arm immediately
+                    mgr.gpu_mem_mib = 109
+                    mgr.gpu_util = 0
+                    _, idle_gpus, _, _ = mgr._query_nvidia_smi()
+                    mgr._rearm_idle_lease_sentinels(
+                        idle_gpus, [], [(lid, 2, "GPU-22222222-2222-2222-2222-222222222222", 16384)]
+                    )
+                    self.assertEqual(sent_cmds, ["HOLD 1024"])
+                    self.assertEqual(mgr._leases[lid]["handoff_sentinel_pid"], 999123)
+                    self.assertEqual(mgr._leases[lid]["handoff_sentinel_mib"], 1024)
+                    self.assertIn(999123, mgr._procs)
+                    self.assertNotIn(2, mgr._standby_procs)
             finally:
                 mgr.stop_watchdog()
 
