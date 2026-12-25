@@ -545,6 +545,7 @@ def create_sidecar_server(
                             worktree=str(data.get("worktree") or ""),
                             conversation_id=str(data.get("conversation_id") or ""),
                             owner_pid=data.get("owner_pid"),
+                            allow_build_in_lease=data.get("allow_build_in_lease", False) is True,
                             timeout_sec=data.get("timeout_sec", DEFAULT_TIMEOUT_SEC),
                             queue_timeout_sec=data.get("queue_timeout_sec"),
                             wait_sec=data.get("wait_sec", 0.0),
