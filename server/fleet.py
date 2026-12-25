@@ -65,6 +65,8 @@ from server.local_gpu import (
     _make_linux_pdeathsig_preexec,
     _pid_is_alive_non_zombie,
     _terminate_process_group,
+    detect_build_command_in_lease,
+    format_build_outside_lease_error,
 )
 from server.state import ReviewStateStore
 
@@ -1943,6 +1945,7 @@ class FleetManager:
         worktree: str = "",
         cwd: str = "",
         label: str = "",
+        allow_build_in_lease: bool = False,
     ) -> tuple[int | None, bool, str, dict[str, str]]:
         if not node_cfg.enabled:
             raise FleetValidationError(
@@ -1958,6 +1961,14 @@ class FleetManager:
             )
         if not cmd:
             raise FleetValidationError("cmd must be a non-empty list of strings", status_code=400, reason="invalid_cmd")
+        if pool == "gpu_exec" and not allow_build_in_lease:
+            build_reason = detect_build_command_in_lease(cmd)
+            if build_reason is not None:
+                raise FleetValidationError(
+                    format_build_outside_lease_error(build_reason, cmd),
+                    status_code=400,
+                    reason="build_in_lease_forbidden",
+                )
         bad_flag = _check_forbidden_flags(cmd, node_cfg.forbid_flags)
         if bad_flag:
             raise FleetValidationError(
@@ -2222,6 +2233,7 @@ class FleetManager:
         worktree: str = "",
         conversation_id: str = "",
         owner_pid: int | None = None,
+        allow_build_in_lease: bool = False,
         timeout_sec: float = DEFAULT_TIMEOUT_SEC,
         queue_timeout_sec: float | None = None,
         wait_sec: float = 0.0,
@@ -2320,6 +2332,7 @@ class FleetManager:
                 worktree=str(worktree or "").strip(),
                 cwd=str(cwd or "").strip(),
                 label=str(label or "").strip(),
+                allow_build_in_lease=bool(allow_build_in_lease),
             )
 
         records: list[tuple[_FleetJobRecord, int]] = []

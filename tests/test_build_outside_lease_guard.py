@@ -1,0 +1,265 @@
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import server.local_gpu as lg
+from server.fleet import FleetManager, FleetValidationError
+
+
+class _IdleWatchMockManager(lg.LocalGPUManager):
+    def __init__(
+        self,
+        *,
+        registry_path: Path,
+        idle_lease_warn_sec: float = 30.0,
+        idle_lease_mem_mib: int = 512,
+        idle_lease_poll_sec: float = 0.05,
+        enable_watchdog: bool = False,
+    ) -> None:
+        self.gpu_mem_mib = 109
+        self.gpu_util = 0
+        self.alive_pids: set[int] = set()
+        self.terminated_pids: list[int] = []
+        self._next_pid = 820000
+        super().__init__(
+            default_hold_mib=16384,
+            cache_ttl_sec=0.0,
+            registry_path=registry_path,
+            idle_lease_warn_sec=idle_lease_warn_sec,
+            idle_lease_mem_mib=idle_lease_mem_mib,
+            idle_lease_poll_sec=idle_lease_poll_sec,
+            enable_watchdog=enable_watchdog,
+        )
+
+    def _query_nvidia_smi(self) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], str]:
+        return (
+            True,
+            [
+                {
+                    "index": 2,
+                    "uuid": "GPU-22222222-2222-2222-2222-222222222222",
+                    "name": "NVIDIA Mock GPU",
+                    "pci_bus_id": "0000:03:00.0",
+                    "numa_node": 0,
+                    "memory_used_mib": self.gpu_mem_mib,
+                    "memory_free_mib": max(0, 24576 - self.gpu_mem_mib),
+                    "memory_total_mib": 24576,
+                    "utilization_gpu": self.gpu_util,
+                }
+            ],
+            [],
+            "",
+        )
+
+    def _spawn_holder(self, gpu_index: int, hold_mib: int) -> tuple[int, int]:
+        self._next_pid += 1
+        pid = self._next_pid
+        self.alive_pids.add(pid)
+        return pid, hold_mib
+
+    def _is_holder_alive(self, pid: int) -> bool:
+        return pid in self.alive_pids
+
+    def _is_owner_pid_alive(self, pid: int) -> bool:
+        return True
+
+    def _is_holder_controllable(self, pid: int) -> bool:
+        return False
+
+    def _terminate_holder(self, pid: int) -> None:
+        self.alive_pids.discard(pid)
+        self.terminated_pids.append(pid)
+
+    def _ensure_standby_holder_locked(self, gpu_index: int) -> None:
+        return None
+
+
+class BuildOutsideLeaseGuardTests(unittest.TestCase):
+    def test_detect_build_commands(self) -> None:
+        cases = [
+            (["python3", "scripts/dev/build.py", "--unit", "u1"], "build.py"),
+            (["./scripts/dev/build.py"], "build.py"),
+            (["cmake", "-B", "build"], "cmake"),
+            (["ninja", "-C", "build"], "ninja"),
+            (["make", "-j8"], "make"),
+            (["nvcc", "kernel.cu"], "nvcc"),
+            (["pip", "install", "-e", "."], "pip install"),
+            (["python3", "-m", "pip", "install", "torch"], "pip install"),
+            (["git", "checkout", "HEAD~1"], "git checkout"),
+            (["git", "-C", "/repo", "switch", "main"], "git switch"),
+            (["env", "FOO=1", "taskset", "-c", "0-3", "python3", "scripts/dev/build.py"], "build.py"),
+            (["taskset", "-c", "0-3", "cc", "kernel.c"], "cc"),
+            (["numactl", "--cpunodebind=0", "--membind=0", "--", "make", "-j"], "make"),
+            (["bash", "-c", "git checkout abc && python3 scripts/dev/build.py && python3 run.py"], "git checkout"),
+            (["sh", "-c", "cd /repo && ninja -C build"], "ninja"),
+        ]
+        for cmd, expected in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(lg.detect_build_command_in_lease(cmd), expected)
+
+    def test_allows_non_build_commands(self) -> None:
+        cases = [
+            ["python3", "scripts/run_bridgemoe.py", "--mode", "ar"],
+            ["python3", "scripts/run_bridgemoe.py", "--label", "build.py"],
+            ["python3", "-c", "print('cmake ninja build.py')"],
+            ["git", "status"],
+            ["pytest", "tests/dev/test_build.py"],
+            ["bash", "-c", "echo 'remember build.py' && python3 run.py"],
+            ["bash", "-c", "export FOO=1; python3 run.py"],
+        ]
+        for cmd in cases:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(lg.detect_build_command_in_lease(cmd))
+
+    def test_run_with_lease_rejects_build_before_sidecar(self) -> None:
+        args = argparse.Namespace(
+            url="http://127.0.0.1:9",
+            token="tok",
+            label="",
+            lease_id=None,
+            allow_idle=False,
+            claim_idle=False,
+            no_rehold=False,
+            allow_build_in_lease=False,
+            gpu=None,
+            numa_policy=None,
+            workload_class="default",
+            numa_bind=None,
+            wait=False,
+            wait_timeout=0.0,
+        )
+        err = io.StringIO()
+        with (
+            mock.patch.object(lg, "_sidecar_post_json") as post_mock,
+            redirect_stderr(err),
+        ):
+            rc = lg._run_with_lease(args, ["bash", "-c", "python3 scripts/dev/build.py"])
+        self.assertEqual(rc, 2)
+        self.assertIn("Build-Outside-Lease", err.getvalue())
+        self.assertIn("--allow-build-in-lease", err.getvalue())
+        post_mock.assert_not_called()
+
+    def test_fleet_gpu_exec_rejects_build_and_allows_cpu_build_and_escape_hatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "fleet.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "nodes": {
+                            "local-test": {
+                                "transport": "local",
+                                "gpu_indices": [0],
+                                "gpu_mode": "direct",
+                                "repo_root": td,
+                                "python_bin": "python3",
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mgr = FleetManager(config_path=cfg_path, data_dir=Path(td) / "data", register_colab_hook=False)
+            try:
+                with self.assertRaises(FleetValidationError) as ctx:
+                    mgr.submit_exec(
+                        node="local-test",
+                        pool="gpu_exec",
+                        cmd=["bash", "-c", "git checkout main && python3 scripts/dev/build.py"],
+                    )
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertEqual(ctx.exception.reason, "build_in_lease_forbidden")
+                self.assertIn("Build-Outside-Lease", str(ctx.exception))
+
+                cpu_res = mgr.submit_exec(
+                    node="local-test",
+                    pool="cpu_build",
+                    cmd=["bash", "-c", "true || cmake --version"],
+                )
+                self.assertTrue(cpu_res["ok"])
+
+                esc_res = mgr.submit_exec(
+                    node="local-test",
+                    pool="gpu_exec",
+                    cmd=["bash", "-c", "true || git checkout main"],
+                    allow_build_in_lease=True,
+                )
+                self.assertTrue(esc_res["ok"])
+            finally:
+                mgr.stop()
+
+    def test_idle_lease_watchdog_warns_non_destructively_and_clears_on_activity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            reg = Path(td) / "holders.json"
+            mgr = _IdleWatchMockManager(
+                registry_path=reg,
+                idle_lease_warn_sec=30.0,
+                idle_lease_mem_mib=512,
+                enable_watchdog=False,
+            )
+            try:
+                acq = mgr.acquire_lease(
+                    gpu_index=2,
+                    owner_pid=os.getpid(),
+                    held_only=False,
+                    label="bisect-wrapper",
+                )
+                self.assertTrue(acq["ok"], acq)
+                lid = acq["lease_id"]
+
+                # Sample 1: t=100 -> idle starts, no warning yet
+                _, raw_gpus, _, _ = mgr._query_nvidia_smi()
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    emitted = mgr._evaluate_idle_leases(raw_gpus, now_mono=100.0)
+                self.assertEqual(emitted, [])
+                self.assertEqual(err.getvalue(), "")
+
+                # Sample 2: t=125 -> 25s <= 30s, still no warning
+                with redirect_stderr(err):
+                    emitted = mgr._evaluate_idle_leases(raw_gpus, now_mono=125.0)
+                self.assertEqual(emitted, [])
+                self.assertIsNone(mgr._leases[lid].get("idle_lease_warning"))
+
+                # Sample 3: t=131 -> 31s > 30s, emits structured warning & attaches telemetry
+                with redirect_stderr(err):
+                    emitted = mgr._evaluate_idle_leases(raw_gpus, now_mono=131.0)
+                self.assertEqual(len(emitted), 1)
+                self.assertIn("[local-gpu] IDLE_LEASE_WARNING ", err.getvalue())
+                self.assertTrue(mgr._leases[lid]["idle_lease_warning"]["active"])
+                # Non-destructive: lease remains active!
+                self.assertIn(lid, mgr._leases)
+                state = mgr.get_state(force=True)
+                gpu2 = next(g for g in state["gpus"] if g["index"] == 2)
+                self.assertTrue(gpu2["is_leased"])
+                self.assertTrue(gpu2["lease"]["idle_lease_warning"]["active"])
+                self.assertTrue(gpu2["holder"]["idle_lease_warning"]["active"])
+
+                # Sample 4: t=145 -> still idle, does NOT spam stderr again
+                err2 = io.StringIO()
+                with redirect_stderr(err2):
+                    emitted2 = mgr._evaluate_idle_leases(raw_gpus, now_mono=145.0)
+                self.assertEqual(emitted2, [])
+                self.assertEqual(err2.getvalue(), "")
+
+                # Sample 5: GPU becomes active (2048 MiB, 85% util) -> warning clears
+                mgr.gpu_mem_mib = 2048
+                mgr.gpu_util = 85
+                _, active_gpus, _, _ = mgr._query_nvidia_smi()
+                mgr._evaluate_idle_leases(active_gpus, now_mono=150.0)
+                self.assertIsNone(mgr._leases[lid].get("idle_lease_warning"))
+                self.assertNotIn(lid, mgr._lease_idle_since)
+            finally:
+                mgr.stop_watchdog()
+
+
+if __name__ == "__main__":
+    unittest.main()

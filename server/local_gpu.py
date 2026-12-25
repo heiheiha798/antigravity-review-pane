@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -21,7 +22,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -33,6 +34,9 @@ DEFAULT_CACHE_TTL_SEC = 3.0
 DEFAULT_SPAWN_TIMEOUT_SEC = 8.0
 DEFAULT_TERMINATE_TIMEOUT_SEC = 3.0
 DEFAULT_WATCHDOG_INTERVAL_SEC = 0.5
+DEFAULT_IDLE_LEASE_WARN_SEC = 30.0
+DEFAULT_IDLE_LEASE_MEM_MIB = 512
+DEFAULT_IDLE_LEASE_POLL_SEC = 2.0
 DEFAULT_DRAIN_TIMEOUT_SEC = 3.0
 DEFAULT_DRAIN_POLL_SEC = 0.1
 DEFAULT_INLINE_REHOLD_WAIT_SEC = 2.0
@@ -127,6 +131,297 @@ VALID_NUMA_POLICIES: tuple[str, ...] = ("one-per-numa", "spread", "any")
 VALID_WORKLOAD_CLASSES: tuple[str, ...] = ("default", "benchmark", "verify")
 MAX_HTTP_ACQUIRE_WAIT_SEC = 25.0
 ENV_ALLOW_UNHELD_GPU_WHEN_HELD = "REVIEW_PANE_ALLOW_UNHELD_GPU_WHEN_HELD"
+ENV_IDLE_LEASE_WARN_SEC = "REVIEW_PANE_IDLE_LEASE_WARN_SEC"
+ENV_IDLE_LEASE_MEM_MIB = "REVIEW_PANE_IDLE_LEASE_MEM_MIB"
+
+_BUILD_EXECUTABLES = frozenset(
+    {"cmake", "ninja", "make", "gmake", "nvcc", "cc", "gcc", "g++", "clang", "clang++", "rustc", "cargo", "bazel"}
+)
+_GIT_MUTATING_SUBCMDS = frozenset({"checkout", "switch", "rebase", "merge", "cherry-pick"})
+_SHELL_EXECUTABLES = frozenset({"sh", "bash", "zsh"})
+
+
+def _env_idle_lease_warn_sec() -> float:
+    raw = os.environ.get(ENV_IDLE_LEASE_WARN_SEC, "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0.0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_IDLE_LEASE_WARN_SEC
+
+
+def _env_idle_lease_mem_mib() -> int:
+    raw = os.environ.get(ENV_IDLE_LEASE_MEM_MIB, "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_IDLE_LEASE_MEM_MIB
+
+
+def _is_env_assignment(token: str) -> bool:
+    if len(token) < 3 or "=" not in token:
+        return False
+    name = token.split("=", 1)[0]
+    if not name or not (name[0].isalpha() or name[0] == "_"):
+        return False
+    return all(ch.isalnum() or ch == "_" for ch in name)
+
+
+def _split_shell_segments(script: str) -> list[str]:
+    """Split a shell command string on unquoted separators (; && || | newline)."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                buf.append(script[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(script[i + 1])
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in (";", "\n"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            i += 1
+            continue
+        if ch == "&" and i + 1 < n and script[i + 1] == "&":
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            i += 2
+            continue
+        if ch == "|":
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            i += 2 if (i + 1 < n and script[i + 1] == "|") else 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+_SIMPLE_WRAPPERS = frozenset({"nohup", "time", "setsid", "sudo", "command", "exec"})
+_WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "-C", "-S"}),
+    "taskset": frozenset({"-c", "--cpu-list"}),
+    "numactl": frozenset(
+        {
+            "--cpunodebind",
+            "--membind",
+            "--physcpubind",
+            "--interleave",
+            "--preferred",
+            "-N",
+            "-m",
+            "-C",
+            "-i",
+            "-p",
+        }
+    ),
+    "nice": frozenset({"-n"}),
+    "ionice": frozenset({"-n", "-c"}),
+    "timeout": frozenset({"-s", "-k", "--signal", "--kill-after"}),
+}
+
+
+def _consume_wrapper_options(toks: list[str], exe: str) -> None:
+    """Drop one wrapper executable and its options in place."""
+    toks.pop(0)
+    value_flags = _WRAPPER_VALUE_FLAGS.get(exe, frozenset())
+    allow_env = exe == "env"
+    saw_cpu_list = False
+    while toks:
+        cur = toks[0]
+        if cur == "--":
+            toks.pop(0)
+            return
+        if cur in value_flags and len(toks) >= 2:
+            if exe == "taskset":
+                saw_cpu_list = True
+            del toks[:2]
+            continue
+        if exe == "taskset" and (cur.startswith("-c") or cur.startswith("--cpu-list=")):
+            saw_cpu_list = True
+            toks.pop(0)
+            continue
+        if cur.startswith("-") or (allow_env and _is_env_assignment(cur)):
+            toks.pop(0)
+            continue
+        break
+    if (
+        exe == "taskset"
+        and not saw_cpu_list
+        and len(toks) > 1
+        and all(c in "0123456789abcdefABCDEFxX,-" for c in toks[0])
+    ):
+        toks.pop(0)
+    elif exe == "timeout" and toks:
+        toks.pop(0)
+
+
+def _skip_wrapper_prefix(tokens: Sequence[str]) -> list[str]:
+    """Strip common transparent wrappers (env, numactl, taskset, nice, timeout, KEY=VAL)."""
+    toks = [t for t in tokens if t]
+    while toks:
+        while toks and (_is_env_assignment(toks[0]) or toks[0] in ("(", "{")):
+            toks.pop(0)
+        while toks and toks[0].startswith("(") and len(toks[0]) > 1:
+            toks[0] = toks[0][1:]
+        if not toks:
+            break
+        exe = os.path.basename(toks[0])
+        if exe in _SIMPLE_WRAPPERS or exe in _WRAPPER_VALUE_FLAGS:
+            _consume_wrapper_options(toks, exe)
+            continue
+        break
+    return [t.rstrip(")") if t.endswith(")") and "(" not in t else t for t in toks]
+
+
+def _detect_pip_install(args: Sequence[str]) -> str | None:
+    i = 0
+    while i < len(args):
+        cur = args[i]
+        if cur == "--":
+            i += 1
+            break
+        if cur in ("--python", "--proxy", "--retries", "--timeout", "--exists-action", "--trusted-host", "--cert", "--client-cert", "--cache-dir", "--log") and i + 1 < len(args):
+            i += 2
+            continue
+        if cur.startswith("-"):
+            i += 1
+            continue
+        return "pip install" if cur == "install" else None
+    return None
+
+
+def _detect_python_build(toks: Sequence[str]) -> str | None:
+    i = 1
+    while i < len(toks):
+        cur = toks[i]
+        if cur == "--":
+            i += 1
+            break
+        if cur == "-c" or cur.startswith("-c"):
+            return None
+        if cur == "-m":
+            if i + 1 >= len(toks):
+                return None
+            mod = toks[i + 1]
+            if mod == "build":
+                return "python -m build"
+            if mod == "pip":
+                return _detect_pip_install(toks[i + 2 :])
+            return None
+        if cur in ("-W", "-X", "--check-hash-based-pycs"):
+            i += 2
+            continue
+        if cur.startswith("-"):
+            i += 1
+            continue
+        break
+    if i < len(toks) and os.path.basename(toks[i]) == "build.py":
+        return "build.py"
+    return None
+
+
+def _detect_git_mutating(args: Sequence[str]) -> str | None:
+    i = 0
+    while i < len(args):
+        cur = args[i]
+        if cur == "--":
+            i += 1
+            break
+        if cur in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env") and i + 1 < len(args):
+            i += 2
+            continue
+        if cur.startswith("-"):
+            i += 1
+            continue
+        return f"git {cur}" if cur in _GIT_MUTATING_SUBCMDS else None
+    return None
+
+
+def detect_build_command_in_lease(command: Sequence[str]) -> str | None:
+    """Return a concise reason string if ``command`` invokes a build/compile/checkout step."""
+    toks = _skip_wrapper_prefix(command)
+    if not toks:
+        return None
+    exe = os.path.basename(toks[0])
+    if exe in _BUILD_EXECUTABLES:
+        return exe
+    if exe == "build.py":
+        return "build.py"
+    if exe.startswith("python"):
+        return _detect_python_build(toks)
+    if exe == "pip" or exe.startswith("pip3"):
+        return _detect_pip_install(toks[1:])
+    if exe == "uv" and len(toks) >= 2 and toks[1] == "pip":
+        return _detect_pip_install(toks[2:])
+    if exe == "git":
+        return _detect_git_mutating(toks[1:])
+    if exe in _SHELL_EXECUTABLES:
+        i = 1
+        while i < len(toks):
+            cur = toks[i]
+            if (cur == "-c" or (cur.startswith("-") and cur != "--" and "c" in cur[1:])) and i + 1 < len(toks):
+                for seg in _split_shell_segments(toks[i + 1]):
+                    try:
+                        seg_tokens = shlex.split(seg)
+                    except ValueError:
+                        seg_tokens = seg.split()
+                    hit = detect_build_command_in_lease(seg_tokens)
+                    if hit is not None:
+                        return hit
+                return None
+            if cur == "--" or not cur.startswith("-"):
+                break
+            i += 1
+    return None
+
+
+def format_build_outside_lease_error(reason: str, command: Sequence[str]) -> str:
+    snippet = " ".join(command[:6])
+    if len(snippet) > 120:
+        snippet = snippet[:117] + "..."
+    return (
+        f"Build-Outside-Lease guard rejected command ({reason}): {snippet!r}. "
+        "Compile/checkout FIRST without holding a GPU lease, then acquire "
+        "--run / gpu_exec ONLY around the GPU execution step. "
+        "Pass --allow-build-in-lease (or allow_build_in_lease=True) only if "
+        "compilation genuinely requires a GPU lease."
+    )
 
 
 def _allow_unheld_gpu_when_held() -> bool:
@@ -1067,6 +1362,9 @@ class LocalGPUManager:
         pending_rehold_poll_sec: float = DEFAULT_PENDING_REHOLD_POLL_SEC,
         handoff_sentinel_mib: int = DEFAULT_HANDOFF_SENTINEL_MIB,
         handoff_poll_sec: float = DEFAULT_HANDOFF_POLL_SEC,
+        idle_lease_warn_sec: float | None = None,
+        idle_lease_mem_mib: int | None = None,
+        idle_lease_poll_sec: float = DEFAULT_IDLE_LEASE_POLL_SEC,
         enable_warm_standby: bool | None = None,
         enable_watchdog: bool = True,
         on_state_change: Callable[[], None] | None = None,
@@ -1103,6 +1401,15 @@ class LocalGPUManager:
         self.pending_rehold_poll_sec = max(0.01, float(pending_rehold_poll_sec))
         self.handoff_sentinel_mib = max(0, int(handoff_sentinel_mib))
         self.handoff_poll_sec = max(0.01, float(handoff_poll_sec))
+        self.idle_lease_warn_sec = max(
+            0.0,
+            _env_idle_lease_warn_sec() if idle_lease_warn_sec is None else float(idle_lease_warn_sec),
+        )
+        self.idle_lease_mem_mib = max(
+            0,
+            _env_idle_lease_mem_mib() if idle_lease_mem_mib is None else int(idle_lease_mem_mib),
+        )
+        self.idle_lease_poll_sec = max(0.01, float(idle_lease_poll_sec))
         self._enable_warm_standby = (
             (type(self)._spawn_holder is LocalGPUManager._spawn_holder)
             if enable_warm_standby is None
@@ -1125,6 +1432,8 @@ class LocalGPUManager:
         self._procs: dict[int, subprocess.Popen[Any]] = {}
         self._standby_procs: dict[int, subprocess.Popen[Any]] = {}
         self._cached_raw: tuple[float, bool, list[dict[str, Any]], list[dict[str, Any]], str] | None = None
+        self._lease_idle_since: dict[str, float] = {}
+        self._last_idle_check_mono: float = 0.0
 
         self._watchdog_wake = threading.Event()
         self._watchdog_stop = threading.Event()
@@ -1787,10 +2096,90 @@ class LocalGPUManager:
         # 4. Only same-UID processes / draining memory remain -> keep waiting
         return False
 
+    def _evaluate_idle_leases(
+        self,
+        raw_gpus: list[dict[str, Any]],
+        *,
+        now_mono: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Non-destructive idle-GPU lease check; emits structured warnings without killing."""
+        check_now = time.monotonic() if now_mono is None else float(now_mono)
+        gpu_by_idx = {int(g.get("index", -1)): g for g in raw_gpus}
+        emitted: list[dict[str, Any]] = []
+        changed = False
+        with self._lock:
+            active_ids = set(self._leases.keys())
+            for stale_lid in list(self._lease_idle_since.keys()):
+                if stale_lid not in active_ids:
+                    self._lease_idle_since.pop(stale_lid, None)
+            if self.idle_lease_warn_sec <= 0.0:
+                return []
+            for lid, lease in self._leases.items():
+                gpu_idx = int(lease.get("gpu_index", -1))
+                gpu = gpu_by_idx.get(gpu_idx)
+                if gpu is None:
+                    continue
+                lease_uuid = str(lease.get("uuid") or "")
+                gpu_uuid = str(gpu.get("uuid") or "")
+                if lease_uuid and gpu_uuid and lease_uuid != gpu_uuid:
+                    continue
+                mem_used = _safe_int(gpu.get("memory_used_mib"), 0)
+                util_gpu = _safe_int(gpu.get("utilization_gpu"), 0)
+                is_idle = mem_used < self.idle_lease_mem_mib and util_gpu == 0
+                if is_idle:
+                    idle_since = self._lease_idle_since.setdefault(lid, check_now)
+                    idle_sec = max(0.0, check_now - idle_since)
+                    if idle_sec > self.idle_lease_warn_sec:
+                        prev = lease.get("idle_lease_warning")
+                        already_active = isinstance(prev, dict) and bool(prev.get("active"))
+                        warned_at = (
+                            str(prev.get("warned_at") or "")
+                            if already_active
+                            else ""
+                        ) or _utc_now_iso()
+                        warning = {
+                            "active": True,
+                            "gpu_index": gpu_idx,
+                            "lease_id": lid,
+                            "memory_used_mib": mem_used,
+                            "utilization_gpu": util_gpu,
+                            "idle_sec": round(idle_sec, 1),
+                            "threshold_sec": self.idle_lease_warn_sec,
+                            "mem_threshold_mib": self.idle_lease_mem_mib,
+                            "warned_at": warned_at,
+                            "message": (
+                                f"GPU {gpu_idx} held by lease {lid} has been idle "
+                                f"({mem_used} MiB < {self.idle_lease_mem_mib} MiB, 0% util) "
+                                f"for {idle_sec:.1f}s > {self.idle_lease_warn_sec:.1f}s. "
+                                "Possible Build-Outside-Lease violation (compilation inside lease)."
+                            ),
+                        }
+                        lease["idle_lease_warning"] = warning
+                        if not already_active:
+                            emitted.append(dict(warning))
+                            changed = True
+                else:
+                    self._lease_idle_since.pop(lid, None)
+                    if lease.pop("idle_lease_warning", None) is not None:
+                        changed = True
+
+        for warning in emitted:
+            sys.stderr.write(
+                f"[local-gpu] IDLE_LEASE_WARNING {json.dumps(warning, ensure_ascii=False)}\n"
+            )
+            sys.stderr.flush()
+        if changed and self._on_state_change:
+            try:
+                self._on_state_change()
+            except Exception:
+                pass
+        return emitted
+
     def _watchdog_loop(self) -> None:
         while not self._watchdog_stop.is_set():
             with self._lock:
                 if not self._leases and not self._pending_reholds:
+                    self._lease_idle_since.clear()
                     if self._watchdog_thread is threading.current_thread():
                         self._watchdog_thread = None
                     return
@@ -1816,9 +2205,13 @@ class LocalGPUManager:
                     for lid, lease in self._leases.items()
                     if isinstance(lease.get("owner_pid"), int) and lease["owner_pid"] > 1
                 ]
+                has_any_leases = bool(self._leases)
 
+            sampled_gpus_for_idle: list[dict[str, Any]] | None = None
             if sentinel_leases and not self._watchdog_stop.is_set():
                 ok_s, raw_gpus_s, raw_apps_s, _err_s = self._get_raw_smi(force=True)
+                if ok_s:
+                    sampled_gpus_for_idle = raw_gpus_s
                 our_uid = self._get_our_uid()
                 for lid, gpu_idx, gpu_uuid, sentinel_pid, want_rehold in sentinel_leases:
                     if self._watchdog_stop.is_set():
@@ -1890,6 +2283,27 @@ class LocalGPUManager:
                                 f"[local-gpu] watchdog reap error for lease {lid}: {exc}\n"
                             )
 
+            now_idle_mono = time.monotonic()
+            if (
+                has_any_leases
+                and self.idle_lease_warn_sec > 0.0
+                and not self._watchdog_stop.is_set()
+                and (
+                    sampled_gpus_for_idle is not None
+                    or (now_idle_mono - self._last_idle_check_mono) >= self.idle_lease_poll_sec
+                )
+            ):
+                if sampled_gpus_for_idle is None:
+                    ok_i, raw_gpus_i, _raw_apps_i, _err_i = self._get_raw_smi(force=True)
+                    if ok_i:
+                        sampled_gpus_for_idle = raw_gpus_i
+                self._last_idle_check_mono = now_idle_mono
+                if sampled_gpus_for_idle is not None:
+                    try:
+                        self._evaluate_idle_leases(sampled_gpus_for_idle, now_mono=now_idle_mono)
+                    except Exception as exc:
+                        sys.stderr.write(f"[local-gpu] idle-lease watchdog error: {exc}\n")
+
             with self._lock:
                 pending_keys = list(self._pending_reholds.keys())
 
@@ -1928,6 +2342,7 @@ class LocalGPUManager:
                     isinstance(lease.get("owner_pid"), int) and lease["owner_pid"] > 1
                     for lease in self._leases.values()
                 )
+                has_idle_watch = bool(self._leases) and self.idle_lease_warn_sec > 0.0
                 self._watchdog_wake.clear()
 
             waits: list[float] = []
@@ -1937,6 +2352,8 @@ class LocalGPUManager:
                 waits.append(self.pending_rehold_poll_sec)
             if has_watched_pid:
                 waits.append(self.watchdog_interval_sec)
+            if has_idle_watch:
+                waits.append(self.idle_lease_poll_sec)
             if waits:
                 self._watchdog_wake.wait(timeout=min(waits))
             else:
@@ -2848,6 +3265,7 @@ class LocalGPUManager:
                     "worktree": lease_entry.get("worktree") or "",
                     "workload_class": lease_entry.get("workload_class") or "default",
                     "draining": bool(lease_entry.get("draining", False)),
+                    "idle_lease_warning": lease_entry.get("idle_lease_warning"),
                     "numa_node": lease_entry.get("numa_node"),
                     "pci_bus_id": lease_entry.get("pci_bus_id") or "",
                 }
@@ -4896,6 +5314,13 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
     if not cmd:
         sys.stderr.write("[local-gpu] --run requires a command after '--'\n")
         return 2
+    if not bool(getattr(args, "allow_build_in_lease", False)):
+        build_reason = detect_build_command_in_lease(cmd)
+        if build_reason is not None:
+            sys.stderr.write(
+                f"[local-gpu] ERROR: {format_build_outside_lease_error(build_reason, cmd)}\n"
+            )
+            return 2
 
     wait_enabled = bool(getattr(args, "wait", False))
     try:
@@ -5317,6 +5742,11 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-idle", action="store_true", help="Allow borrowing unheld idle GPU (--run)")
     parser.add_argument("--claim-idle", action="store_true", help="Allow borrowing unheld idle GPU AND claim/re-hold it on release (--run)")
     parser.add_argument("--no-rehold", action="store_true", help="Do not re-hold GPU on release (--run)")
+    parser.add_argument(
+        "--allow-build-in-lease",
+        action="store_true",
+        help="Escape hatch: bypass the Build-Outside-Lease guard for build/compile/checkout commands (--run)",
+    )
     parser.add_argument(
         "--numa-policy",
         choices=VALID_NUMA_POLICIES,
