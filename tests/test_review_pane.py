@@ -7728,5 +7728,202 @@ class TestColabSetup(unittest.TestCase):
             colab_info.clear_colab_telemetry()
 
 
+class TestSubagentBackgroundTaskVisibility(unittest.TestCase):
+    def test_merge_running_tasks_provenance_ordering_and_dedup(self) -> None:
+        from server.engine import _merge_running_tasks_with_subagents
+
+        main_tasks = [
+            {"id": "proc-10-a", "task_id": "task-10", "step_index": 10, "pid": 100, "summary": "main task"},
+        ]
+        subs = [
+            {"id": "sub-run", "source": "agy", "role": "B Runner", "subagent_state": "running"},
+            {"id": "sub-wait-b", "source": "agy", "role": "Z Eval", "subagent_state": "waiting_task"},
+            {"id": "sub-wait-a", "source": "agy", "role": "A Eval", "subagent_state": "waiting_task"},
+            {"id": "dsh-1", "source": "dsh", "role": "DS Reviewer", "subagent_state": "running"},
+        ]
+        live_by_cid = {
+            "main-sid": list(main_tasks),
+            "sub-wait-a": [
+                {"id": "proc-259-x", "task_id": "task-259", "step_index": 259, "pid": 201, "summary": "eval A"},
+                {"id": "proc-259-x", "task_id": "task-259", "step_index": 259, "pid": 201, "summary": "eval A dup"},
+            ],
+            "sub-wait-b": [
+                {"id": "proc-111-y", "task_id": "task-111", "step_index": 111, "pid": 202, "summary": "eval B"},
+            ],
+            "sub-run": [
+                {"id": "proc-5-z", "task_id": "task-5", "step_index": 5, "pid": 203, "summary": "runner"},
+            ],
+            "dsh-1": [
+                {"id": "proc-9-d", "task_id": "task-9", "step_index": 9, "pid": 204, "summary": "dsh ignore"},
+            ],
+        }
+        merged = _merge_running_tasks_with_subagents(
+            "main-sid",
+            main_tasks,
+            subs,
+            live_by_cid,
+            proc_authoritative=True,
+        )
+        self.assertEqual([t["id"] for t in merged], ["proc-10-a", "proc-259-x", "proc-111-y", "proc-5-z"])
+        self.assertEqual(merged[0]["owner_scope"], "main")
+        self.assertEqual(merged[0]["subagent_id"], "")
+        self.assertEqual(merged[1]["owner_scope"], "subagent")
+        self.assertEqual(merged[1]["subagent_id"], "sub-wait-a")
+        self.assertEqual(merged[1]["subagent_role"], "A Eval")
+        self.assertEqual(merged[1]["subagent_state"], "waiting_task")
+        self.assertEqual(merged[3]["subagent_state"], "running")
+
+        # step_index=0 must sort ahead of missing step_index=None; cid == active_sid excluded.
+        live_edge = {
+            "sub-wait-a": [
+                {"id": "proc-none", "task_id": "t-none", "step_index": None, "pid": 300, "summary": "none"},
+                {"id": "proc-zero", "task_id": "t-zero", "step_index": 0, "pid": 301, "summary": "zero"},
+            ],
+            "main-sid": [
+                {"id": "proc-self", "task_id": "t-self", "step_index": 1, "pid": 302, "summary": "self"},
+            ],
+        }
+        subs_edge = [
+            {"id": "main-sid", "source": "agy", "role": "Self", "subagent_state": "running"},
+            {"id": "sub-wait-a", "source": "agy", "role": "A Eval", "subagent_state": "waiting_task"},
+        ]
+        merged_edge = _merge_running_tasks_with_subagents("main-sid", [], subs_edge, live_edge, proc_authoritative=True)
+        self.assertEqual([t["id"] for t in merged_edge], ["proc-zero", "proc-none"])
+
+        # proc_authoritative=False returns only main tasks.
+        merged_non_auth = _merge_running_tasks_with_subagents("main-sid", main_tasks, subs, live_by_cid, proc_authoritative=False)
+        self.assertEqual([t["id"] for t in merged_non_auth], ["proc-10-a"])
+
+    def test_snapshot_and_disk_cache_include_subagent_tasks_and_isolate_unread_watermark(self) -> None:
+        from server import engine as eng
+
+        live_by_cid = {
+            "parent-1": [
+                {"id": "proc-2-m", "task_id": "task-2", "step_index": 2, "pid": 11, "summary": "main old"},
+                {"id": "proc-8-m", "task_id": "task-8", "step_index": 8, "pid": 12, "summary": "main new"},
+            ],
+            "child-1": [
+                {"id": "proc-259-c", "task_id": "task-259", "step_index": 259, "pid": 21, "summary": "a800 28-cell eval"},
+            ],
+        }
+        child_subs = [
+            {
+                "id": "child-1",
+                "source": "agy",
+                "role": "A800 Eval (Helium)",
+                "run_state": "RUN_STATE_RUNNING",
+                "subagent_state": "waiting_task",
+                "subagent_state_label": "等待后台任务",
+                "background_tasks": [{"task_id": "task-259", "pid": 21, "summary": "a800 28-cell eval"}],
+                "update_time": "2026-12-26T08:15:00Z",
+            }
+        ]
+        transcript_stub = {
+            "file_size": 100,
+            "latest_step": 10,
+            "latest_timestamp": "",
+            "focus": "",
+            "focus_time": "",
+            "steps": [],
+            "running_tasks": [],
+            "inferred_repos": [],
+        }
+
+        with (
+            mock.patch.object(eng, "_resolve_session_and_repo", return_value=([], "parent-1", [], "", transcript_stub)),
+            mock.patch.object(eng, "get_session_meta", return_value={"title": "Main", "run_state": "RUN_STATE_RUNNING"}),
+            mock.patch.object(eng, "probe_live_run_command_tasks_by_conversation", return_value=(True, live_by_cid)),
+            mock.patch.object(eng, "list_running_child_subagents", return_value=child_subs),
+            mock.patch.object(eng, "list_running_dsh_subagents", return_value=[]),
+            mock.patch.object(eng, "get_live_colab_sessions", return_value={"active_count": 0, "occupied_count": 0, "idle_count": 0}),
+            mock.patch.object(eng.LOCAL_GPU_MANAGER, "get_state", return_value={}),
+            mock.patch.object(eng.FLEET_MANAGER, "get_snapshot", return_value={"ok": True, "nodes": {}}),
+            mock.patch.object(eng.STORE, "get_watermark", return_value={"last_reviewed_step": 5}),
+        ):
+            snap = eng.build_local_snapshot(session_id="parent-1")
+
+        self.assertEqual(snap["counts"]["running_tasks"], 3)
+        # Only main task step 8 > watermark step 5; child task step 259 must NOT inflate unread_timeline.
+        self.assertEqual(snap["counts"]["unread_timeline"], 1)
+        tasks = snap["transcript"]["running_tasks"]
+        self.assertEqual([t["owner_scope"] for t in tasks], ["main", "main", "subagent"])
+        self.assertEqual(tasks[2]["subagent_role"], "A800 Eval (Helium)")
+        self.assertEqual(tasks[2]["subagent_state"], "waiting_task")
+
+        # Disk-cache refresh path must behave identically.
+        cached_snap = {
+            "active_session_id": "parent-1",
+            "active_repo_path": "",
+            "transcript": {"running_tasks": []},
+            "counts": {"running_tasks": 0, "running_subagents": 0, "unread_timeline": 0},
+            "subagents": [],
+        }
+        bg = eng.BackgroundSnapshotEngine()
+        with (
+            mock.patch.object(eng.STORE, "get_cached_snapshot", return_value=(cached_snap, 0.0)),
+            mock.patch.object(eng.STORE, "get_watermark", return_value={"last_reviewed_step": 5}),
+            mock.patch.object(eng, "probe_live_run_command_tasks_by_conversation", return_value=(True, live_by_cid)),
+            mock.patch.object(eng, "list_running_child_subagents", return_value=child_subs),
+            mock.patch.object(eng, "list_running_dsh_subagents", return_value=[]),
+            mock.patch.object(eng, "get_live_colab_sessions", return_value={"active_count": 0, "occupied_count": 0, "idle_count": 0}),
+            mock.patch.object(eng.LOCAL_GPU_MANAGER, "get_state", return_value={}),
+            mock.patch.object(eng.FLEET_MANAGER, "get_snapshot", return_value={"ok": True, "nodes": {}}),
+            mock.patch.object(eng.SELF_UPDATE_MANAGER, "get_state", return_value={}),
+        ):
+            payload = json.loads(bg.get_instant_bytes(session_id="parent-1").decode("utf-8"))
+
+        self.assertEqual(payload["counts"]["running_tasks"], 3)
+        self.assertEqual(payload["counts"]["running_subagents"], 1)
+        self.assertEqual(payload["counts"]["unread_timeline"], 1)
+        self.assertEqual(payload["transcript"]["running_tasks"][2]["subagent_id"], "child-1")
+
+        # Disk-cache refresh with proc_ok=False must drop stale cached subagent tasks.
+        stale_cached = {
+            "active_session_id": "parent-1",
+            "active_repo_path": "",
+            "transcript": {
+                "running_tasks": [
+                    {"id": "proc-8-m", "step_index": 8, "owner_scope": "main", "pid": 12},
+                    {"id": "proc-259-c", "step_index": 259, "owner_scope": "subagent", "subagent_id": "child-1", "pid": 21},
+                ]
+            },
+            "counts": {"running_tasks": 2, "running_subagents": 1, "unread_timeline": 2},
+            "subagents": child_subs,
+        }
+        bg2 = eng.BackgroundSnapshotEngine()
+        with (
+            mock.patch.object(eng.STORE, "get_cached_snapshot", return_value=(stale_cached, 0.0)),
+            mock.patch.object(eng.STORE, "get_watermark", return_value={"last_reviewed_step": 5}),
+            mock.patch.object(eng, "probe_live_run_command_tasks_by_conversation", return_value=(False, {})),
+            mock.patch.object(eng, "list_running_child_subagents", return_value=[]),
+            mock.patch.object(eng, "list_running_dsh_subagents", return_value=[]),
+            mock.patch.object(eng, "get_live_colab_sessions", return_value={"active_count": 0, "occupied_count": 0, "idle_count": 0}),
+            mock.patch.object(eng.LOCAL_GPU_MANAGER, "get_state", return_value={}),
+            mock.patch.object(eng.FLEET_MANAGER, "get_snapshot", return_value={"ok": True, "nodes": {}}),
+            mock.patch.object(eng.SELF_UPDATE_MANAGER, "get_state", return_value={}),
+        ):
+            payload_no_proc = json.loads(bg2.get_instant_bytes(session_id="parent-1").decode("utf-8"))
+        self.assertEqual(payload_no_proc["counts"]["running_tasks"], 1)
+        self.assertEqual(payload_no_proc["counts"]["running_subagents"], 0)
+        self.assertEqual(payload_no_proc["counts"]["unread_timeline"], 1)
+        self.assertEqual([t["owner_scope"] for t in payload_no_proc["transcript"]["running_tasks"]], ["main"])
+
+        # Fingerprint must change on task provenance or Fleet remote GPU occupancy changes.
+        fp_base = eng._snapshot_fingerprint(snap)
+        snap_fleet = json.loads(json.dumps(snap))
+        snap_fleet["fleet"] = {
+            "ok": True,
+            "nodes": {"a800": {"enabled": True, "ssh_master": "down", "remote_gpu_state": "held", "external_gpu_holders": [{"gpu_index": 0, "pid": 1, "mib": 49152, "started_at": "2026-12-26T08:15:53Z"}]}},
+        }
+        self.assertNotEqual(fp_base, eng._snapshot_fingerprint(snap_fleet))
+
+        snap_prov = json.loads(json.dumps(snap))
+        snap_prov["transcript"]["running_tasks"][2]["subagent_role"] = "Renamed Role"
+        self.assertNotEqual(fp_base, eng._snapshot_fingerprint(snap_prov))
+
+        dist_html = Path(__file__).resolve().parent.parent / "dist" / "sidecar.html"
+        self.assertIn("子 Agent · ", dist_html.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
