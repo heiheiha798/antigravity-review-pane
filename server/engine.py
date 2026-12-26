@@ -42,7 +42,6 @@ from server.github_info import get_cached_github_data, get_github_data
 from server.local_gpu import LOCAL_GPU_MANAGER
 from server.pr_state import PRStateTracker
 from server.proc_tasks import (
-    probe_live_run_command_tasks,
     probe_live_run_command_tasks_by_conversation,
     proc_tasks_fingerprint,
 )
@@ -174,6 +173,82 @@ def _resolve_session_and_repo(
     return sessions, active_sid, repos, active_repo, transcript_data
 
 
+def _merge_running_tasks_with_subagents(
+    active_sid: str,
+    main_tasks: list[dict[str, Any]],
+    running_subagents: list[dict[str, Any]],
+    live_proc_by_cid: dict[str, list[dict[str, Any]]] | None,
+    *,
+    proc_authoritative: bool,
+) -> list[dict[str, Any]]:
+    """Combine main-session tasks with live `/proc` background tasks from active child subagents."""
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, int]] = set()
+
+    for raw in main_tasks:
+        t = dict(raw)
+        t["owner_scope"] = "main"
+        t["subagent_id"] = ""
+        t["subagent_role"] = ""
+        t["subagent_state"] = ""
+        key = ("main", "", str(t.get("id") or t.get("task_id") or ""), int(t.get("pid") or 0))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(t)
+
+    if not proc_authoritative or not live_proc_by_cid or not running_subagents:
+        return merged
+
+    state_rank = {"waiting_task": 0, "running": 1, "waiting": 2, "cancelling": 3}
+    child_subs: list[dict[str, Any]] = []
+    seen_cids: set[str] = set()
+    for sub in running_subagents:
+        if sub.get("source") != "agy":
+            continue
+        cid = str(sub.get("id") or "").strip()
+        if not cid or cid == active_sid or cid in seen_cids:
+            continue
+        seen_cids.add(cid)
+        child_subs.append(sub)
+
+    child_subs.sort(
+        key=lambda s: (
+            state_rank.get(str(s.get("subagent_state") or ""), 9),
+            str(s.get("role") or ""),
+            str(s.get("id") or ""),
+        )
+    )
+
+    for sub in child_subs:
+        cid = str(sub.get("id") or "").strip()
+        sub_tasks = list(live_proc_by_cid.get(cid) or [])
+        if not sub_tasks:
+            continue
+        role = str(sub.get("role") or f"子 Agent {cid[:8]}").strip()
+        sub_state = str(sub.get("subagent_state") or "").strip()
+        sub_tasks.sort(
+            key=lambda t: (
+                -1 if t.get("step_index") is None else int(t.get("step_index")),
+                int(t.get("pid") or 0),
+            ),
+            reverse=True,
+        )
+        for raw in sub_tasks:
+            t = dict(raw)
+            t["owner_scope"] = "subagent"
+            t["subagent_id"] = cid
+            t["subagent_role"] = role
+            t["subagent_state"] = sub_state
+            key = ("subagent", cid, str(t.get("id") or t.get("task_id") or ""), int(t.get("pid") or 0))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(t)
+
+    return merged
+
+
 def build_local_snapshot(
     session_id: str | None = None,
     repo_path: str | None = None,
@@ -227,12 +302,21 @@ def build_local_snapshot(
         _feed_pr_state_from_github(gh_cached)
     watermark = STORE.get_watermark(active_sid) if active_sid else None
 
-    proc_tasks = list(live_proc_by_cid.get(active_sid, [])) if (proc_authoritative and active_sid) else []
-    running_tasks = proc_tasks if (proc_authoritative and active_sid) else transcript_data["running_tasks"]
+    main_proc_tasks = list(live_proc_by_cid.get(active_sid, [])) if (proc_authoritative and active_sid) else []
+    base_main_tasks = main_proc_tasks if (proc_authoritative and active_sid) else transcript_data["running_tasks"]
+    running_tasks = _merge_running_tasks_with_subagents(
+        active_sid,
+        base_main_tasks,
+        running_subagents,
+        live_proc_by_cid if proc_authoritative else None,
+        proc_authoritative=proc_authoritative,
+    )
 
     wm_step = watermark["last_reviewed_step"] if watermark else -1
     unread_running = sum(
-        1 for t in running_tasks if t.get("step_index", 0) > wm_step
+        1
+        for t in running_tasks
+        if t.get("owner_scope", "main") == "main" and t.get("step_index", 0) > wm_step
     )
 
     return {
@@ -344,6 +428,26 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
                 nid,
                 n.get("enabled"),
                 n.get("ssh_master"),
+                n.get("remote_gpu_state"),
+                n.get("remote_gpu_error"),
+                tuple(
+                    (
+                        l.get("gpu_index"),
+                        l.get("lease_id"),
+                        l.get("label"),
+                        l.get("owner_pid"),
+                        l.get("acquired_at") or l.get("started_at"),
+                    )
+                    for l in (n.get("external_gpu_leases") or [])
+                ),
+                tuple(
+                    (h.get("gpu_index"), h.get("pid"), h.get("mib"), h.get("started_at"))
+                    for h in (n.get("external_gpu_holders") or [])
+                ),
+                tuple(
+                    (p.get("gpu_index"), p.get("owner_pid"), p.get("label"), p.get("started_at"))
+                    for p in (n.get("external_gpu_pending_reholds") or [])
+                ),
                 ((n.get("pools") or {}).get("cpu_build") or {}).get("running"),
                 ((n.get("pools") or {}).get("cpu_build") or {}).get("queued"),
                 ((n.get("pools") or {}).get("gpu_exec") or {}).get("running"),
@@ -406,7 +510,17 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
         "wm": snap.get("watermark"),
         "counts": snap.get("counts"),
         "tasks": [
-            (t.get("id"), t.get("task_id"), t.get("pid"), t.get("status"), t.get("step_index"))
+            (
+                t.get("id"),
+                t.get("task_id"),
+                t.get("pid"),
+                t.get("status"),
+                t.get("step_index"),
+                t.get("owner_scope"),
+                t.get("subagent_id"),
+                t.get("subagent_role"),
+                t.get("subagent_state"),
+            )
             for t in ((snap.get("transcript") or {}).get("running_tasks") or [])
         ],
         "subs": [
@@ -712,13 +826,47 @@ class BackgroundSnapshotEngine:
             snap["counts"]["idle_local_gpus"] = snap["local_gpu"].get("idle_count", 0)
             if sid:
                 snap["watermark"] = STORE.get_watermark(sid)
-                proc_ok, proc_tasks = probe_live_run_command_tasks(session_id=sid)
-                if proc_ok and isinstance(snap.get("transcript"), dict):
-                    snap["transcript"]["running_tasks"] = proc_tasks
-                    snap["counts"]["running_tasks"] = len(proc_tasks)
+                proc_ok, live_proc_by_cid = probe_live_run_command_tasks_by_conversation()
+                agy_subs = list_running_child_subagents(
+                    sid,
+                    limit=20,
+                    live_proc_by_cid=live_proc_by_cid if proc_ok else {},
+                )
+                dsh_subs = list_running_dsh_subagents()
+                refreshed_subs = sorted([*agy_subs, *dsh_subs], key=subagent_sort_key)
+                snap["subagents"] = refreshed_subs
+                snap["counts"]["running_subagents"] = len(refreshed_subs)
+                if isinstance(snap.get("transcript"), dict):
+                    if proc_ok:
+                        main_tasks = list(live_proc_by_cid.get(sid, []))
+                        merged_tasks = _merge_running_tasks_with_subagents(
+                            sid,
+                            main_tasks,
+                            refreshed_subs,
+                            live_proc_by_cid,
+                            proc_authoritative=True,
+                        )
+                    else:
+                        # Drop stale cached subagent tasks when /proc is unavailable.
+                        cached_main = [
+                            dict(t)
+                            for t in (snap["transcript"].get("running_tasks") or [])
+                            if t.get("owner_scope", "main") == "main"
+                        ]
+                        merged_tasks = _merge_running_tasks_with_subagents(
+                            sid,
+                            cached_main,
+                            [],
+                            None,
+                            proc_authoritative=False,
+                        )
+                    snap["transcript"]["running_tasks"] = merged_tasks
+                    snap["counts"]["running_tasks"] = len(merged_tasks)
                     wm_step = (snap["watermark"] or {}).get("last_reviewed_step", -1)
                     snap["counts"]["unread_timeline"] = sum(
-                        1 for t in proc_tasks if t.get("step_index", 0) > wm_step
+                        1
+                        for t in merged_tasks
+                        if t.get("owner_scope", "main") == "main" and t.get("step_index", 0) > wm_step
                     )
             repo = snap.get("active_repo_path") or ""
             if repo:

@@ -314,6 +314,34 @@ function isSubagentActive(s: any): boolean {
   return s?.run_state === 'RUN_STATE_RUNNING' || s?.run_state === 'RUN_STATE_CANCELLING';
 }
 
+function isSubagentTask(t: any): boolean {
+  return String(t?.owner_scope || '') === 'subagent';
+}
+
+function taskOwnerLabel(t: any): string {
+  const role = String(t?.subagent_role || '').trim();
+  if (role) return role;
+  const sid = String(t?.subagent_id || '').trim();
+  return sid ? `子 Agent ${sid.slice(0, 8)}` : '子 Agent';
+}
+
+function renderTaskOwnerPill(t: any): string {
+  if (!isSubagentTask(t)) return '';
+  const role = taskOwnerLabel(t);
+  const label = role.startsWith('子 Agent') ? role : `子 Agent · ${role}`;
+  return `<span class="pill pill-info" title="${esc(role)}">${esc(label)}</span>`;
+}
+
+function taskExpandKey(t: any): string {
+  if (!isSubagentTask(t)) {
+    return String(t?.id || t?.task_id || '');
+  }
+  const sid = encodeURIComponent(String(t?.subagent_id || ''));
+  const tid = encodeURIComponent(String(t?.id || t?.task_id || ''));
+  const pid = String(t?.pid || 0);
+  return `subtask:${sid}:${tid}:${pid}`;
+}
+
 function renderSubagentStatePill(s: any): string {
   const st = String(s?.subagent_state || '').trim();
   const label = String(s?.subagent_state_label || '').trim();
@@ -834,9 +862,17 @@ function renderHeaderBadges(): void {
   const activeLocalGpus = heldLocalGpus + leasedLocalGpus + pendingReholdLocalGpus;
   const totalManagedGpus = activeLocalGpus + liveColab;
   const colabPolling = snap.colab_poller?.status === 'running' ? 1 : 0;
+  const activeSubs: any[] = (snap.subagents || []).filter((s: any) => isSubagentActive(s));
+  const activeSubIds = new Set(activeSubs.map((s: any) => String(s?.id || '')));
+  const runningTaskList: any[] = Array.isArray(snap.transcript?.running_tasks)
+    ? snap.transcript.running_tasks
+    : [];
   const runningTasks = (counts.running_tasks || 0) + colabPolling;
   const runningSubs = counts.running_subagents || 0;
-  const activeWork = runningTasks + runningSubs;
+  const overlappedSubTasks = runningTaskList.filter(
+    (t: any) => isSubagentTask(t) && activeSubIds.has(String(t?.subagent_id || '')),
+  ).length;
+  const activeWork = Math.max(0, runningTasks - overlappedSubTasks) + runningSubs;
   const attentionTotal = failingPrs + failingRuns + activeWork + liveColab;
 
   const setBadge = (id: string, val: number, tone?: 'err' | 'warn' | 'ok') => {
@@ -1248,8 +1284,9 @@ function renderAttentionTab(): string {
               <div class="card-title">${esc(t.summary)}</div>
               <div class="card-meta">
                 <span class="pill pill-warn">运行中</span>
+                ${renderTaskOwnerPill(t)}
                 <span class="pill pill-muted">${esc(catLabel(t.category))}</span>
-                <span>${esc(sessionTitle)} · ${relTime(t.updated_at)}</span>
+                <span>${esc(isSubagentTask(t) ? taskOwnerLabel(t) : sessionTitle)} · ${relTime(t.updated_at)}</span>
               </div>
             </div>
             <div class="card-actions">
@@ -1659,7 +1696,8 @@ function renderActivityTab(): string {
       ? '<div class="empty-state">当前无运行中任务。</div>'
       : `<div class="card-list">${pollerCard}${runningTasks
           .map((t) => {
-            const exp = state.expandedIds.has(t.id);
+            const expKey = taskExpandKey(t);
+            const exp = state.expandedIds.has(expKey);
             return `
               <div class="card card-warn">
                 <div class="card-top">
@@ -1667,12 +1705,13 @@ function renderActivityTab(): string {
                     <div class="card-title">${esc(t.summary)}</div>
                     <div class="card-meta">
                       <span class="pill pill-warn">运行中</span>
+                      ${renderTaskOwnerPill(t)}
                       <span class="pill pill-muted">${esc(catLabel(t.category))}</span>
                       <span>步骤 #${t.step_index} · ${relTime(t.updated_at || t.created_at)}</span>
                     </div>
                   </div>
                   <div class="card-actions">
-                    <button class="btn btn-sm" data-action="toggle-expand" data-id="${esc(t.id)}">${exp ? '收起' : '命令'}</button>
+                    <button class="btn btn-sm" data-action="toggle-expand" data-id="${esc(expKey)}">${exp ? '收起' : '命令'}</button>
                   </div>
                 </div>
                 ${exp && t.command ? `<div class="code-block">$ ${esc(t.command)}</div>` : ''}
@@ -2308,6 +2347,50 @@ function renderFleetJobBadges(jobs: any[]): string {
     .join('');
 }
 
+function renderRemoteGpuBadges(node: any): string {
+  const extLeases: any[] = Array.isArray(node?.external_gpu_leases) ? node.external_gpu_leases : [];
+  const extPending: any[] = Array.isArray(node?.external_gpu_pending_reholds)
+    ? node.external_gpu_pending_reholds
+    : [];
+  const extHolders: any[] = Array.isArray(node?.external_gpu_holders) ? node.external_gpu_holders : [];
+  const badges: string[] = [];
+
+  for (const item of extLeases) {
+    const gidx = item?.gpu_index;
+    const label = String(item?.label || '').trim() || (item?.owner_pid ? `PID ${item.owner_pid}` : item?.lease_id || 'lease');
+    const dur = item?.acquired_at || item?.started_at
+      ? formatHoldDuration(String(item.acquired_at || item.started_at))
+      : formatElapsedSec(Number(item?.elapsed_sec || 0));
+    const head = gidx !== null && gidx !== undefined ? `GPU ${gidx}` : 'GPU';
+    const text = `${head} · 借用(leased) · ${label} · ${dur}`;
+    badges.push(`<span class="pill pill-warn" title="${esc(text)}">${esc(text)}</span>`);
+  }
+  for (const item of extPending) {
+    const gidx = item?.gpu_index;
+    const label = String(item?.label || '').trim() || (item?.owner_pid ? `PID ${item.owner_pid}` : 'pending');
+    const dur = item?.started_at
+      ? formatHoldDuration(String(item.started_at))
+      : formatElapsedSec(Number(item?.elapsed_sec || 0));
+    const head = gidx !== null && gidx !== undefined ? `GPU ${gidx}` : 'GPU';
+    const text = `${head} · 待回占 · ${label} · ${dur}`;
+    badges.push(`<span class="pill pill-info" title="${esc(text)}">${esc(text)}</span>`);
+  }
+  for (const item of extHolders) {
+    const gidx = item?.gpu_index;
+    const mib = Number(item?.mib || 0);
+    const label =
+      String(item?.label || '').trim() ||
+      (mib > 0 ? `${Math.round(mib)} MiB` : item?.pid ? `PID ${item.pid}` : 'held');
+    const dur = item?.started_at
+      ? formatHoldDuration(String(item.started_at))
+      : formatElapsedSec(Number(item?.elapsed_sec || 0));
+    const head = gidx !== null && gidx !== undefined ? `GPU ${gidx}` : 'GPU';
+    const text = `${head} · 占位(held) · ${label} · ${dur}`;
+    badges.push(`<span class="pill pill-info" title="${esc(text)}">${esc(text)}</span>`);
+  }
+  return badges.slice(0, 6).join('');
+}
+
 function renderFleetSshSection(snap: any): string {
   const sshNodes = getFleetNodesList(snap).filter((n: any) => {
     if (String(n?.transport || '') !== 'ssh') return false;
@@ -2327,16 +2410,44 @@ function renderFleetSshSection(snap: any): string {
           : sshMaster === 'stale' || sshMaster === 'error'
             ? 'pill-err'
             : 'pill-muted';
+      const remoteGpuState = String(n?.remote_gpu_state || 'n/a');
+      const remoteGpuErr = String(n?.remote_gpu_error || '').trim();
+      const extLeaseCount = Number(n?.external_gpu_lease_count || 0);
+      const extHolderCount = Number(n?.external_gpu_holder_count || 0);
+      const extPendingCount = Array.isArray(n?.external_gpu_pending_reholds)
+        ? n.external_gpu_pending_reholds.length
+        : 0;
       const cpuPool = n?.pools?.cpu_build || {};
       const gpuPool = n?.pools?.gpu_exec || {};
       const activeJobs = getFleetActiveJobs(n);
-      const hasBusy = Number(cpuPool.running || 0) > 0 || Number(gpuPool.running || 0) > 0;
-      const cardCls = hasBusy ? 'card-warn' : n?.enabled ? 'card-ok' : '';
+      const hasBusy =
+        Number(cpuPool.running || 0) > 0 ||
+        Number(gpuPool.running || 0) > 0 ||
+        extLeaseCount > 0;
+      const hasExtHold = extHolderCount > 0 || extPendingCount > 0;
+      const cardCls = hasBusy ? 'card-warn' : hasExtHold ? 'card-info' : n?.enabled ? 'card-ok' : '';
       const qTotal = Number(cpuPool.queued || 0) + Number(gpuPool.queued || 0);
       const titleParts = [id];
       if (gpuIdx !== null && gpuIdx !== undefined) titleParts.push(`GPU ${gpuIdx}`);
       if (arch) titleParts.push(`sm_${arch.replace('.', '')}`);
       const badgesHtml = renderFleetJobBadges(activeJobs);
+      const remoteGpuBadgesHtml = renderRemoteGpuBadges(n);
+      const remoteStatePill =
+        extLeaseCount > 0
+          ? `<span class="pill pill-warn">远端借用 ${extLeaseCount}</span>`
+          : extPendingCount > 0
+            ? `<span class="pill pill-info">远端待回占 ${extPendingCount}</span>`
+            : extHolderCount > 0
+              ? `<span class="pill pill-info">远端占位 ${extHolderCount}</span>`
+              : remoteGpuState === 'error'
+                ? `<span class="pill pill-err" title="${esc(remoteGpuErr)}">远端 GPU 探测失败</span>`
+                : remoteGpuState === 'idle' && Number(gpuPool.running || 0) === 0
+                  ? '<span class="pill pill-muted">远端空闲</span>'
+                  : remoteGpuState === 'unknown' && n?.remote_gpu_exists === false
+                    ? '<span class="pill pill-muted">无远端占位记录</span>'
+                    : remoteGpuState === 'unknown' && n?.enabled
+                      ? '<span class="pill pill-muted">远端探测中</span>'
+                      : '';
       return `
         <div class="card ${cardCls}">
           <div class="card-top">
@@ -2346,9 +2457,11 @@ function renderFleetSshSection(snap: any): string {
                 <span class="pill ${sshPillCls}">SSH ${esc(sshMaster)}</span>
                 <span class="pill pill-muted">cpu_build ${Number(cpuPool.running || 0)}/${Number(cpuPool.limit || 2)}</span>
                 <span class="pill pill-muted">gpu_exec ${Number(gpuPool.running || 0)}/${Number(gpuPool.limit || 1)}</span>
+                ${remoteStatePill}
                 ${qTotal > 0 ? `<span class="pill pill-wait">排队 ${qTotal}</span>` : ''}
                 ${!n?.enabled ? '<span class="pill pill-muted">已禁用</span>' : ''}
               </div>
+              ${remoteGpuBadgesHtml ? `<div class="card-meta">${remoteGpuBadgesHtml}</div>` : ''}
               ${badgesHtml ? `<div class="card-meta">${badgesHtml}</div>` : ''}
             </div>
           </div>

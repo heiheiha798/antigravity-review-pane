@@ -6088,6 +6088,424 @@ class TestFleetReloadAndMultiGPU(unittest.TestCase):
             self.assertIn("GPU 不匹配 / CPU 降级", bundle_txt)
             self.assertIn("(已过期)", bundle_txt)
 
+    def test_remote_ssh_gpu_probe_filters_dead_pids_missing_and_malformed_json(self) -> None:
+        import subprocess
+        from server.fleet_ssh import _REMOTE_HOLDERS_PROBE_PY, probe_remote_ssh_gpu_holders
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "missing.json"
+            res_missing = json.loads(
+                subprocess.check_output(
+                    [sys.executable, "-c", _REMOTE_HOLDERS_PROBE_PY, str(missing)],
+                    text=True,
+                )
+            )
+            self.assertTrue(res_missing["ok"])
+            self.assertFalse(res_missing["exists"])
+            self.assertEqual(res_missing["holders"], {})
+            self.assertEqual(res_missing["leases"], {})
+
+            bad_json = root / "bad.json"
+            bad_json.write_text("{not-json", encoding="utf-8")
+            res_bad = json.loads(
+                subprocess.check_output(
+                    [sys.executable, "-c", _REMOTE_HOLDERS_PROBE_PY, str(bad_json)],
+                    text=True,
+                )
+            )
+            self.assertFalse(res_bad["ok"])
+            self.assertIn("malformed", res_bad["error"])
+
+            non_obj = root / "non_obj.json"
+            non_obj.write_text("[]", encoding="utf-8")
+            res_non_obj = json.loads(
+                subprocess.check_output(
+                    [sys.executable, "-c", _REMOTE_HOLDERS_PROBE_PY, str(non_obj)],
+                    text=True,
+                )
+            )
+            self.assertFalse(res_non_obj["ok"])
+
+            # Spawn a dead PID, an unrelated live PID, and a mock hold-worker PID.
+            dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+            dead_pid = dead_proc.pid
+            dead_proc.wait(timeout=5)
+            live_pid = os.getpid()
+            hold_proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)", "server.local_gpu", "--hold-worker"]
+            )
+            non_hold_lg_proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)", "server.local_gpu", "--run"]
+            )
+            try:
+                holders_file = root / "local_gpu_holders.json"
+                now_ts = time.time()
+                holders_file.write_text(
+                    json.dumps(
+                        {
+                            "holders": {
+                                "0": {"gpu_index": 0, "pid": hold_proc.pid, "mib": 49152, "started_at": "2026-12-26T08:00:00Z"},
+                                "1": {"gpu_index": 1, "pid": dead_pid, "mib": 2048, "started_at": "2026-12-26T07:00:00Z"},
+                                "2": {"gpu_index": 2, "pid": live_pid, "mib": 4096, "started_at": "2026-12-26T07:30:00Z"},
+                            },
+                            "leases": {
+                                "live-lease": {
+                                    "lease_id": "live-lease",
+                                    "gpu_index": 2,
+                                    "owner_pid": live_pid,
+                                    "label": "rc12 eval",
+                                    "acquired_at": "2026-12-26T08:05:00Z",
+                                },
+                                "dead-lease": {
+                                    "lease_id": "dead-lease",
+                                    "gpu_index": 3,
+                                    "owner_pid": dead_pid,
+                                    "label": "stale job",
+                                },
+                                "sentinel-lease": {
+                                    "lease_id": "sentinel-lease",
+                                    "gpu_index": 4,
+                                    "owner_pid": None,
+                                    "handoff_sentinel_pid": hold_proc.pid,
+                                    "label": "handoff job",
+                                },
+                                "non-hold-sentinel": {
+                                    "lease_id": "non-hold-sentinel",
+                                    "gpu_index": 5,
+                                    "owner_pid": None,
+                                    "handoff_sentinel_pid": non_hold_lg_proc.pid,
+                                    "label": "reused non-holdworker pid",
+                                },
+                                "http-lease": {
+                                    "lease_id": "http-lease",
+                                    "gpu_index": 7,
+                                    "owner_pid": None,
+                                    "label": "manual http lease",
+                                },
+                            },
+                            "pending_reholds": {
+                                "5": {
+                                    "gpu_index": 5,
+                                    "owner_pid": dead_pid,
+                                    "label": "rehold-dead-owner-valid",
+                                    "deadline_epoch": now_ts + 60.0,
+                                },
+                                "6": {
+                                    "gpu_index": 6,
+                                    "owner_pid": live_pid,
+                                    "label": "rehold-expired",
+                                    "deadline_epoch": now_ts - 10.0,
+                                },
+                                "7": {
+                                    "gpu_index": 7,
+                                    "owner_pid": live_pid,
+                                    "label": "rehold-missing-deadline",
+                                },
+                                "8": {
+                                    "gpu_index": 8,
+                                    "owner_pid": live_pid,
+                                    "label": "rehold-bad-deadline",
+                                    "deadline_epoch": "not-a-float",
+                                },
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                res_live = json.loads(
+                    subprocess.check_output(
+                        [sys.executable, "-c", _REMOTE_HOLDERS_PROBE_PY, str(holders_file)],
+                        text=True,
+                    )
+                )
+                self.assertTrue(res_live["ok"])
+                self.assertTrue(res_live["exists"])
+                # Only hold_proc (with server.local_gpu --hold-worker) survives; unrelated live_pid is rejected.
+                self.assertEqual(sorted(res_live["holders"].keys()), ["0"])
+                self.assertEqual(res_live["holders"]["0"]["mib"], 49152)
+                # Non-hold-worker local_gpu --run sentinel must be rejected.
+                self.assertEqual(sorted(res_live["leases"].keys()), ["http-lease", "live-lease", "sentinel-lease"])
+                self.assertEqual(res_live["leases"]["live-lease"]["label"], "rc12 eval")
+                self.assertIsNotNone(res_live["leases"]["live-lease"]["owner_pgid"])
+                self.assertFalse(res_live["leases"]["http-lease"]["pid_verified"])
+                # Only valid future deadline survives; expired, missing, and invalid deadlines are dropped.
+                self.assertEqual(sorted(res_live["pending_reholds"].keys()), ["5"])
+                self.assertEqual(res_live["pending_reholds"]["5"]["label"], "rehold-dead-owner-valid")
+
+                # Unreadable /proc/<pid>/cmdline must fail closed (return False).
+                ns: dict[str, Any] = {}
+                cmdline_fn_src = _REMOTE_HOLDERS_PROBE_PY.split("def _int_opt", 1)[0]
+                def _raise_oserror(path: str, *a: Any, **kw: Any) -> Any:
+                    raise PermissionError("hidepid")
+                ns["open"] = _raise_oserror
+                exec(cmdline_fn_src, ns)
+                self.assertFalse(ns["_cmdline_matches"](os.getpid(), require_hold_worker=True))
+            finally:
+                hold_proc.terminate()
+                hold_proc.wait(timeout=5)
+                non_hold_lg_proc.terminate()
+                non_hold_lg_proc.wait(timeout=5)
+
+            # Error handling in probe_remote_ssh_gpu_holders wrapper
+            with mock.patch("server.fleet_ssh.subprocess.run", side_effect=subprocess.TimeoutExpired("ssh", 5)):
+                t_res = probe_remote_ssh_gpu_holders("a800-8", control_dir=root / "ctrl")
+            self.assertFalse(t_res["ok"])
+            self.assertIn("timed out", t_res["error"])
+
+            bad_cp = subprocess.CompletedProcess(["ssh"], 255, stdout="", stderr="Connection refused\n")
+            with mock.patch("server.fleet_ssh.subprocess.run", return_value=bad_cp):
+                e_res = probe_remote_ssh_gpu_holders("a800-8", control_dir=root / "ctrl")
+            self.assertFalse(e_res["ok"])
+            self.assertIn("Connection refused", e_res["error"])
+
+            garbled_cp = subprocess.CompletedProcess(["ssh"], 0, stdout="not-json", stderr="")
+            with mock.patch("server.fleet_ssh.subprocess.run", return_value=garbled_cp):
+                g_res = probe_remote_ssh_gpu_holders("a800-8", control_dir=root / "ctrl")
+            self.assertFalse(g_res["ok"])
+            self.assertIn("malformed probe output", g_res["error"])
+
+            bad_ts_cp = subprocess.CompletedProcess(
+                ["ssh"],
+                0,
+                stdout=json.dumps({"ok": True, "exists": True, "probed_at": "bad-ts", "holders": {}, "leases": {}, "pending_reholds": {}}),
+                stderr="",
+            )
+            with mock.patch("server.fleet_ssh.subprocess.run", return_value=bad_ts_cp):
+                bt_res = probe_remote_ssh_gpu_holders("a800-8", control_dir=root / "ctrl")
+            self.assertTrue(bt_res["ok"])
+            self.assertIsInstance(bt_res["probed_at"], float)
+
+    def test_remote_ssh_gpu_async_probe_attribution_dedup_and_colab_isolation(self) -> None:
+        from server.fleet import _FleetJobRecord
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = self._write_cfg(
+                root / "hosts.json",
+                {
+                    "a800": {
+                        "enabled": True,
+                        "transport": "ssh",
+                        "ssh_target": "a800-8",
+                        "gpu_index": 0,
+                        "cuda_arch": "8.0",
+                    },
+                    "a800-g1": {
+                        "enabled": True,
+                        "transport": "ssh",
+                        "ssh_target": "a800-8",
+                        "gpu_indices": [1, 2],
+                        "cuda_arch": "8.0",
+                    },
+                    "ssh-disabled": {
+                        "enabled": False,
+                        "transport": "ssh",
+                        "ssh_target": "disabled-host",
+                        "gpu_index": 0,
+                    },
+                    "colab-l4": {
+                        "enabled": True,
+                        "transport": "colab",
+                        "colab_session": "colab-l4",
+                        "colab_transport": "ssh",
+                        "cuda_arch": "8.9",
+                    },
+                },
+            )
+            probe_calls: list[str] = []
+            probe_started = threading.Event()
+            release_probe = threading.Event()
+            change_events = threading.Event()
+            probe_result: dict[str, Any] = {
+                "ok": True,
+                "exists": True,
+                "probed_at": time.time(),
+                "holders": {
+                    "0": {
+                        "gpu_index": 0,
+                        "pid": 2355924,
+                        "mib": 49152,
+                        "started_at": "2026-12-26T08:15:53Z",
+                    }
+                },
+                "leases": {
+                    "ext-g1": {
+                        "lease_id": "ext-g1",
+                        "gpu_index": 1,
+                        "owner_pid": 99911,
+                        "label": "direct a800 eval",
+                        "acquired_at": "2026-12-26T08:16:00Z",
+                        "workload_class": "benchmark",
+                        "was_held": True,
+                        "rehold_on_release": True,
+                    },
+                    "ext-g7": {
+                        "lease_id": "ext-g7",
+                        "gpu_index": 7,
+                        "owner_pid": 88888,
+                        "label": "other user gpu",
+                        "acquired_at": "2026-12-26T08:10:00Z",
+                    },
+                },
+                "pending_reholds": {},
+                "error": "",
+            }
+
+            def _fake_prober(target: str, **kw: Any) -> dict[str, Any]:
+                probe_calls.append(target)
+                probe_started.set()
+                release_probe.wait(timeout=2.0)
+                return dict(probe_result)
+
+            mgr = FleetManager(
+                config_path=cfg_path,
+                data_dir=root / "data",
+                colab_config_dir=root / "colab_cfg",
+                colab_lock_dir=root / "gpu_locks",
+                ssh_control_dir=root / "ctrl",
+                ssh_master_checker=lambda tgt, **kw: "down",
+                remote_gpu_prober=_fake_prober,
+                remote_gpu_ttl_sec=60.0,
+                on_change=change_events.set,
+                register_colab_hook=False,
+            )
+
+            # First call with refresh_ssh=True must be strictly non-blocking and return unknown immediately.
+            t0 = time.monotonic()
+            snap0 = mgr.get_nodes_state(refresh_ssh=True)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.5)
+            self.assertTrue(probe_started.wait(timeout=1.0))
+            self.assertEqual(snap0["nodes"]["a800"]["remote_gpu_state"], "unknown")
+            self.assertEqual(snap0["nodes"]["colab-l4"]["remote_gpu_state"], "n/a")
+            release_probe.set()
+            self.assertTrue(change_events.wait(timeout=2.0))
+
+            # Second call within TTL uses cache without re-probing and attributes by gpu_index.
+            snap1 = mgr.get_nodes_state(refresh_ssh=True)
+            self.assertEqual(probe_calls, ["a800-8"])
+            self.assertNotIn("disabled-host", probe_calls)
+
+            n0 = snap1["nodes"]["a800"]
+            self.assertEqual(n0["remote_gpu_state"], "held")
+            self.assertEqual(n0["pools"]["gpu_exec"]["running"], 0)
+            self.assertEqual(n0["external_gpu_holder_count"], 1)
+            self.assertEqual(n0["external_gpu_lease_count"], 0)
+            self.assertEqual(n0["external_gpu_occupied_count"], 1)
+            self.assertEqual(n0["external_gpu_holders"][0]["mib"], 49152)
+
+            n1 = snap1["nodes"]["a800-g1"]
+            self.assertEqual(n1["remote_gpu_state"], "leased")
+            self.assertEqual(n1["pools"]["gpu_exec"]["running"], 0)
+            self.assertEqual(n1["external_gpu_lease_count"], 1)
+            self.assertEqual(n1["external_gpu_leases"][0]["label"], "direct a800 eval")
+            self.assertEqual(n1["external_gpu_leases"][0]["gpu_index"], 1)
+
+            # Deduplicate active Fleet gpu_exec job occupying GPU 1 (no double-counting).
+            # Also verify waiting_for_lock=True does NOT suppress external leases, and
+            # owner_pgid matching remote_pgid dedups even when slot=-1 (multi-GPU/gpu_index=None).
+            rec_wait = _FleetJobRecord(
+                id="job-wait",
+                node="a800-g1",
+                pool="gpu_exec",
+                status="running",
+                label="fleet waiting",
+                cmd=["python3", "eval.py"],
+                cwd="/tmp",
+                env={},
+                worktree="",
+                conversation_id="",
+                gpu_index=1,
+                owner_pid=99911,  # local PID happens to match remote owner_pid — must NOT false-dedup!
+                timeout_sec=60.0,
+                colab_session="",
+                log_path=str(root / "job_wait.log"),
+                created_at=time.time(),
+                started_at=time.time(),
+                waiting_for_lock=True,
+            )
+            with mgr._lock:
+                mgr._jobs[rec_wait.id] = rec_wait
+                mgr._node_runtimes["a800-g1"].gpu_running_by_idx[1] = rec_wait.id
+            n1_wait = mgr.get_snapshot()["nodes"]["a800-g1"]
+            self.assertEqual(n1_wait["external_gpu_lease_count"], 1)
+
+            probe_result["leases"]["ext-g1"]["owner_pgid"] = 44556
+            rec = _FleetJobRecord(
+                id="job-g1",
+                node="a800-g1",
+                pool="gpu_exec",
+                status="running",
+                label="fleet eval",
+                cmd=["python3", "eval.py"],
+                cwd="/tmp",
+                env={},
+                worktree="",
+                conversation_id="",
+                gpu_index=None,
+                owner_pid=12345,
+                remote_pgid=44556,
+                timeout_sec=60.0,
+                colab_session="",
+                log_path=str(root / "job.log"),
+                created_at=time.time(),
+                started_at=time.time(),
+            )
+            with mgr._lock:
+                mgr._jobs[rec.id] = rec
+                mgr._node_runtimes["a800-g1"].gpu_running_by_idx = {-1: rec.id}
+            snap_dedup = mgr.get_snapshot()
+            n1_dedup = snap_dedup["nodes"]["a800-g1"]
+            self.assertEqual(n1_dedup["pools"]["gpu_exec"]["running"], 1)
+            self.assertEqual(n1_dedup["external_gpu_lease_count"], 0)
+            self.assertEqual(n1_dedup["remote_gpu_state"], "idle")
+
+            # Missing remote holders file (exists=False) must report unknown, not idle.
+            with mgr._lock:
+                mgr._remote_gpu_cache["a800-8"] = (
+                    time.monotonic(),
+                    {"ok": True, "exists": False, "probed_at": time.time(), "holders": {}, "leases": {}, "pending_reholds": {}, "error": ""},
+                )
+            n0_miss = mgr.get_snapshot()["nodes"]["a800"]
+            self.assertEqual(n0_miss["remote_gpu_state"], "unknown")
+            self.assertFalse(n0_miss["remote_gpu_exists"])
+
+            # Disabled SSH node reports n/a and reload prunes stale remote cache.
+            self.assertEqual(mgr.get_snapshot()["nodes"]["ssh-disabled"]["remote_gpu_state"], "n/a")
+            # An in-flight probe completing after target removal must NOT reinsert stale cache entry.
+            late_started = threading.Event()
+            late_release = threading.Event()
+            def _late_prober(target: str, **kw: Any) -> dict[str, Any]:
+                late_started.set()
+                late_release.wait(timeout=2.0)
+                return dict(probe_result)
+            mgr._remote_gpu_prober = _late_prober
+            mgr._probe_remote_gpu_async("a800-8")
+            self.assertTrue(late_started.wait(timeout=1.0))
+            self._write_cfg(
+                cfg_path,
+                {"colab-l4": {"enabled": True, "transport": "colab", "colab_session": "colab-l4", "colab_transport": "ssh"}},
+            )
+            mgr.reload_nodes(refresh_ssh=True)
+            late_release.set()
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                with mgr._lock:
+                    if "a800-8" not in mgr._remote_gpu_inflight:
+                        break
+                time.sleep(0.01)
+            with mgr._lock:
+                self.assertNotIn("a800-8", mgr._remote_gpu_cache)
+
+            # Built UI bundle includes remote GPU status strings.
+            dist_html = Path(__file__).resolve().parent.parent / "dist" / "sidecar.html"
+            bundle_txt = dist_html.read_text(encoding="utf-8")
+            self.assertIn("远端借用", bundle_txt)
+            self.assertIn("远端占位", bundle_txt)
+            self.assertIn("借用(leased)", bundle_txt)
+            self.assertIn("占位(held)", bundle_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

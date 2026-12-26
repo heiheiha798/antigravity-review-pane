@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import re
 import selectors
@@ -62,6 +63,9 @@ _DEFAULT_SERVER_ALIVE_INTERVAL_SEC = 15
 _DEFAULT_SERVER_ALIVE_COUNT_MAX = 3
 _DEFAULT_CONNECT_TIMEOUT_SEC = 10
 DEFAULT_COLAB_CONNECT_TIMEOUT_SEC = 20
+DEFAULT_REMOTE_HOLDERS_PATH = "~/.gemini/antigravity/plugin_data/review-pane/local_gpu_holders.json"
+DEFAULT_REMOTE_GPU_PROBE_TIMEOUT_SEC = 5.0
+DEFAULT_REMOTE_GPU_CONNECT_TIMEOUT_SEC = 4
 _DEFAULT_SYNC_EXCLUDES = (
     ".git",
     "__pycache__",
@@ -432,6 +436,289 @@ def check_ssh_master(
         return "stale"
     except OSError:
         return "error"
+
+
+_REMOTE_HOLDERS_PROBE_PY = r"""
+import json, os, sys, time
+
+def _read_proc_stat(pid):
+    try:
+        raw = open(f"/proc/{pid}/stat", "rb").read()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    rp = raw.rfind(b")")
+    if rp < 0:
+        return False
+    fields = raw[rp + 2:].split()
+    if len(fields) < 3:
+        return False
+    try:
+        return fields[0], int(fields[2])
+    except ValueError:
+        return fields[0], None
+
+def _alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    st = _read_proc_stat(pid)
+    if st is None:
+        return False
+    if st is not False:
+        return st[0] != b"Z"
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+def _proc_pgid(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return None
+    st = _read_proc_stat(pid)
+    if st is None or st is False:
+        return None
+    return st[1]
+
+def _cmdline_matches(pid, *, require_hold_worker=False):
+    try:
+        raw = open(f"/proc/{pid}/cmdline", "rb").read()
+    except OSError:
+        return False
+    argv = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p]
+    if not argv:
+        return False
+    joined = " ".join(argv)
+    if require_hold_worker:
+        return ("server.local_gpu" in joined or "local_gpu.py" in joined) and "--hold-worker" in argv
+    return True
+
+def _int_opt(v):
+    if isinstance(v, bool) or v is None or v == "":
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+def _float_opt(v):
+    if isinstance(v, bool) or v is None or v == "":
+        return None
+    try:
+        val = float(v)
+    except (TypeError, ValueError):
+        return None
+    return val if (val == val) else None
+
+path = os.path.expanduser(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else os.path.expanduser("~/.gemini/antigravity/plugin_data/review-pane/local_gpu_holders.json")
+now = time.time()
+if not os.path.exists(path):
+    print(json.dumps({"ok": True, "exists": False, "probed_at": now, "holders": {}, "leases": {}, "pending_reholds": {}}))
+    raise SystemExit(0)
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception as exc:
+    print(json.dumps({"ok": False, "exists": True, "probed_at": now, "error": f"malformed holders json: {exc}", "holders": {}, "leases": {}, "pending_reholds": {}}))
+    raise SystemExit(0)
+if not isinstance(data, dict):
+    print(json.dumps({"ok": False, "exists": True, "probed_at": now, "error": "holders json root is not an object", "holders": {}, "leases": {}, "pending_reholds": {}}))
+    raise SystemExit(0)
+
+raw_holders = data.get("holders") if isinstance(data.get("holders"), dict) else {}
+raw_leases = data.get("leases") if isinstance(data.get("leases"), dict) else {}
+raw_pending = data.get("pending_reholds") if isinstance(data.get("pending_reholds"), dict) else {}
+
+holders = {}
+for k, v in raw_holders.items():
+    if not isinstance(v, dict):
+        continue
+    pid = _int_opt(v.get("pid"))
+    if pid is None or not _alive(pid) or not _cmdline_matches(pid, require_hold_worker=True):
+        continue
+    idx = _int_opt(v.get("gpu_index"))
+    if idx is None:
+        idx = _int_opt(k)
+    if idx is None or idx < 0:
+        continue
+    holders[str(idx)] = {
+        "gpu_index": idx,
+        "pid": pid,
+        "mib": _int_opt(v.get("mib")) or 0,
+        "numa_node": _int_opt(v.get("numa_node")),
+        "pci_bus_id": str(v.get("pci_bus_id") or ""),
+        "started_at": str(v.get("started_at") or ""),
+        "label": str(v.get("label") or "").strip(),
+    }
+
+leases = {}
+for k, v in raw_leases.items():
+    if not isinstance(v, dict):
+        continue
+    lid = str(v.get("lease_id") or k or "").strip()
+    if not lid:
+        continue
+    owner_pid = _int_opt(v.get("owner_pid"))
+    sentinel_pid = _int_opt(v.get("handoff_sentinel_pid"))
+    owner_pgid = None
+    if owner_pid is not None:
+        if not _alive(owner_pid):
+            continue
+        owner_pgid = _proc_pgid(owner_pid)
+        pid_verified = True
+    elif sentinel_pid is not None:
+        if not _alive(sentinel_pid) or not _cmdline_matches(sentinel_pid, require_hold_worker=True):
+            continue
+        owner_pgid = _proc_pgid(sentinel_pid)
+        pid_verified = True
+    else:
+        pid_verified = False
+    idx = _int_opt(v.get("gpu_index"))
+    if idx is None or idx < 0:
+        continue
+    leases[lid] = {
+        "lease_id": lid,
+        "gpu_index": idx,
+        "owner_pid": owner_pid,
+        "owner_pgid": owner_pgid,
+        "pid_verified": pid_verified,
+        "label": str(v.get("label") or "").strip(),
+        "acquired_at": str(v.get("acquired_at") or v.get("leased_at") or ""),
+        "started_at": str(v.get("started_at") or v.get("acquired_at") or v.get("leased_at") or ""),
+        "workload_class": str(v.get("workload_class") or "default").strip() or "default",
+        "was_held": bool(v.get("was_held", False)),
+        "rehold_on_release": bool(v.get("rehold_on_release", False)),
+    }
+
+pending = {}
+for k, v in raw_pending.items():
+    if not isinstance(v, dict):
+        continue
+    deadline_epoch = _float_opt(v.get("deadline_epoch"))
+    if deadline_epoch is None or deadline_epoch <= now:
+        continue
+    idx = _int_opt(v.get("gpu_index"))
+    if idx is None:
+        idx = _int_opt(k)
+    if idx is None or idx < 0:
+        continue
+    pending[str(idx)] = {
+        "gpu_index": idx,
+        "owner_pid": _int_opt(v.get("owner_pid")),
+        "label": str(v.get("label") or "").strip(),
+        "started_at": str(v.get("started_at") or v.get("created_at") or ""),
+        "deadline_epoch": deadline_epoch,
+    }
+
+print(json.dumps({
+    "ok": True,
+    "exists": True,
+    "probed_at": now,
+    "holders": holders,
+    "leases": leases,
+    "pending_reholds": pending,
+}))
+""".strip()
+
+
+def probe_remote_ssh_gpu_holders(
+    ssh_target: str,
+    *,
+    control_dir: Path | str | None = None,
+    holders_path: str = DEFAULT_REMOTE_HOLDERS_PATH,
+    timeout_sec: float = DEFAULT_REMOTE_GPU_PROBE_TIMEOUT_SEC,
+    connect_timeout_sec: int = DEFAULT_REMOTE_GPU_CONNECT_TIMEOUT_SEC,
+    ssh_bin: str | None = None,
+    extra_ssh_options: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Probe remote ``local_gpu_holders.json`` and verify PID liveness in one fast SSH call.
+
+    Never raises; returns ``{"ok": bool, "exists": bool | None, "probed_at": float,
+    "holders": dict, "leases": dict, "pending_reholds": dict, "error": str}``.
+    """
+    now = time.time()
+    empty: dict[str, Any] = {
+        "ok": False,
+        "exists": None,
+        "probed_at": now,
+        "holders": {},
+        "leases": {},
+        "pending_reholds": {},
+        "error": "",
+    }
+    try:
+        base_argv = build_ssh_base_argv(
+            ssh_target,
+            control_dir=control_dir,
+            connect_timeout_sec=connect_timeout_sec,
+            ssh_bin=ssh_bin,
+            extra_ssh_options=extra_ssh_options,
+        )
+    except Exception as exc:
+        empty["error"] = f"invalid ssh target: {exc}"
+        return empty
+
+    remote_cmd = (
+        f"python3 -c {shlex.quote(_REMOTE_HOLDERS_PROBE_PY)} {shlex.quote(str(holders_path))}"
+    )
+    try:
+        proc = subprocess.run(
+            [*base_argv, remote_cmd],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=max(0.5, float(timeout_sec)),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        empty["error"] = f"ssh gpu probe timed out after {float(timeout_sec):.1f}s"
+        return empty
+    except OSError as exc:
+        empty["error"] = f"ssh gpu probe exec error: {exc}"
+        return empty
+
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        msg = err_tail[-1][:200] if err_tail else f"ssh exited {proc.returncode}"
+        empty["error"] = msg
+        return empty
+
+    out_text = (proc.stdout or "").strip()
+    if not out_text:
+        empty["error"] = "empty ssh gpu probe output"
+        return empty
+
+    try:
+        parsed = json.loads(out_text.splitlines()[-1])
+    except Exception as exc:
+        empty["error"] = f"malformed probe output: {exc}"
+        return empty
+
+    if not isinstance(parsed, dict):
+        empty["error"] = "probe output is not a JSON object"
+        return empty
+
+    raw_probed_at = parsed.get("probed_at")
+    try:
+        probed_at = float(raw_probed_at) if raw_probed_at not in (None, "") else now
+    except (TypeError, ValueError):
+        probed_at = now
+    return {
+        "ok": bool(parsed.get("ok", False)),
+        "exists": parsed.get("exists"),
+        "probed_at": probed_at,
+        "holders": parsed.get("holders") if isinstance(parsed.get("holders"), dict) else {},
+        "leases": parsed.get("leases") if isinstance(parsed.get("leases"), dict) else {},
+        "pending_reholds": (
+            parsed.get("pending_reholds") if isinstance(parsed.get("pending_reholds"), dict) else {}
+        ),
+        "error": str(parsed.get("error") or ""),
+    }
 
 
 def close_ssh_master(

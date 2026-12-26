@@ -5,6 +5,7 @@ import collections
 import dataclasses
 import errno
 import fcntl
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -56,6 +57,7 @@ from server.fleet_ssh import (
     evaluate_colab_post_connect_guard,
     make_pdeathsig_preexec,
     parse_pgid_marker,
+    probe_remote_ssh_gpu_holders,
     reap_remote_pgid,
     resolve_colab_ssh_identity,
     safe_job_id,
@@ -98,6 +100,7 @@ _COLAB_START_MARKER = "__RP_START__"
 _COLAB_ALREADY_STARTED_MARKER = "__RP_ALREADY_STARTED__"
 _COLAB_REMOTE_TIMEOUT_MARKER = "__RP_REMOTE_TIMEOUT__="
 DEFAULT_SSH_STATUS_TTL_SEC = 15.0
+DEFAULT_REMOTE_GPU_PROBE_TTL_SEC = 12.0
 DEFAULT_WATCHDOG_INTERVAL_SEC = 1.0
 DEFAULT_SYNC_TIMEOUT_SEC = 120.0
 DEFAULT_COLAB_CHUNK_BYTES = 48_000
@@ -215,6 +218,54 @@ def _parse_int_opt(raw: Any) -> int | None:
         return int(raw)
     except (TypeError, ValueError):
         return None
+
+
+def _elapsed_from_iso(iso_ts: Any, now_wall: float) -> float:
+    raw = str(iso_ts or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        norm = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return round(max(0.0, float(now_wall) - dt.timestamp()), 2)
+    except Exception:
+        return 0.0
+
+
+def _remote_gpu_probe_sig(probe: dict[str, Any] | None) -> tuple[Any, ...]:
+    if not isinstance(probe, dict):
+        return ()
+    holders = probe.get("holders") if isinstance(probe.get("holders"), dict) else {}
+    leases = probe.get("leases") if isinstance(probe.get("leases"), dict) else {}
+    pending = probe.get("pending_reholds") if isinstance(probe.get("pending_reholds"), dict) else {}
+    return (
+        bool(probe.get("ok", False)),
+        probe.get("exists"),
+        str(probe.get("error") or ""),
+        tuple(
+            sorted(
+                (str(k), v.get("gpu_index"), v.get("pid"), v.get("mib"), v.get("started_at"), v.get("label"))
+                for k, v in holders.items()
+                if isinstance(v, dict)
+            )
+        ),
+        tuple(
+            sorted(
+                (str(k), v.get("gpu_index"), v.get("owner_pid"), v.get("label"), v.get("acquired_at"), v.get("workload_class"))
+                for k, v in leases.items()
+                if isinstance(v, dict)
+            )
+        ),
+        tuple(
+            sorted(
+                (str(k), v.get("gpu_index"), v.get("owner_pid"), v.get("label"), v.get("started_at"))
+                for k, v in pending.items()
+                if isinstance(v, dict)
+            )
+        ),
+    )
 
 
 def _parse_node_config(node_id: str, raw: dict[str, Any]) -> FleetNodeConfig | None:
@@ -1176,8 +1227,10 @@ class FleetManager:
         ssh_control_dir: Path | str | None = None,
         watchdog_interval_sec: float = DEFAULT_WATCHDOG_INTERVAL_SEC,
         ssh_status_ttl_sec: float = DEFAULT_SSH_STATUS_TTL_SEC,
+        remote_gpu_ttl_sec: float = DEFAULT_REMOTE_GPU_PROBE_TTL_SEC,
         reap_grace_sec: float = 2.0,
         remote_reaper: Callable[..., dict[str, Any]] | None = None,
+        remote_gpu_prober: Callable[..., dict[str, Any]] | None = None,
         ssh_master_checker: Callable[..., str] | None = None,
         ssh_master_warmer: Callable[..., bool] | None = None,
         ssh_syncer: Callable[..., dict[str, Any]] | None = None,
@@ -1195,8 +1248,10 @@ class FleetManager:
         self._ssh_control_dir = Path(ssh_control_dir).expanduser() if ssh_control_dir is not None else None
         self._watchdog_interval_sec = max(0.05, float(watchdog_interval_sec))
         self._ssh_status_ttl_sec = max(1.0, float(ssh_status_ttl_sec))
+        self._remote_gpu_ttl_sec = max(1.0, float(remote_gpu_ttl_sec))
         self._reap_grace_sec = max(0.1, float(reap_grace_sec))
         self._remote_reaper = remote_reaper or reap_remote_pgid
+        self._remote_gpu_prober = remote_gpu_prober or probe_remote_ssh_gpu_holders
         self._ssh_master_checker = ssh_master_checker or check_ssh_master
         self._ssh_master_warmer = ssh_master_warmer or warm_ssh_master
         self._ssh_syncer = ssh_syncer or sync_worktree_ssh
@@ -1220,6 +1275,8 @@ class FleetManager:
         self._ssh_warm_locks: dict[str, threading.Lock] = {}
         self._ssh_status_cache: dict[str, tuple[float, str]] = {}
         self._ssh_probe_inflight: set[str] = set()
+        self._remote_gpu_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._remote_gpu_inflight: set[str] = set()
         self._seq = 0
         self._started = False
         self._stop_event = threading.Event()
@@ -1351,6 +1408,11 @@ class FleetManager:
                 self._nodes = nodes
                 for nid in nodes:
                     self._node_runtimes.setdefault(nid, _NodeRuntime())
+                active_ssh_targets = {
+                    c.ssh_target for c in nodes.values() if c.enabled and c.transport == "ssh" and c.ssh_target
+                }
+                for stale_tgt in [t for t in self._remote_gpu_cache if t not in active_ssh_targets]:
+                    self._remote_gpu_cache.pop(stale_tgt, None)
             result_path = cfg_path
             result_nodes = dict(nodes)
         if notify and changed:
@@ -1371,7 +1433,11 @@ class FleetManager:
 
     def reload_nodes(self, *, refresh_ssh: bool = False) -> dict[str, Any]:
         self.reload_config(strict=True)
-        payload = self._build_nodes_payload(refresh_ssh=refresh_ssh, blocking_ssh=refresh_ssh)
+        payload = self._build_nodes_payload(
+            refresh_ssh=refresh_ssh,
+            blocking_ssh=refresh_ssh,
+            refresh_remote_gpu=refresh_ssh,
+        )
         payload["reloaded"] = True
         return payload
 
@@ -1738,7 +1804,269 @@ class FleetManager:
 
         threading.Thread(target=_worker, name=f"fleet-ssh-chk-{safe_job_id(ssh_target)[:16]}", daemon=True).start()
 
-    def _build_nodes_payload(self, *, refresh_ssh: bool = False, blocking_ssh: bool = False) -> dict[str, Any]:
+    def _probe_remote_gpu_async(self, ssh_target: str) -> None:
+        with self._lock:
+            if ssh_target in self._remote_gpu_inflight:
+                return
+            self._remote_gpu_inflight.add(ssh_target)
+
+        def _worker() -> None:
+            changed = False
+            try:
+                try:
+                    res = self._remote_gpu_prober(ssh_target, control_dir=self._ssh_control_dir)
+                except Exception as exc:
+                    res = {
+                        "ok": False,
+                        "exists": None,
+                        "probed_at": time.time(),
+                        "holders": {},
+                        "leases": {},
+                        "pending_reholds": {},
+                        "error": str(exc),
+                    }
+                if not isinstance(res, dict):
+                    res = {
+                        "ok": False,
+                        "exists": None,
+                        "probed_at": time.time(),
+                        "holders": {},
+                        "leases": {},
+                        "pending_reholds": {},
+                        "error": "invalid probe result",
+                    }
+                new_sig = _remote_gpu_probe_sig(res)
+                with self._lock:
+                    still_active = any(
+                        c.enabled and c.transport == "ssh" and c.ssh_target == ssh_target
+                        for c in self._nodes.values()
+                    )
+                    if not still_active:
+                        self._remote_gpu_cache.pop(ssh_target, None)
+                        changed = False
+                    else:
+                        prev = self._remote_gpu_cache.get(ssh_target)
+                        prev_sig = _remote_gpu_probe_sig(prev[1]) if prev is not None else ()
+                        self._remote_gpu_cache[ssh_target] = (time.monotonic(), res)
+                        changed = prev_sig != new_sig
+            finally:
+                with self._lock:
+                    self._remote_gpu_inflight.discard(ssh_target)
+            if changed:
+                self._notify_change()
+
+        threading.Thread(target=_worker, name=f"fleet-ssh-gpu-{safe_job_id(ssh_target)[:16]}", daemon=True).start()
+
+    def _attribute_remote_gpu(
+        self,
+        cfg: FleetNodeConfig,
+        probe: dict[str, Any] | None,
+        *,
+        gpu_run_by_idx: dict[int, str],
+        jobs_map: dict[str, _FleetJobRecord],
+        now_wall: float,
+    ) -> dict[str, Any]:
+        if cfg.transport != "ssh" or not cfg.ssh_target or not cfg.enabled:
+            return {
+                "remote_gpu_state": "n/a",
+                "remote_gpu_probed_at": None,
+                "remote_gpu_error": None,
+                "remote_gpu_exists": None,
+                "external_gpu_leases": [],
+                "external_gpu_holders": [],
+                "external_gpu_pending_reholds": [],
+                "external_gpu_lease_count": 0,
+                "external_gpu_holder_count": 0,
+                "external_gpu_occupied_count": 0,
+            }
+        if probe is None:
+            return {
+                "remote_gpu_state": "unknown",
+                "remote_gpu_probed_at": None,
+                "remote_gpu_error": None,
+                "remote_gpu_exists": None,
+                "external_gpu_leases": [],
+                "external_gpu_holders": [],
+                "external_gpu_pending_reholds": [],
+                "external_gpu_lease_count": 0,
+                "external_gpu_holder_count": 0,
+                "external_gpu_occupied_count": 0,
+            }
+
+        probed_at = probe.get("probed_at")
+        exists = probe.get("exists")
+        if not probe.get("ok"):
+            return {
+                "remote_gpu_state": "error",
+                "remote_gpu_probed_at": probed_at,
+                "remote_gpu_error": str(probe.get("error") or "probe failed"),
+                "remote_gpu_exists": exists,
+                "external_gpu_leases": [],
+                "external_gpu_holders": [],
+                "external_gpu_pending_reholds": [],
+                "external_gpu_lease_count": 0,
+                "external_gpu_holder_count": 0,
+                "external_gpu_occupied_count": 0,
+            }
+
+        if exists is False:
+            return {
+                "remote_gpu_state": "unknown",
+                "remote_gpu_probed_at": probed_at,
+                "remote_gpu_error": None,
+                "remote_gpu_exists": False,
+                "external_gpu_leases": [],
+                "external_gpu_holders": [],
+                "external_gpu_pending_reholds": [],
+                "external_gpu_lease_count": 0,
+                "external_gpu_holder_count": 0,
+                "external_gpu_occupied_count": 0,
+            }
+
+        configured = set(cfg.configured_gpu_indices())
+        fleet_lease_ids: set[str] = set()
+        fleet_remote_pgids: set[int] = set()
+        for jid in gpu_run_by_idx.values():
+            rec = jobs_map.get(jid)
+            if rec is None:
+                continue
+            if rec.lease_id:
+                fleet_lease_ids.add(rec.lease_id)
+            if rec.remote_pgid:
+                fleet_remote_pgids.add(int(rec.remote_pgid))
+
+        ext_leases: list[dict[str, Any]] = []
+        leased_gpu_indices: set[int] = set()
+        raw_leases = probe.get("leases") if isinstance(probe.get("leases"), dict) else {}
+        for k, entry in raw_leases.items():
+            if not isinstance(entry, dict):
+                continue
+            lid = str(entry.get("lease_id") or k or "").strip()
+            gidx = _parse_int_opt(entry.get("gpu_index"))
+            if configured and (gidx is None or gidx not in configured):
+                continue
+            owner_pid = _parse_int_opt(entry.get("owner_pid"))
+            owner_pgid = _parse_int_opt(entry.get("owner_pgid"))
+            # Dedup strictly on confirmed remote ownership identity (lease_id or remote_pgid),
+            # never merely on slot_idx while a Fleet SSH job may still be waiting/failing in gpu_lease_cmd.
+            if lid and lid in fleet_lease_ids:
+                continue
+            if owner_pgid is not None and owner_pgid in fleet_remote_pgids:
+                continue
+            if owner_pid is not None and owner_pid in fleet_remote_pgids:
+                continue
+            acq_at = str(entry.get("acquired_at") or entry.get("started_at") or "")
+            started_at = str(entry.get("started_at") or acq_at)
+            ext_leases.append(
+                {
+                    "lease_id": lid,
+                    "gpu_index": gidx,
+                    "label": str(entry.get("label") or "").strip(),
+                    "owner_pid": owner_pid,
+                    "started_at": started_at,
+                    "acquired_at": acq_at,
+                    "elapsed_sec": _elapsed_from_iso(acq_at or started_at, now_wall),
+                    "workload_class": str(entry.get("workload_class") or "default").strip() or "default",
+                    "was_held": bool(entry.get("was_held", False)),
+                    "rehold_on_release": bool(entry.get("rehold_on_release", False)),
+                    "state": "leased",
+                }
+            )
+            if gidx is not None:
+                leased_gpu_indices.add(gidx)
+        ext_leases.sort(key=lambda x: (x["gpu_index"] if x["gpu_index"] is not None else -1, x["lease_id"]))
+
+        ext_pending: list[dict[str, Any]] = []
+        pending_gpu_indices: set[int] = set()
+        raw_pending = probe.get("pending_reholds") if isinstance(probe.get("pending_reholds"), dict) else {}
+        for k, entry in raw_pending.items():
+            if not isinstance(entry, dict):
+                continue
+            gidx = _parse_int_opt(entry.get("gpu_index"))
+            if gidx is None:
+                gidx = _parse_int_opt(k)
+            if configured and (gidx is None or gidx not in configured):
+                continue
+            if gidx is not None and gidx in leased_gpu_indices:
+                continue
+            started_at = str(entry.get("started_at") or "")
+            ext_pending.append(
+                {
+                    "gpu_index": gidx,
+                    "owner_pid": _parse_int_opt(entry.get("owner_pid")),
+                    "label": str(entry.get("label") or "").strip(),
+                    "started_at": started_at,
+                    "elapsed_sec": _elapsed_from_iso(started_at, now_wall),
+                    "state": "pending_rehold",
+                }
+            )
+            if gidx is not None:
+                pending_gpu_indices.add(gidx)
+        ext_pending.sort(key=lambda x: (x["gpu_index"] if x["gpu_index"] is not None else -1))
+
+        ext_holders: list[dict[str, Any]] = []
+        held_gpu_indices: set[int] = set()
+        raw_holders = probe.get("holders") if isinstance(probe.get("holders"), dict) else {}
+        for k, entry in raw_holders.items():
+            if not isinstance(entry, dict):
+                continue
+            gidx = _parse_int_opt(entry.get("gpu_index"))
+            if gidx is None:
+                gidx = _parse_int_opt(k)
+            if configured and (gidx is None or gidx not in configured):
+                continue
+            if gidx is not None and (
+                gidx in leased_gpu_indices
+                or gidx in pending_gpu_indices
+            ):
+                continue
+            started_at = str(entry.get("started_at") or "")
+            ext_holders.append(
+                {
+                    "gpu_index": gidx,
+                    "pid": _parse_int_opt(entry.get("pid")),
+                    "mib": _parse_int_opt(entry.get("mib")) or 0,
+                    "numa_node": _parse_int_opt(entry.get("numa_node")),
+                    "pci_bus_id": str(entry.get("pci_bus_id") or ""),
+                    "started_at": started_at,
+                    "elapsed_sec": _elapsed_from_iso(started_at, now_wall),
+                    "label": str(entry.get("label") or "").strip(),
+                    "state": "held",
+                }
+            )
+            if gidx is not None:
+                held_gpu_indices.add(gidx)
+        ext_holders.sort(key=lambda x: (x["gpu_index"] if x["gpu_index"] is not None else -1))
+
+        if ext_leases:
+            state = "leased"
+        elif ext_pending:
+            state = "pending_rehold"
+        elif ext_holders:
+            state = "held"
+        else:
+            state = "idle"
+        occupied_gpus = leased_gpu_indices | pending_gpu_indices | held_gpu_indices
+        return {
+            "remote_gpu_state": state,
+            "remote_gpu_probed_at": probed_at,
+            "remote_gpu_error": None,
+            "remote_gpu_exists": exists,
+            "external_gpu_leases": ext_leases,
+            "external_gpu_holders": ext_holders,
+            "external_gpu_pending_reholds": ext_pending,
+            "external_gpu_lease_count": len(ext_leases),
+            "external_gpu_holder_count": len(ext_holders),
+            "external_gpu_occupied_count": len(occupied_gpus) or (len(ext_leases) + len(ext_pending) + len(ext_holders)),
+        }
+
+    def _build_nodes_payload(
+        self,
+        *,
+        refresh_ssh: bool = False,
+        blocking_ssh: bool = False,
+        refresh_remote_gpu: bool = False,
+    ) -> dict[str, Any]:
         now_wall = time.time()
         now_mono = time.monotonic()
         with self._lock:
@@ -1747,6 +2075,7 @@ class FleetManager:
             runtimes = dict(self._node_runtimes)
             jobs_map = dict(self._jobs)
             ssh_cache = dict(self._ssh_status_cache)
+            remote_gpu_cache = dict(self._remote_gpu_cache)
 
         nodes_out: dict[str, Any] = {}
         for nid, cfg in nodes.items():
@@ -1859,6 +2188,26 @@ class FleetManager:
                 if jid in jobs_map
             }
 
+            remote_gpu_probe: dict[str, Any] | None = None
+            if cfg.enabled and cfg.transport == "ssh" and cfg.ssh_target:
+                cached_rg = remote_gpu_cache.get(cfg.ssh_target)
+                if cached_rg is not None:
+                    remote_gpu_probe = cached_rg[1]
+                    if (
+                        refresh_remote_gpu
+                        and (now_mono - cached_rg[0]) >= self._remote_gpu_ttl_sec
+                    ):
+                        self._probe_remote_gpu_async(cfg.ssh_target)
+                elif refresh_remote_gpu:
+                    self._probe_remote_gpu_async(cfg.ssh_target)
+            remote_gpu_info = self._attribute_remote_gpu(
+                cfg,
+                remote_gpu_probe,
+                gpu_run_by_idx=gpu_run_by_idx,
+                jobs_map=jobs_map,
+                now_wall=now_wall,
+            )
+
             nodes_out[nid] = {
                 "id": nid,
                 "enabled": cfg.enabled,
@@ -1881,6 +2230,7 @@ class FleetManager:
                 "ssh_master": ssh_master,
                 "forbid_flags": list(cfg.forbid_flags),
                 "forbid_gpus": list(cfg.forbid_gpus),
+                **remote_gpu_info,
                 "pools": {
                     "cpu_build": {
                         "running": len(cpu_run),
@@ -1960,6 +2310,16 @@ class FleetManager:
                 "ssh_master": "n/a",
                 "forbid_flags": [],
                 "forbid_gpus": [],
+                "remote_gpu_state": "n/a",
+                "remote_gpu_probed_at": None,
+                "remote_gpu_error": None,
+                "remote_gpu_exists": None,
+                "external_gpu_leases": [],
+                "external_gpu_holders": [],
+                "external_gpu_pending_reholds": [],
+                "external_gpu_lease_count": 0,
+                "external_gpu_holder_count": 0,
+                "external_gpu_occupied_count": 0,
                 "pools": {
                     "cpu_build": {
                         "running": len(cpu_run),
@@ -1987,12 +2347,20 @@ class FleetManager:
 
     def get_nodes_state(self, *, refresh_ssh: bool = False) -> dict[str, Any]:
         self._maybe_reload_config()
-        return self._build_nodes_payload(refresh_ssh=refresh_ssh, blocking_ssh=refresh_ssh)
+        return self._build_nodes_payload(
+            refresh_ssh=refresh_ssh,
+            blocking_ssh=refresh_ssh,
+            refresh_remote_gpu=refresh_ssh,
+        )
 
     def get_snapshot(self) -> dict[str, Any]:
         """Fast non-blocking snapshot for UI engine polling."""
         self._maybe_reload_config()
-        return self._build_nodes_payload(refresh_ssh=False, blocking_ssh=False)
+        return self._build_nodes_payload(
+            refresh_ssh=False,
+            blocking_ssh=False,
+            refresh_remote_gpu=self._started,
+        )
 
     def _build_env_and_cwd(
         self,
