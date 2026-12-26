@@ -700,6 +700,7 @@ def create_sidecar_server(
                         if wait_sec < 0:
                             wait_sec = 0.0
                         wait_sec = min(wait_sec, MAX_HTTP_ACQUIRE_WAIT_SEC)
+                    wait_for_hold = bool(data.get("wait_for_hold", False))
                     waiter_id = data.get("waiter_id")
                     result = local_gpu.acquire_lease(
                         lease_id=str(lease_id) if lease_id is not None else None,
@@ -713,6 +714,7 @@ def create_sidecar_server(
                         numa_policy=numa_policy_opt,
                         workload_class=workload_class,
                         wait_sec=wait_sec,
+                        wait_for_hold=wait_for_hold,
                         waiter_id=str(waiter_id) if waiter_id is not None and str(waiter_id).strip() else None,
                         on_change=ENGINE.trigger_refresh,
                     )

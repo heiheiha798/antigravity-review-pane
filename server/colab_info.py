@@ -18,6 +18,9 @@ from server.colab_auth import (
     COLAB_AUTH_MANAGER,
     build_colab_subprocess_env,
     classify_colab_error,
+    get_colab_log_size,
+    has_valid_colab_token,
+    read_colab_log_tail,
 )
 from server.colab_setup import get_colab_runtime_dir
 from server.fleet_ssh import make_pdeathsig_preexec, terminate_session_group
@@ -1299,6 +1302,7 @@ def probe_colab_sessions_telemetry(
                 skipped.append(name)
                 continue
             env = build_colab_subprocess_env(config_dir=config_dir)
+            log_offset = get_colab_log_size(config_dir=config_dir)
             cmd = [colab_bin]
             if config_dir is not None:
                 cmd.extend(["--config", str(Path(config_dir) / "sessions.json")])
@@ -1340,7 +1344,14 @@ def probe_colab_sessions_telemetry(
                 probed.append(name)
             else:
                 raw_err = ((stderr_txt or "") + "\n" + (stdout_txt or "")).strip()
-                classified = classify_colab_error(stdout_txt or "", stderr_txt or "", proc.returncode)
+                log_tail, _ = read_colab_log_tail(offset=log_offset, config_dir=config_dir)
+                classified = classify_colab_error(
+                    stdout_txt or "",
+                    stderr_txt or "",
+                    proc.returncode,
+                    log_tail=log_tail,
+                    has_valid_token=has_valid_colab_token(config_dir=config_dir),
+                )
                 if classified["kind"] == "auth":
                     COLAB_AUTH_MANAGER.mark_auth_error(classified["summary"])
                 if _is_colab_missing_or_unassign_404(raw_err):
@@ -1410,6 +1421,7 @@ def stop_colab_session(session_name: str, *, config_dir: Path | None = None) -> 
         sessions_cmd.append("sessions")
 
         with _get_session_lock(name):
+            log_offset = get_colab_log_size(config_dir=config_dir)
             proc = subprocess.run(
                 stop_cmd,
                 stdin=subprocess.DEVNULL,
@@ -1455,9 +1467,18 @@ def stop_colab_session(session_name: str, *, config_dir: Path | None = None) -> 
                 except Exception:
                     pass
 
-            classified = classify_colab_error(proc.stdout or "", proc.stderr or "", proc.returncode)
+            log_tail, _ = read_colab_log_tail(offset=log_offset, config_dir=config_dir)
+            classified = classify_colab_error(
+                proc.stdout or "",
+                proc.stderr or "",
+                proc.returncode,
+                log_tail=log_tail,
+                has_valid_token=has_valid_colab_token(config_dir=config_dir),
+            )
             if classified["kind"] == "auth":
                 COLAB_AUTH_MANAGER.mark_auth_error(classified["summary"])
+                err_msg = classified["summary"]
+            elif classified["kind"] == "transient_network":
                 err_msg = classified["summary"]
             else:
                 err_msg = _format_colab_cli_error(out, proc.returncode) or classified["summary"]
@@ -1491,7 +1512,7 @@ class ColabPollerManager:
         self._thread: threading.Thread | None = None
         self._state: dict[str, Any] = {
             "status": "idle",  # idle | running | acquired | cancelled | error
-            "error_kind": "",  # "" | auth | capacity
+            "error_kind": "",  # "" | auth | capacity | transient_network
             "gpu": "",
             "session_name": "",
             "high_mem": False,
@@ -1693,6 +1714,7 @@ class ColabPollerManager:
             rc = -1
             stdout = ""
             stderr = ""
+            log_offset = get_colab_log_size()
             proc: subprocess.Popen[str] | None = None
             try:
                 proc = subprocess.Popen(
@@ -1862,7 +1884,14 @@ class ColabPollerManager:
                 )
                 return
 
-            classified = classify_colab_error(stdout, stderr, rc)
+            log_tail, _ = read_colab_log_tail(offset=log_offset)
+            classified = classify_colab_error(
+                stdout,
+                stderr,
+                rc,
+                log_tail=log_tail,
+                has_valid_token=has_valid_colab_token(),
+            )
             if classified["kind"] == "auth":
                 with self._lock:
                     if self._stop_event is not stop_event or stop_event.is_set():
@@ -1880,15 +1909,22 @@ class ColabPollerManager:
             summary = classified["summary"] or f"exit={rc}"
             elapsed = time.monotonic() - t0
             sleep_s = max(0.0, interval_sec - elapsed)
+            err_kind = "transient_network" if classified["kind"] == "transient_network" else "capacity"
             with self._lock:
                 if self._stop_event is not stop_event or stop_event.is_set():
                     return
                 self._state["next_attempt_at"] = time.time() + sleep_s
-                self._state["error_kind"] = "capacity"
-            self._append_log(
-                f"第 {attempt} 次未分配到：{summary}（{int(round(sleep_s))}s 后重试）",
-                on_change=on_change,
-            )
+                self._state["error_kind"] = err_kind
+            if err_kind == "transient_network":
+                self._append_log(
+                    f"第 {attempt} 次遇到临时网络/SSL 错误（未中断授权）：{summary}（{int(round(sleep_s))}s 后重试）",
+                    on_change=on_change,
+                )
+            else:
+                self._append_log(
+                    f"第 {attempt} 次未分配到：{summary}（{int(round(sleep_s))}s 后重试）",
+                    on_change=on_change,
+                )
 
             if sleep_s > 0 and stop_event.wait(timeout=sleep_s):
                 return
@@ -2202,6 +2238,7 @@ class ColabKeepaliveManager:
                 continue
 
             env = build_colab_subprocess_env(config_dir=self._config_dir)
+            log_offset = get_colab_log_size(config_dir=self._config_dir)
             ping_started_mono = time.monotonic()
             try:
                 if _is_session_stopping(name):
@@ -2283,7 +2320,14 @@ class ColabKeepaliveManager:
                     continue
                 else:
                     raw_err = ((stderr_txt or "") + "\n" + (stdout_txt or "")).strip()
-                    classified = classify_colab_error(stdout_txt or "", stderr_txt or "", proc.returncode)
+                    log_tail, _ = read_colab_log_tail(offset=log_offset, config_dir=self._config_dir)
+                    classified = classify_colab_error(
+                        stdout_txt or "",
+                        stderr_txt or "",
+                        proc.returncode,
+                        log_tail=log_tail,
+                        has_valid_token=has_valid_colab_token(config_dir=self._config_dir),
+                    )
                     err_msg = classified["summary"] or _format_colab_cli_error(
                         raw_err,
                         proc.returncode,

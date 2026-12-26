@@ -34,6 +34,8 @@ _AUTH_DEFINITE_PATTERNS = (
     re.compile(r"Enter the authorization code", re.I),
     re.compile(r"No valid default credentials found", re.I),
     re.compile(r"\binvalid_grant\b", re.I),
+    re.compile(r"\binvalid_client\b", re.I),
+    re.compile(r"\bunauthorized_client\b", re.I),
     re.compile(r"Token has been expired or revoked", re.I),
     re.compile(r"Reauthentication is needed", re.I),
     re.compile(r"RefreshError", re.I),
@@ -44,9 +46,28 @@ _AUTH_DEFINITE_PATTERNS = (
     ),
 )
 _EXPIRED_TOKEN_RE = re.compile(
-    r"\binvalid_grant\b|Token has been expired or revoked|Reauthentication is needed|RefreshError",
+    r"\binvalid_grant\b|\binvalid_client\b|\bunauthorized_client\b|Token has been expired or revoked|Reauthentication is needed|RefreshError",
     re.I,
 )
+_PERMANENT_AUTH_ERROR_RE = re.compile(
+    r"\binvalid_grant\b|\binvalid_client\b|\bunauthorized_client\b|"
+    r"Token has been expired or revoked|Reauthentication is needed|"
+    r"Client OAuth config not found|No valid default credentials found|"
+    r"(?:401\s+(?:Unauthorized|Unauthenticated)|(?:Unauthorized|Unauthenticated)\s*\(?401\)?|Invalid Credentials)",
+    re.I,
+)
+_TRANSIENT_NETWORK_RE = re.compile(
+    r"SSLEOFError|SSLError|UNEXPECTED_EOF_WHILE_READING|"
+    r"ConnectionError|ConnectionResetError|ConnectionAbortedError|ConnectionRefusedError|"
+    r"RemoteDisconnected|NewConnectionError|ProtocolError|ChunkedEncodingError|"
+    r"ReadTimeout|ConnectTimeout|TimeoutError|timed out|ProxyError|"
+    r"Max retries exceeded|NameResolutionError|Temporary failure in name resolution|"
+    r"TransportError|"
+    r"(?:HTTP/\S+\s+|status(?:\s+code)?[:=\s]+|\bError\s+)(?:502|503|504)\b|"
+    r"\b(?:502|503|504)\s+(?:Bad Gateway|Service Unavailable|Gateway Timeout)\b",
+    re.I,
+)
+_TOKEN_REFRESH_FAIL_RE = re.compile(r"Failed to refresh token:\s*(.+)", re.I)
 _NOISE_LINE_PATTERNS = (
     re.compile(r"^\[colab\]\s*Creating session\b", re.I),
     re.compile(r"^Warning:\s*Keyring\b", re.I),
@@ -85,7 +106,102 @@ def get_colab_token_path(
     return home / ".config" / "colab-cli" / "token.json"
 
 
-def _read_token_file_info(token_path: Path) -> tuple[bool, str]:
+def get_colab_log_path(
+    config_dir: Path | None = None,
+    *,
+    home_dir: Path | None = None,
+) -> Path:
+    """Return path to `colab.log` (upstream `colab_cli.common.setup_logging` always uses `~/.config/colab-cli/colab.log`)."""
+    del config_dir
+    home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    return home / ".config" / "colab-cli" / "colab.log"
+
+
+def get_colab_log_size(
+    config_dir: Path | None = None,
+    *,
+    home_dir: Path | None = None,
+    log_path: Path | None = None,
+) -> int:
+    """Return current byte size of `colab.log`, or 0 if missing/unreadable."""
+    target = Path(log_path).expanduser() if log_path is not None else get_colab_log_path(config_dir, home_dir=home_dir)
+    try:
+        return int(target.stat().st_size)
+    except OSError:
+        return 0
+
+
+def read_colab_log_tail(
+    offset: int | None = None,
+    *,
+    config_dir: Path | None = None,
+    home_dir: Path | None = None,
+    log_path: Path | None = None,
+    max_bytes: int = 32768,
+) -> tuple[str, int]:
+    """Read newly appended text from `colab.log` since `offset`.
+
+    Handles missing files, log truncation/rotation (`size < offset`), and caps read size.
+    Returns `(text, new_offset)`.
+    """
+    target = Path(log_path).expanduser() if log_path is not None else get_colab_log_path(config_dir, home_dir=home_dir)
+    try:
+        size = int(target.stat().st_size)
+    except OSError:
+        return ("", 0)
+    if size <= 0:
+        return ("", 0)
+    cap = max(1, int(max_bytes))
+    if offset is None or offset < 0 or size < offset:
+        start = max(0, size - cap)
+    else:
+        start = max(int(offset), size - cap)
+    if start >= size:
+        return ("", size)
+    try:
+        with target.open("rb") as fh:
+            fh.seek(start)
+            data = fh.read(size - start)
+        return (data.decode("utf-8", errors="replace"), size)
+    except OSError:
+        return ("", size)
+
+
+def has_valid_colab_token(
+    config_dir: Path | None = None,
+    *,
+    home_dir: Path | None = None,
+) -> bool:
+    """Return True if `token.json` exists and contains a non-empty `refresh_token`."""
+    ok, _ = _read_token_file_info(
+        get_colab_token_path(config_dir, home_dir=home_dir),
+        require_refresh_token=True,
+    )
+    return ok
+
+
+def is_transient_refresh_error(text: str) -> bool:
+    """Return True when a token-refresh error is a transient TLS/network/proxy glitch."""
+    cleaned = _ANSI_RE.sub("", text or "").strip()
+    if not cleaned:
+        return False
+    if _PERMANENT_AUTH_ERROR_RE.search(cleaned):
+        return False
+    return bool(_TRANSIENT_NETWORK_RE.search(cleaned))
+
+
+def _extract_last_token_refresh_failure(text: str) -> str:
+    matches = _TOKEN_REFRESH_FAIL_RE.findall(_ANSI_RE.sub("", text or ""))
+    if not matches:
+        return ""
+    return str(matches[-1]).strip()
+
+
+def _read_token_file_info(
+    token_path: Path,
+    *,
+    require_refresh_token: bool = False,
+) -> tuple[bool, str]:
     """Inspect a Colab OAuth2 token file and return (is_valid_shape, account_hint)."""
     if not token_path.is_file():
         return (False, "")
@@ -95,7 +211,9 @@ def _read_token_file_info(token_path: Path) -> tuple[bool, str]:
         return (False, "")
     if not isinstance(raw, dict):
         return (False, "")
-    has_creds = bool(str(raw.get("refresh_token") or "").strip() or str(raw.get("token") or "").strip())
+    has_refresh = bool(str(raw.get("refresh_token") or "").strip())
+    has_access = bool(str(raw.get("token") or "").strip())
+    has_creds = has_refresh if require_refresh_token else (has_refresh or has_access)
     if not has_creds:
         return (False, "")
     account = str(raw.get("account") or raw.get("email") or "").strip()
@@ -264,21 +382,61 @@ def build_colab_subprocess_env(
     return env
 
 
-def classify_colab_error(stdout: str, stderr: str, rc: int) -> dict[str, str]:
-    """Classify a failed `colab` CLI invocation into `auth` vs `capacity` failure."""
+def classify_colab_error(
+    stdout: str,
+    stderr: str,
+    rc: int,
+    *,
+    log_tail: str = "",
+    has_valid_token: bool | None = None,
+) -> dict[str, str]:
+    """Classify a failed `colab` CLI invocation into `auth`, `transient_network`, or `capacity`."""
     clean_err = _ANSI_RE.sub("", stderr or "")
     clean_out = _ANSI_RE.sub("", stdout or "")
+    clean_log = _ANSI_RE.sub("", log_tail or "")
     combined = (clean_err + "\n" + clean_out).strip()
+    combined_with_log = (combined + "\n" + clean_log).strip() if clean_log else combined
 
     is_keyring_locked = bool(_KEYRING_LOCKED_RE.search(combined))
-    is_auth_fail = any(pat.search(combined) for pat in _AUTH_DEFINITE_PATTERNS)
+    # Genuine revocation / permanent OAuth errors ALWAYS fail closed to `auth`,
+    # even if a transient network glitch also appeared in stdout/stderr/log_tail.
+    is_permanent_auth = bool(_PERMANENT_AUTH_ERROR_RE.search(combined_with_log))
+
+    if not is_permanent_auth:
+        direct_refresh_err = _extract_last_token_refresh_failure(combined)
+        log_refresh_err = _extract_last_token_refresh_failure(clean_log) if clean_log else ""
+
+        # Direct stderr/stdout refresh error only occurs when colab_cli already loaded a
+        # token with a refresh_token; respect explicit has_valid_token=False to fail closed.
+        transient_reason = ""
+        if direct_refresh_err:
+            # Never fall back to shared colab.log when this invocation directly printed
+            # its own non-transient refresh error.
+            if is_transient_refresh_error(direct_refresh_err) and has_valid_token is not False:
+                transient_reason = direct_refresh_err
+        elif log_refresh_err and is_transient_refresh_error(log_refresh_err) and has_valid_token is True:
+            transient_reason = log_refresh_err
+
+        if transient_reason:
+            detail_src = (f"Failed to refresh token: {transient_reason}\n" + combined).strip()
+            return {
+                "kind": "transient_network",
+                "summary": (
+                    "Colab Token 刷新时遇到临时网络/SSL 错误（本地凭据仍有效）："
+                    f"{transient_reason[:140]}"
+                ),
+                "detail": detail_src[:400],
+                "keyring_locked": "1" if is_keyring_locked else "",
+            }
+
+    is_auth_fail = any(pat.search(combined) for pat in _AUTH_DEFINITE_PATTERNS) or is_permanent_auth
     has_capacity_marker = bool(_CAPACITY_MARKER_RE.search(combined))
 
     # Standalone keyring-locked failure without any allocation/capacity signal is an auth failure.
     if is_auth_fail or (is_keyring_locked and not has_capacity_marker):
-        if _EXPIRED_TOKEN_RE.search(combined):
+        if _EXPIRED_TOKEN_RE.search(combined_with_log):
             summary = "Colab 登录凭据已失效或被撤销，请点击「重新授权」完成认证"
-        elif re.search(r"No valid default credentials found", combined, re.I):
+        elif re.search(r"No valid default credentials found", combined_with_log, re.I):
             summary = "未检测到有效的 Colab ADC 凭据，请先完成授权登录"
         elif is_keyring_locked:
             summary = "Colab 尚未完成授权（且系统 Keyring 已锁定），请点击「Colab 授权登录」完成认证"
