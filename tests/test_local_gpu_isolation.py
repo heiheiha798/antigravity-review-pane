@@ -568,6 +568,233 @@ class TestLocalGPUIsolation(unittest.TestCase):
             lg._check_allow_idle_state_precheck(server_override_state, 4, numa_policy="any")
         )
 
+    def test_explicit_gpu_wait_fails_fast_on_unheld_idle_and_expired_pending_rehold(self) -> None:
+        # 1. Explicit --gpu 7 --wait fails fast immediately when GPU 7 is unheld idle.
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _IsolationMockGPUManager(
+                gpus_csv=_INCIDENT_GPUS_CSV,
+                numa_by_gpu=_INCIDENT_NUMA,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                t0 = time.monotonic()
+                res = mgr.acquire_lease(
+                    lease_id="unheld-7",
+                    gpu_index=7,
+                    label="wait-unheld-7",
+                    held_only=True,
+                    wait_sec=5.0,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["reason"], "no_held_gpu")
+                self.assertTrue(res.get("unheld_idle"))
+                self.assertEqual(res.get("gpu_index"), 7)
+                self.assertIn("wait-for-hold", res["error"])
+                self.assertLess(elapsed, 0.5)
+                self.assertEqual(mgr.get_state(force=True)["waiter_count"], 0)
+            finally:
+                mgr.stop_watchdog()
+
+        # 2. Waiter queued while GPU 7 is pending_rehold wakes & fails fast once pending_rehold expires.
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _IsolationMockGPUManager(
+                gpus_csv=_INCIDENT_GPUS_CSV,
+                numa_by_gpu=_INCIDENT_NUMA,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                gpu7 = next(g for g in mgr.mock_gpus if g["index"] == 7)
+                gpu7_uuid = str(gpu7["uuid"])
+                now_mono = time.monotonic()
+                mgr._pending_reholds["7"] = {
+                    "gpu_index": 7,
+                    "uuid": gpu7_uuid,
+                    "hold_mib": 1024,
+                    "lease_id": "prev-7",
+                    "label": "prev-job",
+                    "created_at": "2026-12-26T13:00:00Z",
+                    "deadline_at": "2026-12-26T13:01:00Z",
+                    "deadline_epoch": time.time() - 1.0,
+                    "deadline_monotonic": now_mono - 1.0,
+                    "reason": "draining_same_uid",
+                }
+                result_box: dict[str, Any] = {}
+
+                def _wait_gpu7() -> None:
+                    result_box["res"] = mgr.acquire_lease(
+                        lease_id="wait-expiring-7",
+                        gpu_index=7,
+                        label="issue-41-job",
+                        held_only=True,
+                        wait_sec=5.0,
+                    )
+
+                th = threading.Thread(target=_wait_gpu7, daemon=True)
+                th.start()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and mgr.get_state(force=True)["waiter_count"] == 0:
+                    time.sleep(0.02)
+                st_waiting = mgr.get_state(force=True)
+                self.assertEqual(st_waiting["waiter_count"], 1)
+                self.assertEqual(st_waiting["waiters"][0]["waiting_reason"], "busy")
+                self.assertEqual(st_waiting["waiters"][0]["gpu_index"], 7)
+
+                # Simulate pending_rehold expiry while the same-UID stray process is STILL occupying GPU 7.
+                stray_pid = 999123
+                busy_gpu7 = dict(gpu7)
+                busy_gpu7["memory_used_mib"] = 2048
+                busy_apps = [
+                    {
+                        "gpu_uuid": gpu7_uuid,
+                        "pid": stray_pid,
+                        "process_name": "stray",
+                        "used_memory_mib": 2048,
+                    }
+                ]
+                gpu7["memory_used_mib"] = 2048
+                mgr.mock_apps = list(busy_apps)
+                with mock.patch.object(mgr, "_get_pid_uid", return_value=os.getuid()):
+                    with mgr._lock:
+                        done = mgr._process_pending_rehold_locked("7", True, [busy_gpu7], busy_apps, "")
+                self.assertTrue(done)
+                self.assertNotIn("7", mgr._pending_reholds)
+                self.assertNotIn("7", mgr._holders)
+
+                th.join(timeout=2.0)
+                self.assertFalse(th.is_alive(), "waiter stayed stuck after pending_rehold expired")
+                res = result_box["res"]
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["reason"], "no_held_gpu")
+                self.assertTrue(res.get("unheld"))
+                self.assertFalse(res.get("unheld_idle"))
+                self.assertEqual(mgr.get_state(force=True)["waiter_count"], 0)
+            finally:
+                mgr.stop_watchdog()
+
+        # 3. Explicit wait_for_hold=True waits with waiting_reason="no_held_gpu" and wakes on hold_gpu(7).
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _IsolationMockGPUManager(
+                gpus_csv=_INCIDENT_GPUS_CSV,
+                numa_by_gpu=_INCIDENT_NUMA,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                result_box = {}
+
+                def _wait_for_hold_7() -> None:
+                    result_box["res"] = mgr.acquire_lease(
+                        lease_id="wait-hold-7",
+                        gpu_index=7,
+                        label="wait-hold-job",
+                        held_only=True,
+                        wait_for_hold=True,
+                        wait_sec=3.0,
+                    )
+
+                th = threading.Thread(target=_wait_for_hold_7, daemon=True)
+                th.start()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and mgr.get_state(force=True)["waiter_count"] == 0:
+                    time.sleep(0.02)
+                st_w = mgr.get_state(force=True)
+                self.assertEqual(st_w["waiter_count"], 1)
+                self.assertEqual(st_w["waiters"][0]["waiting_reason"], "no_held_gpu")
+                self.assertEqual(st_w["waiters"][0]["gpu_index"], 7)
+
+                self.assertTrue(mgr.hold_gpu(7)["ok"])
+                th.join(timeout=2.0)
+                self.assertFalse(th.is_alive())
+                self.assertTrue(result_box["res"]["ok"])
+                self.assertEqual(result_box["res"]["gpu_index"], 7)
+            finally:
+                mgr.stop_watchdog()
+
+        # 4. Wildcard gpu_index=None with no held GPUs still waits with waiting_reason="no_held_gpu".
+        with tempfile.TemporaryDirectory() as td:
+            mgr = _IsolationMockGPUManager(
+                gpus_csv=_INCIDENT_GPUS_CSV,
+                numa_by_gpu=_INCIDENT_NUMA,
+                registry_path=Path(td) / "holders.json",
+            )
+            try:
+                result_box = {}
+
+                def _wait_any() -> None:
+                    result_box["res"] = mgr.acquire_lease(
+                        lease_id="wait-any",
+                        gpu_index=None,
+                        label="wait-any-job",
+                        held_only=True,
+                        wait_sec=3.0,
+                    )
+
+                th = threading.Thread(target=_wait_any, daemon=True)
+                th.start()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and mgr.get_state(force=True)["waiter_count"] == 0:
+                    time.sleep(0.02)
+                st_any = mgr.get_state(force=True)
+                self.assertEqual(st_any["waiter_count"], 1)
+                self.assertEqual(st_any["waiters"][0]["waiting_reason"], "no_held_gpu")
+
+                self.assertTrue(mgr.hold_gpu(2)["ok"])
+                th.join(timeout=2.0)
+                self.assertFalse(th.is_alive())
+                self.assertTrue(result_box["res"]["ok"])
+                self.assertEqual(result_box["res"]["gpu_index"], 2)
+            finally:
+                mgr.stop_watchdog()
+
+        # 5. CLI _run_with_lease --gpu 7 --wait fails fast on 409 no_held_gpu (even from older sidecar).
+        cli_args = argparse.Namespace(
+            gpu=7,
+            label="cli-unheld-7",
+            lease_id=None,
+            allow_idle=False,
+            claim_idle=False,
+            no_rehold=False,
+            allow_build_in_lease=True,
+            numa_policy=None,
+            workload_class="default",
+            numa_bind=False,
+            wait=True,
+            wait_for_hold=False,
+            wait_timeout=0.0,
+            url="http://127.0.0.1:9999",
+            token="tok",
+        )
+        post_calls: list[dict[str, Any]] = []
+
+        def _fake_post(_url: str, path: str, payload: dict[str, Any], **_kw: Any) -> tuple[int, dict[str, Any]]:
+            post_calls.append({"path": path, **payload})
+            return (409, {"ok": False, "reason": "no_held_gpu", "error": "GPU 7 is unheld idle"})
+
+        with mock.patch.object(lg, "_sidecar_post_json", side_effect=_fake_post), redirect_stderr(io.StringIO()):
+            rc = _run_with_lease(cli_args, ["echo", "hi"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(len(post_calls), 1)
+        self.assertEqual(post_calls[0]["path"], "/api/gpu/local/acquire")
+
+        # 6. CLI _run_with_lease --gpu 7 --wait --wait-for-hold retries until hold arrives.
+        cli_args.wait_for_hold = True
+        post_calls_retry: list[dict[str, Any]] = []
+
+        def _fake_post_then_ok(_url: str, path: str, payload: dict[str, Any], **_kw: Any) -> tuple[int, dict[str, Any]]:
+            post_calls_retry.append({"path": path, **payload})
+            if path == "/api/gpu/local/acquire":
+                if len([c for c in post_calls_retry if c["path"] == "/api/gpu/local/acquire"]) == 1:
+                    return (409, {"ok": False, "reason": "no_held_gpu", "unheld_idle": True, "error": "unheld"})
+                return (200, {"ok": True, "lease_id": "cli-lease-7", "gpu_index": 7, "was_held": True})
+            return (200, {"ok": True})
+
+        with mock.patch.object(lg, "_sidecar_post_json", side_effect=_fake_post_then_ok), redirect_stderr(io.StringIO()):
+            rc2 = _run_with_lease(cli_args, ["true"])
+        self.assertEqual(rc2, 0)
+        acq_calls = [c for c in post_calls_retry if c["path"] == "/api/gpu/local/acquire"]
+        self.assertEqual(len(acq_calls), 2)
+        self.assertTrue(acq_calls[0].get("wait_for_hold"))
+
 
 if __name__ == "__main__":
     unittest.main()

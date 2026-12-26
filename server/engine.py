@@ -419,7 +419,12 @@ def _snapshot_fingerprint(snap: dict[str, Any]) -> str:
             ],
             (snap.get("local_gpu") or {}).get("waiter_count"),
             [
-                (w.get("waiter_id"), w.get("label"))
+                (
+                    w.get("waiter_id"),
+                    w.get("label"),
+                    w.get("waiting_reason"),
+                    w.get("waiting_detail"),
+                )
                 for w in ((snap.get("local_gpu") or {}).get("waiters") or [])
             ],
         ),

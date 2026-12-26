@@ -2286,6 +2286,22 @@ function renderDrainingBadge(lease: any): string {
   return '<span class="pill pill-draining" title="优雅排空中：等待任务退出后不再回占">释放中/排空</span>';
 }
 
+function formatGpuWaitReason(w: any): string {
+  const reason = String(w?.waiting_reason || '').trim();
+  if (!reason) return '';
+  const hasGpu = w?.gpu_index !== undefined && w?.gpu_index !== null && w?.gpu_index !== '';
+  if (reason === 'no_held_gpu') {
+    return hasGpu ? `GPU${w.gpu_index}未占用` : '无已占用卡';
+  }
+  if (reason === 'busy') {
+    return hasGpu ? `GPU${w.gpu_index}忙碌` : 'GPU忙碌';
+  }
+  if (reason === 'numa_busy') {
+    return 'NUMA占用';
+  }
+  return reason;
+}
+
 function renderGpuWaiterSummary(localGpu: any): string {
   const waiterCount = Number(localGpu?.waiter_count || 0);
   if (waiterCount <= 0) return '';
@@ -2294,9 +2310,11 @@ function renderGpuWaiterSummary(localGpu: any): string {
     const label = String(w?.label || w?.waiter_id || '').trim() || '未命名任务';
     const wc = String(w?.workload_class || 'default');
     const policy = String(w?.numa_policy || '');
-    const extra = [wc !== 'default' ? wc : '', policy].filter(Boolean).join(' / ');
+    const reasonText = formatGpuWaitReason(w);
+    const reasonDetail = String(w?.waiting_detail || '').trim();
+    const extra = [wc !== 'default' ? wc : '', policy, reasonText].filter(Boolean).join(' / ');
     const waiting = Number(w?.waiting_sec || 0);
-    const title = `${label}${extra ? ` (${extra})` : ''} · 已等待 ${waiting.toFixed(1)}s`;
+    const title = `${label}${extra ? ` (${extra})` : ''} · 已等待 ${waiting.toFixed(1)}s${reasonDetail ? ` · ${reasonDetail}` : ''}`;
     return `<span class="gpu-waiter-item" title="${esc(title)}">${esc(label)}${extra ? `（${esc(extra)}）` : ''}</span>`;
   });
   const more = waiterCount > items.length ? `<span class="gpu-waiter-more">+${waiterCount - items.length}</span>` : '';
@@ -3146,9 +3164,12 @@ function renderColabTab(): string {
           .join('')}</div>`;
 
   const isPollerAuthError = poller.status === 'error' && poller.error_kind === 'auth';
+  const isPollerTransientNet = poller.status === 'running' && poller.error_kind === 'transient_network';
   const pollerStatusPill =
     poller.status === 'running'
-      ? `<span class="pill pill-warn">轮询中 · 第 ${poller.attempt || 0} 次（等待算力）</span>`
+      ? isPollerTransientNet
+        ? `<span class="pill pill-warn">轮询中 · 第 ${poller.attempt || 0} 次（网络重试中）</span>`
+        : `<span class="pill pill-warn">轮询中 · 第 ${poller.attempt || 0} 次（等待算力）</span>`
       : poller.status === 'acquired'
         ? '<span class="pill pill-ok">已申请成功</span>'
         : poller.status === 'cancelled'

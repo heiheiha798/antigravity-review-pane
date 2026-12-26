@@ -3268,6 +3268,12 @@ class LocalGPUManager:
         }
         if entry.get("gpu_index") is not None:
             public["gpu_index"] = int(entry["gpu_index"])
+        waiting_reason = str(entry.get("waiting_reason") or "").strip()
+        if waiting_reason:
+            public["waiting_reason"] = waiting_reason
+        waiting_detail = str(entry.get("waiting_detail") or "").strip()
+        if waiting_detail:
+            public["waiting_detail"] = waiting_detail
         return public
 
     def _register_waiter_locked(
@@ -3282,6 +3288,8 @@ class LocalGPUManager:
         numa_policy: str,
         last_attempt_gen: int,
         timeout_sec: float,
+        waiting_reason: str = "",
+        waiting_detail: str = "",
     ) -> dict[str, Any]:
         now_mono = time.monotonic()
         now_epoch = time.time()
@@ -3313,6 +3321,8 @@ class LocalGPUManager:
             "enqueued_monotonic": enqueued_mono,
             "seq": self._waiter_seq,
             "last_attempt_gen": int(last_attempt_gen),
+            "waiting_reason": str(waiting_reason or "").strip(),
+            "waiting_detail": str(waiting_detail or "").strip()[:180],
         }
         self._waiters[waiter_id] = entry
         return entry
@@ -3985,10 +3995,24 @@ class LocalGPUManager:
         }
 
     @staticmethod
-    def _is_waitable_failure(result: dict[str, Any]) -> bool:
+    def _is_waitable_failure(
+        result: dict[str, Any],
+        *,
+        gpu_index: int | None = None,
+        wait_for_hold: bool = False,
+    ) -> bool:
         if result.get("ok"):
             return False
-        return str(result.get("reason") or "") in ("busy", "no_held_gpu", "numa_busy")
+        reason = str(result.get("reason") or "")
+        if reason in ("busy", "numa_busy"):
+            return True
+        if reason == "no_held_gpu":
+            if wait_for_hold:
+                return True
+            if gpu_index is not None or bool(result.get("unheld_idle")) or bool(result.get("unheld")):
+                return False
+            return True
+        return False
 
     def acquire_lease(
         self,
@@ -4004,6 +4028,7 @@ class LocalGPUManager:
         numa_policy: str | None = None,
         workload_class: str = "default",
         wait_sec: float = 0.0,
+        wait_for_hold: bool = False,
         waiter_id: str | None = None,
         on_change: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
@@ -4113,11 +4138,17 @@ class LocalGPUManager:
                         break
                     if not wait_enabled:
                         break
-                    if not self._is_waitable_failure(result):
+                    if not self._is_waitable_failure(
+                        result,
+                        gpu_index=gpu_index,
+                        wait_for_hold=bool(wait_for_hold),
+                    ):
                         if waiter_registered:
                             self._remove_waiter_locked(wid, keep_history=False)
                             self._cond.notify_all()
                         break
+                    wait_reason = str(result.get("reason") or "").strip()
+                    wait_detail = str(result.get("error") or "").strip()[:180]
                     if not waiter_registered:
                         waiter_registered = True
                         entry = self._register_waiter_locked(
@@ -4130,10 +4161,14 @@ class LocalGPUManager:
                             numa_policy=effective_policy,
                             last_attempt_gen=cur_gen,
                             timeout_sec=wait_sec_f,
+                            waiting_reason=wait_reason,
+                            waiting_detail=wait_detail,
                         )
                     else:
                         assert entry is not None
                         entry["last_attempt_gen"] = cur_gen
+                        entry["waiting_reason"] = wait_reason
+                        entry["waiting_detail"] = wait_detail
                     # Let the next un-attempted waiter for this availability generation try.
                     self._cond.notify_all()
 
@@ -4291,7 +4326,14 @@ class LocalGPUManager:
                         return {
                             "ok": False,
                             "reason": "no_held_gpu",
-                            "error": f"No self-held local GPU available (GPU {idx} is unheld idle)",
+                            "gpu_index": idx,
+                            "unheld": True,
+                            "unheld_idle": True,
+                            "error": (
+                                f"GPU {idx} is currently unheld idle (no active holder, lease, or pending_rehold). "
+                                f"Refusing to wait indefinitely; hold GPU {idx} first, pass --wait-for-hold "
+                                f"to wait for it to be held, or drop --gpu to wait for any held GPU."
+                            ),
                             "state": state_before,
                         }
                     would_rehold = bool(claim_idle) and (
@@ -4342,6 +4384,21 @@ class LocalGPUManager:
                         }
                     was_held = False
                 else:
+                    if held_only and g["status"] not in ("leased", "pending_rehold"):
+                        return {
+                            "ok": False,
+                            "reason": "no_held_gpu",
+                            "gpu_index": idx,
+                            "unheld": True,
+                            "unheld_idle": False,
+                            "error": (
+                                f"GPU {idx} is no longer held (status={g['status']}; "
+                                f"no active holder, lease, or pending_rehold). "
+                                f"Refusing to wait indefinitely; hold GPU {idx} first, pass --wait-for-hold "
+                                f"to wait for it to be held, or drop --gpu to wait for any held GPU."
+                            ),
+                            "state": state_before,
+                        }
                     return {
                         "ok": False,
                         "reason": "busy",
@@ -5576,6 +5633,7 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
             return 2
 
     wait_enabled = bool(getattr(args, "wait", False))
+    wait_for_hold = bool(getattr(args, "wait_for_hold", False))
     try:
         raw_wait_timeout = float(getattr(args, "wait_timeout", 0.0) or 0.0)
     except (TypeError, ValueError):
@@ -5618,6 +5676,8 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
         acquire_payload["lease_id"] = str(args.lease_id)
     if getattr(args, "no_rehold", False):
         acquire_payload["rehold_on_release"] = False
+    if wait_for_hold:
+        acquire_payload["wait_for_hold"] = True
 
     child: subprocess.Popen[Any] | None = None
     received_sig: list[int] = []
@@ -5795,7 +5855,13 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
                     continue
                 if status == 409 and wait_enabled:
                     reason = str(acq.get("reason") or "")
-                    if reason in ("busy", "no_held_gpu", "numa_busy", "timeout"):
+                    explicit_gpu = getattr(args, "gpu", None) is not None
+                    unheld_explicit = (
+                        reason == "no_held_gpu"
+                        and not wait_for_hold
+                        and (explicit_gpu or bool(acq.get("unheld_idle")) or bool(acq.get("unheld")))
+                    )
+                    if reason in ("busy", "no_held_gpu", "numa_busy", "timeout") and not unheld_explicit:
                         rem = _deadline_remaining()
                         if rem is not None and rem <= 0.0:
                             err = acq.get("error") or f"HTTP {status}"
@@ -6026,6 +6092,11 @@ def _main(argv: list[str] | None = None) -> int:
         help="Wrap child with numactl --cpunodebind/--membind when numactl + NUMA node are available (--run)",
     )
     parser.add_argument("--wait", action="store_true", help="Wait in FIFO queue until a local GPU lease is available (--run)")
+    parser.add_argument(
+        "--wait-for-hold",
+        action="store_true",
+        help="With --wait --gpu <id>, keep waiting even when the requested GPU is unheld idle (--run)",
+    )
     parser.add_argument(
         "--wait-timeout",
         type=float,
