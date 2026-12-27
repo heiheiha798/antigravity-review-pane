@@ -29,6 +29,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 DEFAULT_HOLD_MIB = 49152  # 48 GiB
 IDLE_MEM_THRESHOLD_MIB = 500
+HOLD_ALLOW_EXISTING_VRAM_MIB = 1024  # Strictly < 1024 MiB (< 1 GiB) background/display VRAM allowed for hold
+HOLD_MAX_UTIL_PCT = 10  # Max GPU utilization (%) allowed when treating sub-1GiB VRAM as idle system overhead
 DEFAULT_MAX_HOLD_CARDS: int | None = None
 DEFAULT_CACHE_TTL_SEC = 3.0
 DEFAULT_SPAWN_TIMEOUT_SEC = 8.0
@@ -135,6 +137,19 @@ ENV_ALLOW_UNHELD_GPU_WHEN_HELD = "REVIEW_PANE_ALLOW_UNHELD_GPU_WHEN_HELD"
 ENV_IDLE_LEASE_WARN_SEC = "REVIEW_PANE_IDLE_LEASE_WARN_SEC"
 ENV_IDLE_LEASE_MEM_MIB = "REVIEW_PANE_IDLE_LEASE_MEM_MIB"
 ENV_HANDOFF_SENTINEL_MIB = "REVIEW_PANE_HANDOFF_SENTINEL_MIB"
+ENV_HOLD_MAX_EXISTING_MIB = "REVIEW_PANE_HOLD_MAX_EXISTING_MIB"
+
+
+def _env_hold_max_existing_mib() -> int:
+    raw = os.environ.get(ENV_HOLD_MAX_EXISTING_MIB, "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return HOLD_ALLOW_EXISTING_VRAM_MIB
 
 
 def _env_handoff_sentinel_mib() -> int:
@@ -1296,6 +1311,41 @@ def _gpu_apps_all_same_uid(
     return True
 
 
+def _non_self_apps_mem_mib(apps: Sequence[dict[str, Any]]) -> int:
+    """Return total reported GPU memory (MiB) across the provided compute apps."""
+    return sum(max(0, _safe_int(a.get("used_memory_mib"), 0)) for a in apps)
+
+
+def _normalize_baseline_system_apps(raw: Any) -> list[dict[str, Any]]:
+    """Normalize persisted baseline sub-1GiB system/display daemon entries.
+
+    Only entries with a valid integer kernel starttime are kept so baseline
+    matching always fails closed against PID reuse.
+    """
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        pid = item.get("pid")
+        st = item.get("starttime")
+        if (
+            not isinstance(pid, int)
+            or isinstance(pid, bool)
+            or pid <= 1
+            or pid in seen
+            or not isinstance(st, int)
+            or isinstance(st, bool)
+            or st < 0
+        ):
+            continue
+        seen.add(pid)
+        out.append({"pid": pid, "starttime": st})
+    return out
+
+
 def is_holder_pid_alive(pid: int) -> bool:
     """Verify PID is alive, not a zombie, and belongs to our local_gpu hold-worker."""
     if not isinstance(pid, int) or pid <= 1:
@@ -1452,6 +1502,8 @@ class LocalGPUManager:
         max_hold_cards: int | None = None,
         default_hold_mib: int = DEFAULT_HOLD_MIB,
         idle_mem_threshold_mib: int = IDLE_MEM_THRESHOLD_MIB,
+        hold_max_existing_mib: int | None = None,
+        hold_max_util_pct: int = HOLD_MAX_UTIL_PCT,
         cache_ttl_sec: float = DEFAULT_CACHE_TTL_SEC,
         registry_path: str | Path | None = None,
         state_path: str | Path | None = None,
@@ -1478,6 +1530,13 @@ class LocalGPUManager:
         self.max_hold_cards: int | None = max(1, int(raw_max)) if raw_max is not None else None
         self.default_hold_mib = max(256, int(default_hold_mib))
         self.idle_mem_threshold_mib = max(0, int(idle_mem_threshold_mib))
+        self.hold_max_existing_mib = max(
+            0,
+            _env_hold_max_existing_mib()
+            if hold_max_existing_mib is None
+            else int(hold_max_existing_mib),
+        )
+        self.hold_max_util_pct = max(0, min(100, int(hold_max_util_pct)))
         self.cache_ttl_sec = max(0.0, float(cache_ttl_sec))
         if registry_path and state_path:
             reg_p = Path(registry_path).expanduser().resolve()
@@ -1627,30 +1686,49 @@ class LocalGPUManager:
         gpu_index: int,
         gpu_apps: list[dict[str, Any]],
         *,
+        gpu: dict[str, Any] | None = None,
         our_uid: int | None = None,
         protected_pids: set[int] | None = None,
     ) -> list[int]:
-        """Return sorted orphan hold-worker PIDs iff ALL compute apps on the GPU are verified same-user PPID=1 orphans."""
+        """Return sorted orphan hold-worker PIDs when all non-orphan apps are strictly < hold_max_existing_mib idle system VRAM."""
         if not gpu_apps:
             return []
         uid_target = self._get_our_uid() if our_uid is None else our_uid
         protected = _ancestor_pids(os.getpid()) | set(protected_pids or ())
         orphan_pids: list[int] = []
+        orphan_mem_mib = 0
+        non_orphan_apps: list[dict[str, Any]] = []
         seen: set[int] = set()
         for app in gpu_apps:
             pid = app.get("pid")
             if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
-                return []
-            if not self._is_orphaned_hold_worker_pid(
+                non_orphan_apps.append(app)
+                continue
+            if self._is_orphaned_hold_worker_pid(
                 pid,
                 gpu_index,
                 our_uid=uid_target,
                 protected_pids=protected,
             ):
+                orphan_mem_mib += max(0, _safe_int(app.get("used_memory_mib"), 0))
+                if pid not in seen:
+                    seen.add(pid)
+                    orphan_pids.append(pid)
+            else:
+                non_orphan_apps.append(app)
+        if not orphan_pids:
+            return []
+        if non_orphan_apps:
+            if self.hold_max_existing_mib <= 0:
                 return []
-            if pid not in seen:
-                seen.add(pid)
-                orphan_pids.append(pid)
+            if _non_self_apps_mem_mib(non_orphan_apps) >= self.hold_max_existing_mib:
+                return []
+            if gpu is not None:
+                if max(0, _safe_int(gpu.get("utilization_gpu"), 0)) > self.hold_max_util_pct:
+                    return []
+                rem_mem = max(0, _safe_int(gpu.get("memory_used_mib"), 0) - orphan_mem_mib)
+                if rem_mem >= self.hold_max_existing_mib:
+                    return []
         orphan_pids.sort()
         return orphan_pids
 
@@ -1802,6 +1880,9 @@ class LocalGPUManager:
             "pci_bus_id": normalize_pci_bus_id(raw_entry.get("pci_bus_id") or ""),
             "numa_node": _parse_numa_node_value(raw_entry.get("numa_node")),
             "draining": bool(raw_entry.get("draining", False)),
+            "baseline_system_apps": _normalize_baseline_system_apps(
+                raw_entry.get("baseline_system_apps")
+            ),
         }
 
     def _load_registry(self) -> None:
@@ -1855,6 +1936,9 @@ class LocalGPUManager:
                             "numa_node": _parse_numa_node_value(v.get("numa_node")),
                             "mib": max(64, _safe_int(v.get("mib"), self.default_hold_mib)),
                             "started_at": str(v.get("started_at") or _utc_now_iso()),
+                            "baseline_system_apps": _normalize_baseline_system_apps(
+                                v.get("baseline_system_apps")
+                            ),
                         }
                     else:
                         changed = True
@@ -1919,6 +2003,9 @@ class LocalGPUManager:
                         "deadline_epoch": deadline_epoch,
                         "deadline_monotonic": now_mono + remaining,
                         "reason": str(v.get("reason") or "draining_same_uid"),
+                        "baseline_system_apps": _normalize_baseline_system_apps(
+                            v.get("baseline_system_apps")
+                        ),
                     }
             else:
                 # Backward-compatible flat registry format: {"0": {...}, ...}
@@ -1949,6 +2036,9 @@ class LocalGPUManager:
                             "numa_node": _parse_numa_node_value(v.get("numa_node")),
                             "mib": max(64, _safe_int(v.get("mib"), self.default_hold_mib)),
                             "started_at": str(v.get("started_at") or _utc_now_iso()),
+                            "baseline_system_apps": _normalize_baseline_system_apps(
+                                v.get("baseline_system_apps")
+                            ),
                         }
 
             self._holders.update(loaded_holders)
@@ -1982,6 +2072,9 @@ class LocalGPUManager:
                     "deadline_at": str(v.get("deadline_at") or ""),
                     "deadline_epoch": float(v.get("deadline_epoch", 0.0)),
                     "reason": str(v.get("reason") or "draining_same_uid"),
+                    "baseline_system_apps": _normalize_baseline_system_apps(
+                        v.get("baseline_system_apps")
+                    ),
                 }
             payload_obj = {
                 "holders": self._holders,
@@ -2060,12 +2153,135 @@ class LocalGPUManager:
                 self._watchdog_thread = None
             self._terminate_all_standby_holders_locked()
 
+    def _is_gpu_idle_for_hold(
+        self,
+        gpu: dict[str, Any],
+        external_apps: Sequence[dict[str, Any]],
+        *,
+        non_ignored_used_mib: int | None = None,
+    ) -> tuple[bool, bool]:
+        """Return (holdable, is_sub1g_system_vram).
+
+        - Strictly clean idle: no external apps, effective VRAM <= idle_mem_threshold_mib,
+          and GPU utilization <= hold_max_util_pct.
+        - Sub-threshold system/display VRAM idle: effective VRAM strictly <
+          hold_max_existing_mib (default 1024 MiB), sum of external compute app memory
+          strictly < hold_max_existing_mib, and GPU utilization <= hold_max_util_pct.
+        """
+        used_mib = (
+            max(0, int(non_ignored_used_mib))
+            if non_ignored_used_mib is not None
+            else max(0, _safe_int(gpu.get("memory_used_mib"), 0))
+        )
+        util_gpu = max(0, _safe_int(gpu.get("utilization_gpu"), 0))
+        if util_gpu > self.hold_max_util_pct:
+            return False, False
+        if len(external_apps) == 0 and used_mib <= self.idle_mem_threshold_mib:
+            return True, False
+        if self.hold_max_existing_mib > 0:
+            apps_mem_mib = _non_self_apps_mem_mib(external_apps)
+            if used_mib < self.hold_max_existing_mib and apps_mem_mib < self.hold_max_existing_mib:
+                return True, True
+        return False, False
+
+    def _capture_baseline_system_apps(
+        self,
+        gpu_apps: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Record tolerated sub-threshold system/display daemon PIDs + kernel starttime at hold time.
+
+        Apps whose kernel starttime cannot be read are skipped (fail closed against PID reuse).
+        """
+        if self.hold_max_existing_mib <= 0 or not gpu_apps:
+            return []
+        out: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for app in gpu_apps:
+            pid = app.get("pid")
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid in seen:
+                continue
+            if max(0, _safe_int(app.get("used_memory_mib"), 0)) >= self.hold_max_existing_mib:
+                continue
+            st = self._get_pid_starttime(pid)
+            if not isinstance(st, int) or isinstance(st, bool) or st < 0:
+                continue
+            seen.add(pid)
+            out.append({"pid": pid, "starttime": st})
+        return out
+
+    def _filter_non_baseline_apps(
+        self,
+        gpu_apps: Sequence[dict[str, Any]],
+        baseline_system_apps: Sequence[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        """Exclude only verified pre-existing sub-threshold baseline system apps (exact PID+starttime)."""
+        if not baseline_system_apps or self.hold_max_existing_mib <= 0:
+            return list(gpu_apps)
+        baseline_by_pid = {
+            int(b["pid"]): b["starttime"]
+            for b in baseline_system_apps
+            if isinstance(b, dict)
+            and isinstance(b.get("pid"), int)
+            and not isinstance(b.get("pid"), bool)
+            and isinstance(b.get("starttime"), int)
+            and not isinstance(b.get("starttime"), bool)
+            and b["starttime"] >= 0
+        }
+        if not baseline_by_pid:
+            return list(gpu_apps)
+        non_baseline: list[dict[str, Any]] = []
+        for app in gpu_apps:
+            pid = app.get("pid")
+            used = max(0, _safe_int(app.get("used_memory_mib"), 0))
+            if (
+                isinstance(pid, int)
+                and not isinstance(pid, bool)
+                and pid in baseline_by_pid
+                and used < self.hold_max_existing_mib
+            ):
+                cur_st = self._get_pid_starttime(pid)
+                if (
+                    isinstance(cur_st, int)
+                    and not isinstance(cur_st, bool)
+                    and cur_st == baseline_by_pid[pid]
+                ):
+                    continue
+            non_baseline.append(app)
+        return non_baseline
+
+    def _compute_safe_hold_mib(
+        self,
+        target_gpu: dict[str, Any],
+        requested_mib: int,
+    ) -> int:
+        """Size a hold allocation from currently free VRAM with a 15% safety margin.
+
+        Returns 0 when VRAM capacity is known and free VRAM is too small to safely
+        allocate the 64 MiB hold-worker floor without risking OOM of existing daemons.
+        """
+        total_mib = max(0, _safe_int(target_gpu.get("memory_total_mib"), 0))
+        used_mib = max(0, _safe_int(target_gpu.get("memory_used_mib"), 0))
+        reported_free_mib = max(0, _safe_int(target_gpu.get("memory_free_mib"), 0))
+        has_capacity_info = total_mib > 0 or reported_free_mib > 0
+        if total_mib > 0:
+            computed_free = max(0, total_mib - used_mib)
+            free_mib = min(reported_free_mib, computed_free) if reported_free_mib > 0 else computed_free
+        else:
+            free_mib = reported_free_mib
+        if has_capacity_info:
+            max_safe = int(free_mib * 0.85)
+            if free_mib <= 0 or max_safe < 64:
+                return 0
+            return max(64, min(requested_mib, max_safe))
+        return max(64, requested_mib)
+
     def _wait_for_gpu_drain(
         self,
         gpu_index: int,
         gpu_uuid: str,
         *,
         ignore_pid: int | None = None,
+        baseline_system_apps: Sequence[dict[str, Any]] | None = None,
     ) -> None:
         deadline = time.monotonic() + self.drain_timeout_sec
         our_uid = self._get_our_uid()
@@ -2089,9 +2305,13 @@ class LocalGPUManager:
             else:
                 gpu_apps = all_apps
             non_sentinel_mib = max(0, int(target["memory_used_mib"]) - ignored_mib)
-            if len(gpu_apps) == 0 and non_sentinel_mib <= self.idle_mem_threshold_mib:
+            uid_check_apps = self._filter_non_baseline_apps(gpu_apps, baseline_system_apps)
+            if _gpu_has_other_user_apps(uid_check_apps, our_uid, pid_uid_fn=self._get_pid_uid):
                 return
-            if _gpu_has_other_user_apps(gpu_apps, our_uid, pid_uid_fn=self._get_pid_uid):
+            can_hold_now, _ = self._is_gpu_idle_for_hold(
+                target, gpu_apps, non_ignored_used_mib=non_sentinel_mib
+            )
+            if len(uid_check_apps) == 0 and can_hold_now:
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -2149,9 +2369,25 @@ class LocalGPUManager:
         uuid_key = target_gpu.get("uuid") or gpu_uuid
         gpu_apps = [a for a in raw_apps if a["gpu_uuid"] == uuid_key]
         our_uid = self._get_our_uid()
+        baseline_apps = _normalize_baseline_system_apps(entry.get("baseline_system_apps"))
+        uid_check_apps = self._filter_non_baseline_apps(gpu_apps, baseline_apps)
 
-        # 1. GPU is completely clean -> immediately re-hold!
-        if len(gpu_apps) == 0 and target_gpu["memory_used_mib"] <= self.idle_mem_threshold_mib:
+        # 1. Another user's non-baseline process appeared -> fail closed immediately!
+        if _gpu_has_other_user_apps(uid_check_apps, our_uid, pid_uid_fn=self._get_pid_uid):
+            self._pending_reholds.pop(gpu_key, None)
+            self._terminate_standby_holder_locked(idx)
+            self._save_registry()
+            self.invalidate_cache()
+            self._notify_availability_locked()
+            sys.stderr.write(
+                f"[local-gpu] pending_rehold aborted for GPU {idx}: another user's process detected "
+                f"(used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} app(s)); failing closed\n"
+            )
+            return True
+
+        # 2. Clean (no non-baseline apps, only verified baseline daemon if any) -> immediately re-hold!
+        can_rehold_now, _ = self._is_gpu_idle_for_hold(target_gpu, gpu_apps)
+        if len(uid_check_apps) == 0 and can_rehold_now:
             self._pending_reholds.pop(gpu_key, None)
             if (
                 self.max_hold_cards is not None
@@ -2179,19 +2415,6 @@ class LocalGPUManager:
                 )
             if hold_res.get("ok"):
                 self._notify_availability_locked()
-            return True
-
-        # 2. Another user's process appeared -> fail closed immediately (never fight another tenant!)
-        if _gpu_has_other_user_apps(gpu_apps, our_uid, pid_uid_fn=self._get_pid_uid):
-            self._pending_reholds.pop(gpu_key, None)
-            self._terminate_standby_holder_locked(idx)
-            self._save_registry()
-            self.invalidate_cache()
-            self._notify_availability_locked()
-            sys.stderr.write(
-                f"[local-gpu] pending_rehold aborted for GPU {idx}: another user's process detected "
-                f"(used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} app(s)); failing closed\n"
-            )
             return True
 
         # 3. Deadline exceeded -> abandon cleanly
@@ -2332,11 +2555,23 @@ class LocalGPUManager:
             if target_gpu is None:
                 continue
             uuid_key = str(target_gpu.get("uuid") or "") or gpu_uuid
-            if any(a.get("gpu_uuid") == uuid_key for a in raw_apps):
+            gpu_apps_for_uuid = [a for a in raw_apps if a["gpu_uuid"] == uuid_key]
+            with self._lock:
+                lease_baseline_snap = self._leases.get(lid)
+                baseline_for_rearm = (
+                    _normalize_baseline_system_apps(lease_baseline_snap.get("baseline_system_apps"))
+                    if isinstance(lease_baseline_snap, dict)
+                    else []
+                )
+            non_baseline_rearm = self._filter_non_baseline_apps(
+                gpu_apps_for_uuid, baseline_for_rearm
+            )
+            if non_baseline_rearm:
                 continue
-            if _safe_int(target_gpu.get("memory_used_mib"), 0) > self.idle_mem_threshold_mib:
+            can_rearm, is_sub1g_rearm = self._is_gpu_idle_for_hold(target_gpu, gpu_apps_for_uuid)
+            if not can_rearm:
                 continue
-            if _safe_int(target_gpu.get("utilization_gpu"), 0) > 0:
+            if not is_sub1g_rearm and _safe_int(target_gpu.get("utilization_gpu"), 0) > 0:
                 continue
             with self._lock:
                 lease_ref = self._leases.get(lid)
@@ -2459,23 +2694,36 @@ class LocalGPUManager:
                         if a["gpu_uuid"] == uuid_key and int(a.get("pid", 0)) != sentinel_pid
                     ]
                     if other_apps:
-                        has_other_user = _gpu_has_other_user_apps(
-                            other_apps, our_uid, pid_uid_fn=self._get_pid_uid
-                        )
                         with self._lock:
-                            lease_ref = self._leases.get(lid)
-                            if lease_ref and lease_ref.get("handoff_sentinel_pid") == sentinel_pid:
-                                self._terminate_holder(sentinel_pid)
-                                lease_ref["handoff_sentinel_pid"] = None
-                                lease_ref["handoff_sentinel_mib"] = 0
-                                self._save_registry()
-                                self.invalidate_cache()
-                                if want_rehold and not has_other_user:
-                                    self._ensure_standby_holder_locked(gpu_idx)
-                                sys.stderr.write(
-                                    f"[local-gpu] handoff sentinel PID {sentinel_pid} yielded GPU {gpu_idx} "
-                                    f"to active process(es) {[a['pid'] for a in other_apps]}\n"
+                            lease_ref_bl = self._leases.get(lid)
+                            baseline_for_sentinel = (
+                                _normalize_baseline_system_apps(
+                                    lease_ref_bl.get("baseline_system_apps")
                                 )
+                                if isinstance(lease_ref_bl, dict)
+                                else []
+                            )
+                        non_baseline_other = self._filter_non_baseline_apps(
+                            other_apps, baseline_for_sentinel
+                        )
+                        if non_baseline_other:
+                            has_other_user = _gpu_has_other_user_apps(
+                                non_baseline_other, our_uid, pid_uid_fn=self._get_pid_uid
+                            )
+                            with self._lock:
+                                lease_ref = self._leases.get(lid)
+                                if lease_ref and lease_ref.get("handoff_sentinel_pid") == sentinel_pid:
+                                    self._terminate_holder(sentinel_pid)
+                                    lease_ref["handoff_sentinel_pid"] = None
+                                    lease_ref["handoff_sentinel_mib"] = 0
+                                    self._save_registry()
+                                    self.invalidate_cache()
+                                    if want_rehold and not has_other_user:
+                                        self._ensure_standby_holder_locked(gpu_idx)
+                                    sys.stderr.write(
+                                        f"[local-gpu] handoff sentinel PID {sentinel_pid} yielded GPU {gpu_idx} "
+                                        f"to active process(es) {[a['pid'] for a in non_baseline_other]}\n"
+                                    )
 
             for lid, gpu_idx, gpu_uuid, owner_pid in leases_to_check:
                 if self._watchdog_stop.is_set():
@@ -2488,7 +2736,17 @@ class LocalGPUManager:
                             if isinstance(lease_snap, dict)
                             else None
                         )
-                    self._wait_for_gpu_drain(gpu_idx, gpu_uuid, ignore_pid=ignore_spid)
+                        baseline_snap = (
+                            _normalize_baseline_system_apps(lease_snap.get("baseline_system_apps"))
+                            if isinstance(lease_snap, dict)
+                            else []
+                        )
+                    self._wait_for_gpu_drain(
+                        gpu_idx,
+                        gpu_uuid,
+                        ignore_pid=ignore_spid,
+                        baseline_system_apps=baseline_snap,
+                    )
                     with self._lock:
                         still_present = lid in self._leases
                     if still_present:
@@ -3559,6 +3817,8 @@ class LocalGPUManager:
                 "updated_at": _utc_now_iso(),
                 "max_hold_cards": self.max_hold_cards,
                 "default_hold_mib": self.default_hold_mib,
+                "hold_max_existing_mib": self.hold_max_existing_mib,
+                "hold_max_util_pct": self.hold_max_util_pct,
                 "allow_unheld_when_held": _allow_unheld_gpu_when_held(),
                 "total_gpus": 0,
                 "held_count": held_cnt,
@@ -3567,6 +3827,7 @@ class LocalGPUManager:
                 "orphaned_hold_count": 0,
                 "managed_count": managed_cnt,
                 "idle_count": 0,
+                "holdable_low_vram_count": 0,
                 "hidden_busy_count": 0,
                 "can_hold_more": True if self.max_hold_cards is None else managed_cnt < self.max_hold_cards,
                 "visible_gpus": [],
@@ -3591,6 +3852,7 @@ class LocalGPUManager:
         pending_rehold_count = 0
         orphaned_hold_count = 0
         idle_count = 0
+        holdable_low_vram_count = 0
         hidden_busy_count = 0
 
         for gpu in raw_gpus:
@@ -3620,27 +3882,47 @@ class LocalGPUManager:
             is_leased = lease_entry is not None
             is_held = bool(holder_entry and not is_leased and holder_pid is not None)
             is_pending_rehold = bool(pending_entry is not None and not is_held and not is_leased)
+            gpu_util = max(0, _safe_int(gpu.get("utilization_gpu"), 0))
             is_idle = (
                 not is_held
                 and not is_leased
                 and not is_pending_rehold
                 and len(external_apps) == 0
                 and gpu["memory_used_mib"] <= self.idle_mem_threshold_mib
+                and gpu_util <= self.hold_max_util_pct
             )
             orphan_hold_pids: list[int] = []
-            if not is_held and not is_leased and not is_pending_rehold and not is_idle and external_apps:
-                orphan_hold_pids = self._detect_orphan_hold_pids(
-                    idx,
-                    external_apps,
-                    our_uid=our_uid,
-                    protected_pids=managed_pids,
-                )
-            is_orphaned_hold = bool(orphan_hold_pids)
-            is_other_busy = (
+            if (
                 not is_held
                 and not is_leased
                 and not is_pending_rehold
                 and not is_idle
+                and external_apps
+            ):
+                orphan_hold_pids = self._detect_orphan_hold_pids(
+                    idx,
+                    external_apps,
+                    gpu=gpu,
+                    our_uid=our_uid,
+                    protected_pids=managed_pids,
+                )
+            is_orphaned_hold = bool(orphan_hold_pids)
+            is_holdable_low_vram = False
+            if (
+                not is_held
+                and not is_leased
+                and not is_pending_rehold
+                and not is_idle
+                and not is_orphaned_hold
+            ):
+                _can_hold_low, _is_sub1g = self._is_gpu_idle_for_hold(gpu, external_apps)
+                is_holdable_low_vram = bool(_can_hold_low and _is_sub1g)
+            is_holdable = bool(is_idle or is_holdable_low_vram)
+            is_other_busy = (
+                not is_held
+                and not is_leased
+                and not is_pending_rehold
+                and not is_holdable
                 and not is_orphaned_hold
             )
 
@@ -3659,6 +3941,9 @@ class LocalGPUManager:
             elif is_idle:
                 status = "idle"
                 idle_count += 1
+            elif is_holdable_low_vram:
+                status = "holdable_low_vram"
+                holdable_low_vram_count += 1
             else:
                 status = "other_busy"
                 hidden_busy_count += 1
@@ -3710,6 +3995,8 @@ class LocalGPUManager:
                     "is_orphaned_hold": is_orphaned_hold,
                     "orphan_hold_pids": orphan_hold_pids,
                     "is_idle": is_idle,
+                    "is_holdable": is_holdable,
+                    "is_holdable_low_vram": is_holdable_low_vram,
                     "is_other_busy": is_other_busy,
                     "external_app_count": len(external_apps),
                     "holder": holder_info,
@@ -3718,7 +4005,14 @@ class LocalGPUManager:
                 }
             )
 
-        status_order = {"held": 0, "leased": 1, "pending_rehold": 2, "orphaned_hold": 3, "idle": 4}
+        status_order = {
+            "held": 0,
+            "leased": 1,
+            "pending_rehold": 2,
+            "orphaned_hold": 3,
+            "idle": 4,
+            "holdable_low_vram": 5,
+        }
         visible_gpus = sorted(
             [
                 g
@@ -3728,6 +4022,7 @@ class LocalGPUManager:
                 or g["is_pending_rehold"]
                 or g["is_orphaned_hold"]
                 or g["is_idle"]
+                or g["is_holdable_low_vram"]
             ],
             key=lambda g: (status_order.get(g["status"], 9), g["index"]),
         )
@@ -3740,6 +4035,8 @@ class LocalGPUManager:
             "updated_at": _utc_now_iso(),
             "max_hold_cards": self.max_hold_cards,
             "default_hold_mib": self.default_hold_mib,
+            "hold_max_existing_mib": self.hold_max_existing_mib,
+            "hold_max_util_pct": self.hold_max_util_pct,
             "allow_unheld_when_held": _allow_unheld_gpu_when_held(),
             "total_gpus": len(classified),
             "held_count": held_count,
@@ -3748,6 +4045,7 @@ class LocalGPUManager:
             "orphaned_hold_count": orphaned_hold_count,
             "managed_count": managed_count,
             "idle_count": idle_count,
+            "holdable_low_vram_count": holdable_low_vram_count,
             "hidden_busy_count": hidden_busy_count,
             "can_hold_more": True if self.max_hold_cards is None else managed_count < self.max_hold_cards,
             "visible_gpus": visible_gpus,
@@ -3813,24 +4111,40 @@ class LocalGPUManager:
 
             gpu_apps = [a for a in raw_apps if a["gpu_uuid"] == target_gpu["uuid"]]
             reclaimed_orphan_pids: list[int] = []
-            if len(gpu_apps) > 0 or target_gpu["memory_used_mib"] > self.idle_mem_threshold_mib:
-                our_uid = self._get_our_uid()
-                protected_pids = _ancestor_pids(os.getpid()) | self._get_managed_holder_pids_locked()
-                orphan_pids = self._detect_orphan_hold_pids(
+            our_uid = self._get_our_uid()
+            protected_pids = _ancestor_pids(os.getpid()) | self._get_managed_holder_pids_locked()
+            orphan_pids = (
+                self._detect_orphan_hold_pids(
                     idx,
                     gpu_apps,
+                    gpu=target_gpu,
                     our_uid=our_uid,
                     protected_pids=protected_pids,
                 )
+                if gpu_apps
+                else []
+            )
+            can_hold, is_sub1g_hold = (
+                (False, False)
+                if orphan_pids
+                else self._is_gpu_idle_for_hold(target_gpu, gpu_apps)
+            )
+            if not can_hold:
                 if not orphan_pids:
                     return {
                         "ok": False,
                         "error": (
                             f"GPU {idx} is not idle "
-                            f"(used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
+                            f"(used {target_gpu['memory_used_mib']} MiB, "
+                            f"{target_gpu.get('utilization_gpu', 0)}% util, "
+                            f"{len(gpu_apps)} active process(es))"
                         ),
                         "state": self._build_state_from_raw(ok, raw_gpus, raw_apps, err),
                     }
+                orphan_pid_set = set(orphan_pids)
+                baseline_before_reclaim = self._capture_baseline_system_apps(
+                    [a for a in gpu_apps if a.get("pid") not in orphan_pid_set]
+                )
                 reclaim_ok, reclaimed_orphan_pids, reclaim_err = self._reclaim_orphan_hold_pids(
                     idx,
                     orphan_pids,
@@ -3864,11 +4178,30 @@ class LocalGPUManager:
                             "state": self._build_state_from_raw(ok, raw_gpus, raw_apps, err),
                         }
                     gpu_apps = [a for a in raw_apps if a["gpu_uuid"] == target_gpu["uuid"]]
-                    if len(gpu_apps) == 0 and target_gpu["memory_used_mib"] <= self.idle_mem_threshold_mib:
+                    remaining_orphans = (
+                        self._detect_orphan_hold_pids(
+                            idx,
+                            gpu_apps,
+                            gpu=target_gpu,
+                            our_uid=our_uid,
+                            protected_pids=protected_pids,
+                        )
+                        if gpu_apps
+                        else []
+                    )
+                    can_hold_after, is_sub1g_after = (
+                        (False, False)
+                        if remaining_orphans
+                        else self._is_gpu_idle_for_hold(target_gpu, gpu_apps)
+                    )
+                    if can_hold_after:
+                        is_sub1g_hold = is_sub1g_after
                         break
-                    if gpu_apps and not self._detect_orphan_hold_pids(
-                        idx, gpu_apps, our_uid=our_uid, protected_pids=protected_pids
-                    ):
+                    non_orphan_apps = [a for a in gpu_apps if a.get("pid") not in orphan_pid_set]
+                    non_orphan_non_baseline = self._filter_non_baseline_apps(
+                        non_orphan_apps, baseline_before_reclaim
+                    )
+                    if non_orphan_non_baseline and not remaining_orphans:
                         return {
                             "ok": False,
                             "error": (
@@ -3892,9 +4225,25 @@ class LocalGPUManager:
                     time.sleep(min(self.drain_poll_sec, remaining))
 
             requested = int(hold_mib) if hold_mib is not None else self.default_hold_mib
-            free_mib = target_gpu["memory_free_mib"]
-            max_safe = int(free_mib * 0.85) if free_mib > 0 else requested
-            alloc_mib = max(64, min(requested, max_safe))
+            alloc_mib = self._compute_safe_hold_mib(target_gpu, requested)
+            if alloc_mib <= 0:
+                err_low: dict[str, Any] = {
+                    "ok": False,
+                    "error": (
+                        f"Insufficient free VRAM on GPU {idx} to hold safely "
+                        f"(free {target_gpu.get('memory_free_mib', 0)} MiB, "
+                        f"used {target_gpu.get('memory_used_mib', 0)} MiB, "
+                        f"total {target_gpu.get('memory_total_mib', 0)} MiB)"
+                    ),
+                    "state": self._build_state_from_raw(ok, raw_gpus, raw_apps, err),
+                }
+                if reclaimed_orphan_pids:
+                    err_low["reclaimed_orphan_pids"] = reclaimed_orphan_pids
+                return err_low
+
+            baseline_system_apps = (
+                self._capture_baseline_system_apps(gpu_apps) if is_sub1g_hold else []
+            )
 
             try:
                 pid, actual_mib = self._spawn_or_promote_holder(idx, alloc_mib)
@@ -3917,6 +4266,7 @@ class LocalGPUManager:
                 "numa_node": _parse_numa_node_value(target_gpu.get("numa_node")),
                 "mib": actual_mib,
                 "started_at": _utc_now_iso(),
+                "baseline_system_apps": baseline_system_apps,
             }
             self._save_registry()
             self.invalidate_cache()
@@ -3930,6 +4280,7 @@ class LocalGPUManager:
             "gpu_index": idx,
             "pid": pid,
             "mib": actual_mib,
+            "sub1g_system_vram": bool(is_sub1g_hold),
             "state": state,
         }
         if reclaimed_orphan_pids:
@@ -4833,9 +5184,13 @@ class LocalGPUManager:
             started_at = _utc_now_iso()
             handoff_sentinel_pid: int | None = None
             handoff_sentinel_mib = 0
+            baseline_system_apps: list[dict[str, Any]] = []
             if was_held and prev_entry is not None:
                 hold_mib = max(64, _safe_int(prev_entry.get("mib"), self.default_hold_mib))
                 started_at = str(prev_entry.get("started_at") or started_at)
+                baseline_system_apps = _normalize_baseline_system_apps(
+                    prev_entry.get("baseline_system_apps")
+                )
                 prev_pid = prev_entry.get("pid")
                 if isinstance(prev_pid, int) and prev_pid > 0:
                     shrunk = False
@@ -4890,6 +5245,7 @@ class LocalGPUManager:
                 "pci_bus_id": chosen_pci,
                 "numa_node": chosen_numa,
                 "draining": False,
+                "baseline_system_apps": baseline_system_apps,
             }
             if effective_rehold and handoff_sentinel_pid is None:
                 self._ensure_standby_holder_locked(chosen_idx)
@@ -4963,6 +5319,9 @@ class LocalGPUManager:
                 if isinstance(sentinel_pid_raw, int) and sentinel_pid_raw > 1
                 else None
             )
+            baseline_system_apps = _normalize_baseline_system_apps(
+                entry.get("baseline_system_apps")
+            )
             self._leases.pop(lid, None)
             if rehold:
                 self._reholding_gpus[idx] = self._reholding_gpus.get(idx, 0) + 1
@@ -5022,12 +5381,19 @@ class LocalGPUManager:
                             if target_q is not None
                             else (self.idle_mem_threshold_mib + 1)
                         )
-                        if (
-                            ok_q
-                            and target_q is not None
-                            and len(other_apps_q) == 0
-                            and non_sentinel_used_mib <= self.idle_mem_threshold_mib
-                        ):
+                        non_baseline_other_q = (
+                            self._filter_non_baseline_apps(other_apps_q, baseline_system_apps)
+                            if ok_q
+                            else []
+                        )
+                        can_expand_now, _ = (
+                            self._is_gpu_idle_for_hold(
+                                target_q, other_apps_q, non_ignored_used_mib=non_sentinel_used_mib
+                            )
+                            if (ok_q and target_q is not None and len(non_baseline_other_q) == 0)
+                            else (False, False)
+                        )
+                        if can_expand_now:
                             ok_exp, actual_exp, exp_err = self._send_holder_command(
                                 sentinel_pid, f"EXPAND {hold_mib}"
                             )
@@ -5041,6 +5407,7 @@ class LocalGPUManager:
                                     "numa_node": _parse_numa_node_value(entry.get("numa_node")),
                                     "mib": actual_exp,
                                     "started_at": _utc_now_iso(),
+                                    "baseline_system_apps": baseline_system_apps,
                                 }
                                 self._terminate_standby_holder_locked(idx)
                                 self._save_registry()
@@ -5080,6 +5447,7 @@ class LocalGPUManager:
                     "deadline_epoch": deadline_epoch,
                     "deadline_monotonic": now_mono + self.rehold_wait_timeout_sec,
                     "reason": reason_val,
+                    "baseline_system_apps": baseline_system_apps,
                 }
                 self._save_registry()
                 self.invalidate_cache()
@@ -5143,12 +5511,36 @@ class LocalGPUManager:
 
                         uuid_key = target_gpu.get("uuid") or gpu_uuid
                         gpu_apps = [a for a in raw_apps if a["gpu_uuid"] == uuid_key]
+                        uid_check_apps = self._filter_non_baseline_apps(
+                            gpu_apps, baseline_system_apps
+                        )
 
-                        # Clean -> immediately re-hold directly without redundant nvidia-smi round-trip!
-                        if len(gpu_apps) == 0 and target_gpu["memory_used_mib"] <= self.idle_mem_threshold_mib:
-                            free_mib = target_gpu["memory_free_mib"]
-                            max_safe = int(free_mib * 0.85) if free_mib > 0 else hold_mib
-                            alloc_mib = max(64, min(hold_mib, max_safe))
+                        # Another user's non-baseline process on GPU -> fail closed immediately!
+                        if _gpu_has_other_user_apps(uid_check_apps, our_uid, pid_uid_fn=self._get_pid_uid):
+                            self._terminate_standby_holder_locked(idx)
+                            rehold_error = (
+                                f"GPU {idx} is not idle "
+                                f"(occupied by another user: used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
+                            )
+                            sys.stderr.write(
+                                f"[local-gpu] release_lease({lid}): {rehold_error}; failing closed\n"
+                            )
+                            break
+
+                        # Clean (no non-baseline apps, only verified baseline daemon if any) -> immediately re-hold!
+                        can_rehold_now, _ = self._is_gpu_idle_for_hold(target_gpu, gpu_apps)
+                        if len(uid_check_apps) == 0 and can_rehold_now:
+                            alloc_mib = self._compute_safe_hold_mib(target_gpu, hold_mib)
+                            if alloc_mib <= 0:
+                                self._terminate_standby_holder_locked(idx)
+                                rehold_error = (
+                                    f"Insufficient free VRAM on GPU {idx} to re-hold safely "
+                                    f"(free {target_gpu.get('memory_free_mib', 0)} MiB)"
+                                )
+                                sys.stderr.write(
+                                    f"[local-gpu] release_lease({lid}): {rehold_error}; failing closed\n"
+                                )
+                                break
                             try:
                                 pid, actual_mib = self._spawn_or_promote_holder(idx, alloc_mib)
                                 self._pending_reholds.pop(str(idx), None)
@@ -5166,6 +5558,7 @@ class LocalGPUManager:
                                     ),
                                     "mib": actual_mib,
                                     "started_at": _utc_now_iso(),
+                                    "baseline_system_apps": list(baseline_system_apps),
                                 }
                                 self._save_registry()
                                 self.invalidate_cache()
@@ -5177,20 +5570,8 @@ class LocalGPUManager:
                                 )
                             break
 
-                        # Another user on GPU -> fail closed immediately (never fight another tenant!)
-                        if _gpu_has_other_user_apps(gpu_apps, our_uid, pid_uid_fn=self._get_pid_uid):
-                            self._terminate_standby_holder_locked(idx)
-                            rehold_error = (
-                                f"GPU {idx} is not idle "
-                                f"(occupied by another user: used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
-                            )
-                            sys.stderr.write(
-                                f"[local-gpu] release_lease({lid}): {rehold_error}; failing closed\n"
-                            )
-                            break
-
                         all_same_uid = _gpu_apps_all_same_uid(
-                            gpu_apps, our_uid, pid_uid_fn=self._get_pid_uid
+                            uid_check_apps, our_uid, pid_uid_fn=self._get_pid_uid
                         )
                         remaining = inline_deadline - time.monotonic()
 

@@ -796,5 +796,764 @@ class TestLocalGPUIsolation(unittest.TestCase):
         self.assertTrue(acq_calls[0].get("wait_for_hold"))
 
 
+class TestLocalGPUSub1GiBHold(unittest.TestCase):
+    """Tests for allowing holds on GPUs with <1 GiB idle background/display VRAM."""
+
+    def _make_mgr(
+        self,
+        td: str,
+        gpus_csv: str,
+        apps_csv: str = "",
+        *,
+        pid_uids: dict[int, int | None] | None = None,
+        pid_starttimes: dict[int, int | None] | None = None,
+        our_uid: int = 1000,
+        hold_max_existing_mib: int | None = None,
+        default_hold_mib: int = 49152,
+    ) -> LocalGPUManager:
+        mock_gpus = parse_nvidia_smi_gpus_csv(gpus_csv)
+        mock_apps = parse_nvidia_smi_apps_csv(apps_csv)
+        alive_pids: set[int] = set()
+        spawned: list[tuple[int, int]] = []
+        terminated: list[int] = []
+        next_pid = [930000]
+        uids = dict(pid_uids or {})
+        starttimes = dict(pid_starttimes or {})
+
+        class _Sub1GMockManager(LocalGPUManager):
+            def __init__(self) -> None:
+                self.mock_gpus = mock_gpus
+                self.mock_apps = mock_apps
+                self.alive_pids = alive_pids
+                self.spawned_calls = spawned
+                self.terminated_pids = terminated
+                self.sentinel_pids: dict[int, int] = {}
+                self.pid_starttimes = starttimes
+                super().__init__(
+                    default_hold_mib=default_hold_mib,
+                    hold_max_existing_mib=hold_max_existing_mib,
+                    cache_ttl_sec=0.0,
+                    registry_path=Path(td) / "holders.json",
+                    inline_rehold_wait_sec=0.05,
+                    rehold_wait_timeout_sec=5.0,
+                    drain_timeout_sec=0.1,
+                    drain_poll_sec=0.02,
+                    watchdog_interval_sec=0.03,
+                    pending_rehold_poll_sec=0.02,
+                    enable_warm_standby=False,
+                )
+
+            def _get_our_uid(self) -> int:
+                return our_uid
+
+            def _get_pid_uid(self, pid: int) -> int | None:
+                return uids.get(pid)
+
+            def _get_pid_starttime(self, pid: int) -> int | None:
+                if pid in self.pid_starttimes:
+                    return self.pid_starttimes[pid]
+                return None
+
+            def _query_nvidia_smi(self) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], str]:
+                gpus_out: list[dict[str, Any]] = []
+                apps_out = [dict(a) for a in self.mock_apps]
+                for g in self.mock_gpus:
+                    gd = dict(g)
+                    extra_used = 0
+                    entry = self._entries.get(str(gd["index"]))
+                    if entry and not entry.get("leased_to") and entry.get("pid") in self.alive_pids:
+                        held_mib = int(entry["mib"])
+                        extra_used += held_mib
+                        apps_out.append(
+                            {
+                                "gpu_uuid": gd["uuid"],
+                                "pid": int(entry["pid"]),
+                                "process_name": "/usr/bin/python3",
+                                "used_memory_mib": held_mib,
+                            }
+                        )
+                    for lid, lease in self._leases.items():
+                        spid = lease.get("handoff_sentinel_pid")
+                        smib = int(lease.get("handoff_sentinel_mib") or 0)
+                        if (
+                            int(lease.get("gpu_index", -1)) == int(gd["index"])
+                            and isinstance(spid, int)
+                            and spid in self.alive_pids
+                            and smib > 0
+                        ):
+                            extra_used += smib
+                            apps_out.append(
+                                {
+                                    "gpu_uuid": gd["uuid"],
+                                    "pid": spid,
+                                    "process_name": "/usr/bin/python3",
+                                    "used_memory_mib": smib,
+                                }
+                            )
+                    if extra_used > 0:
+                        gd["memory_used_mib"] = int(gd["memory_used_mib"]) + extra_used
+                        gd["memory_free_mib"] = max(0, int(gd["memory_total_mib"]) - int(gd["memory_used_mib"]))
+                    gpus_out.append(gd)
+                return True, gpus_out, apps_out, ""
+
+            def _spawn_holder(self, gpu_index: int, hold_mib: int) -> tuple[int, int]:
+                next_pid[0] += 1
+                pid = next_pid[0]
+                self.alive_pids.add(pid)
+                self.spawned_calls.append((gpu_index, hold_mib))
+                return pid, hold_mib
+
+            def _is_holder_alive(self, pid: int) -> bool:
+                return pid in self.alive_pids
+
+            def _is_holder_controllable(self, pid: int) -> bool:
+                return pid in self.sentinel_pids.values()
+
+            def _send_holder_command(self, pid: int, command: str) -> tuple[bool, int, str]:
+                parts = command.split()
+                if parts and parts[0] in ("SHRINK", "EXPAND") and len(parts) == 2:
+                    return True, int(parts[1]), ""
+                return False, 0, "unsupported"
+
+            def _terminate_holder(self, pid: int) -> None:
+                self.alive_pids.discard(pid)
+                self.terminated_pids.append(pid)
+
+            def _ensure_standby_holder_locked(self, gpu_index: int) -> None:
+                return None
+
+        return _Sub1GMockManager()
+
+    def test_display_daemon_392mib_hold_acquire_and_rehold(self) -> None:
+        gpus_csv = "0, GPU-0000, NVIDIA GeForce RTX 4090, 392, 24172, 24564, 0, 0000:01:00.0"
+        apps_csv = "GPU-0000, 555, /usr/libexec/gnome-remote-desktop-daemon, 392"
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop(lg.ENV_HOLD_MAX_EXISTING_MIB, None)
+            # Daemon runs under a DIFFERENT UID (e.g. gdm/120 != our_uid 1000)
+            mgr = self._make_mgr(
+                td,
+                gpus_csv,
+                apps_csv,
+                pid_uids={555: 120},
+                pid_starttimes={555: 12345},
+                our_uid=1000,
+            )
+            try:
+                st = mgr.get_state(force=True)
+                self.assertEqual(st["hold_max_existing_mib"], 1024)
+                self.assertEqual(st["hold_max_util_pct"], 10)
+                self.assertEqual(st["idle_count"], 0)
+                self.assertEqual(st["holdable_low_vram_count"], 1)
+                self.assertEqual(st["hidden_busy_count"], 0)
+                g0 = st["gpus"][0]
+                self.assertFalse(g0["is_idle"])  # keeps --allow-idle anti-poach boundary intact
+                self.assertTrue(g0["is_holdable"])
+                self.assertTrue(g0["is_holdable_low_vram"])
+                self.assertFalse(g0["is_other_busy"])
+                self.assertEqual(g0["status"], "holdable_low_vram")
+                self.assertEqual([g["index"] for g in st["visible_gpus"]], [0])
+
+                # --allow-idle must NOT poach unheld GPU 0 with external display daemon app
+                poach = mgr.acquire_lease(lease_id="poach-0", gpu_index=0, held_only=False)
+                self.assertFalse(poach["ok"])
+
+                # Hold succeeds and sizes safely from free VRAM (24564 - 392 = 24172 -> 85% = 20546)
+                h = mgr.hold_gpu(0)
+                self.assertTrue(h["ok"], h)
+                self.assertTrue(h["sub1g_system_vram"])
+                self.assertEqual(h["mib"], int(24172 * 0.85))
+                self.assertEqual(h["state"]["held_count"], 1)
+
+                # Acquire & release lease re-holds cleanly without false foreign_process failure
+                acq = mgr.acquire_lease(lease_id="bench-0", gpu_index=0, held_only=True)
+                self.assertTrue(acq["ok"], acq)
+                self.assertTrue(acq["was_held"])
+                rel = mgr.release_lease("bench-0")
+                self.assertTrue(rel["ok"], rel)
+                self.assertTrue(rel["reheld"], rel)
+                self.assertEqual(rel["state"]["held_count"], 1)
+                self.assertEqual(rel["state"]["gpus"][0]["holder"]["mib"], int(24172 * 0.85))
+
+                # Also verify sentinel EXPAND fast path succeeds with 392 MiB display daemon
+                holder_pid = rel["state"]["gpus"][0]["holder"]["pid"]
+                mgr.sentinel_pids[0] = holder_pid  # type: ignore[attr-defined]
+                acq2 = mgr.acquire_lease(lease_id="bench-0-sentinel", gpu_index=0, held_only=True)
+                self.assertTrue(acq2["ok"], acq2)
+                self.assertEqual(acq2["handoff_sentinel_pid"], holder_pid)
+                rel2 = mgr.release_lease("bench-0-sentinel")
+                self.assertTrue(rel2["ok"], rel2)
+                self.assertTrue(rel2["reheld"], rel2)
+                self.assertEqual(rel2["state"]["gpus"][0]["holder"]["pid"], holder_pid)
+
+                # Also verify pending_rehold succeeds when job drains back to 392 MiB display daemon
+                mgr._holders.pop("0", None)
+                mgr._pending_reholds["0"] = {
+                    "gpu_index": 0,
+                    "uuid": "GPU-0000",
+                    "hold_mib": int(24172 * 0.85),
+                    "lease_id": "prev-0",
+                    "label": "draining",
+                    "created_at": "2026-12-27T00:00:00Z",
+                    "deadline_at": "2026-12-27T00:05:00Z",
+                    "deadline_epoch": time.time() + 300.0,
+                    "deadline_monotonic": time.monotonic() + 300.0,
+                    "reason": "draining_same_uid",
+                    "baseline_system_apps": [{"pid": 555, "starttime": 12345}],
+                }
+                ok_raw, raw_gpus, raw_apps, err_raw = mgr._get_raw_smi(force=True)
+                with mgr._lock:
+                    done = mgr._process_pending_rehold_locked("0", ok_raw, raw_gpus, raw_apps, err_raw)
+                self.assertTrue(done)
+                self.assertNotIn("0", mgr._pending_reholds)
+                self.assertIn("0", mgr._holders)
+            finally:
+                mgr.stop_watchdog()
+
+    def test_draining_same_uid_with_foreign_uid_baseline_daemon(self) -> None:
+        gpus_csv = "0, GPU-0000, NVIDIA GeForce RTX 4090, 392, 24172, 24564, 0, 0000:01:00.0"
+        apps_csv = "GPU-0000, 555, /usr/libexec/gnome-remote-desktop-daemon, 392"
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop(lg.ENV_HOLD_MAX_EXISTING_MIB, None)
+            # Daemon PID 555 (foreign UID 120), our job PID 777 (our UID 1000), rogue foreign PID 888 (UID 2000)
+            mgr = self._make_mgr(
+                td,
+                gpus_csv,
+                apps_csv,
+                pid_uids={555: 120, 777: 1000, 888: 2000},
+                pid_starttimes={555: 12345, 777: 23456, 888: 34567},
+                our_uid=1000,
+            )
+            try:
+                h = mgr.hold_gpu(0)
+                self.assertTrue(h["ok"], h)
+                self.assertEqual(mgr._holders["0"]["baseline_system_apps"], [{"pid": 555, "starttime": 12345}])
+
+                acq = mgr.acquire_lease(lease_id="drain-0", gpu_index=0, held_only=True)
+                self.assertTrue(acq["ok"], acq)
+                self.assertEqual(mgr._leases["drain-0"]["baseline_system_apps"], [{"pid": 555, "starttime": 12345}])
+
+                # Simulate same-UID job still draining (2000 MiB) alongside baseline foreign-UID daemon (392 MiB)
+                mgr.mock_apps.append(  # type: ignore[attr-defined]
+                    {
+                        "gpu_uuid": "GPU-0000",
+                        "pid": 777,
+                        "process_name": "python3",
+                        "used_memory_mib": 2000,
+                    }
+                )
+                mgr.mock_gpus[0]["memory_used_mib"] = 2392  # type: ignore[attr-defined]
+                mgr.mock_gpus[0]["memory_free_mib"] = 22172  # type: ignore[attr-defined]
+
+                # 1. _wait_for_gpu_drain waits (does not abort early on baseline daemon PID 555)
+                t0 = time.monotonic()
+                mgr._wait_for_gpu_drain(
+                    0,
+                    "GPU-0000",
+                    baseline_system_apps=[{"pid": 555, "starttime": 12345}],
+                )
+                self.assertGreaterEqual(time.monotonic() - t0, 0.08)
+
+                # 2. release_lease queues pending_rehold instead of failing closed as "another user"
+                rel = mgr.release_lease("drain-0")
+                self.assertTrue(rel["ok"], rel)
+                self.assertFalse(rel["reheld"])
+                self.assertTrue(rel["pending_rehold"], rel)
+                self.assertEqual(
+                    mgr._pending_reholds["0"]["baseline_system_apps"],
+                    [{"pid": 555, "starttime": 12345}],
+                )
+
+                # 3. _process_pending_rehold_locked stays pending while same-UID job drains alongside baseline daemon
+                ok_raw, raw_gpus, raw_apps, err_raw = mgr._get_raw_smi(force=True)
+                with mgr._lock:
+                    done_busy = mgr._process_pending_rehold_locked("0", ok_raw, raw_gpus, raw_apps, err_raw)
+                self.assertFalse(done_busy)
+                self.assertIn("0", mgr._pending_reholds)
+
+                # 4. Brand-new foreign-UID app (PID 888, NOT in baseline) at 392 MiB and 0% util (total 784 < 1024)
+                #    MUST fail closed in pending_rehold, _wait_for_gpu_drain, standard release_lease, and sentinel EXPAND!
+                mgr.mock_apps[:] = [  # type: ignore[attr-defined]
+                    a for a in mgr.mock_apps if a["pid"] != 777  # type: ignore[attr-defined]
+                ] + [
+                    {
+                        "gpu_uuid": "GPU-0000",
+                        "pid": 888,
+                        "process_name": "stranger_job",
+                        "used_memory_mib": 392,
+                    }
+                ]
+                mgr.mock_gpus[0]["memory_used_mib"] = 784  # type: ignore[attr-defined]
+                mgr.mock_gpus[0]["memory_free_mib"] = 23780  # type: ignore[attr-defined]
+                mgr.mock_gpus[0]["utilization_gpu"] = 0  # type: ignore[attr-defined]
+
+                # 4a. _wait_for_gpu_drain returns immediately (fails closed on stranger PID 888)
+                t_fail = time.monotonic()
+                mgr._wait_for_gpu_drain(
+                    0,
+                    "GPU-0000",
+                    baseline_system_apps=[{"pid": 555, "starttime": 12345}],
+                )
+                self.assertLess(time.monotonic() - t_fail, 0.05)
+
+                # 4b. pending_rehold aborts fail-closed without absorbing PID 888
+                ok_raw2, raw_gpus2, raw_apps2, err_raw2 = mgr._get_raw_smi(force=True)
+                with mgr._lock:
+                    done_foreign = mgr._process_pending_rehold_locked("0", ok_raw2, raw_gpus2, raw_apps2, err_raw2)
+                self.assertTrue(done_foreign)
+                self.assertNotIn("0", mgr._pending_reholds)
+                self.assertNotIn("0", mgr._holders)
+
+                # 4c. standard release_lease fails closed (never absorbs PID 888 into baseline)
+                mgr._leases["std-foreign"] = {
+                    "lease_id": "std-foreign",
+                    "gpu_index": 0,
+                    "uuid": "GPU-0000",
+                    "was_held": True,
+                    "claim_idle": False,
+                    "hold_mib": 16384,
+                    "rehold_on_release": True,
+                    "owner_pid": None,
+                    "handoff_sentinel_pid": None,
+                    "handoff_sentinel_mib": 0,
+                    "label": "",
+                    "worktree": "",
+                    "acquired_at": "2026-12-27T00:00:00Z",
+                    "started_at": "2026-12-27T00:00:00Z",
+                    "workload_class": "default",
+                    "numa_policy": "",
+                    "pci_bus_id": "0000:01:00.0",
+                    "numa_node": 0,
+                    "draining": False,
+                    "baseline_system_apps": [{"pid": 555, "starttime": 12345}],
+                }
+                rel_foreign = mgr.release_lease("std-foreign")
+                self.assertTrue(rel_foreign["ok"])
+                self.assertFalse(rel_foreign["reheld"])
+                self.assertIn("another user", rel_foreign["rehold_error"])
+
+                # 4d. sentinel EXPAND fails closed when non-baseline PID 888 is present at 0% util
+                sent_pid = 930999
+                mgr.alive_pids.add(sent_pid)  # type: ignore[attr-defined]
+                mgr.sentinel_pids[0] = sent_pid  # type: ignore[attr-defined]
+                mgr._leases["sent-foreign"] = {
+                    "lease_id": "sent-foreign",
+                    "gpu_index": 0,
+                    "uuid": "GPU-0000",
+                    "was_held": True,
+                    "claim_idle": False,
+                    "hold_mib": 16384,
+                    "rehold_on_release": True,
+                    "owner_pid": None,
+                    "handoff_sentinel_pid": sent_pid,
+                    "handoff_sentinel_mib": 4096,
+                    "label": "",
+                    "worktree": "",
+                    "acquired_at": "2026-12-27T00:00:00Z",
+                    "started_at": "2026-12-27T00:00:00Z",
+                    "workload_class": "default",
+                    "numa_policy": "",
+                    "pci_bus_id": "0000:01:00.0",
+                    "numa_node": 0,
+                    "draining": False,
+                    "baseline_system_apps": [{"pid": 555, "starttime": 12345}],
+                }
+                rel_sent = mgr.release_lease("sent-foreign")
+                self.assertTrue(rel_sent["ok"])
+                self.assertFalse(rel_sent["reheld"])
+                self.assertIn(sent_pid, mgr.terminated_pids)  # type: ignore[attr-defined]
+            finally:
+                mgr.stop_watchdog()
+
+    def test_baseline_starttime_fail_closed_on_none_and_pid_reuse(self) -> None:
+        gpus_csv = "0, GPU-0000, NVIDIA GeForce RTX 4090, 392, 24172, 24564, 0, 0000:01:00.0"
+        apps_csv = "GPU-0000, 555, /usr/libexec/gnome-remote-desktop-daemon, 392"
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop(lg.ENV_HOLD_MAX_EXISTING_MIB, None)
+            mgr = self._make_mgr(
+                td,
+                gpus_csv,
+                apps_csv,
+                pid_uids={555: 120},
+                pid_starttimes={555: None},
+                our_uid=1000,
+            )
+            try:
+                # Unreadable starttime -> NOT captured into baseline, legacy None entries dropped
+                self.assertEqual(mgr._capture_baseline_system_apps(mgr.mock_apps), [])  # type: ignore[attr-defined]
+                self.assertEqual(
+                    lg._normalize_baseline_system_apps([{"pid": 555, "starttime": None}, {"pid": 555, "starttime": 42}]),
+                    [{"pid": 555, "starttime": 42}],
+                )
+                # PID reuse (starttime changed 12345 -> 99999) -> NOT filtered out!
+                mgr.pid_starttimes[555] = 99999  # type: ignore[attr-defined]
+                self.assertEqual(
+                    len(mgr._filter_non_baseline_apps(mgr.mock_apps, [{"pid": 555, "starttime": 12345}])),  # type: ignore[attr-defined]
+                    1,
+                )
+            finally:
+                mgr.stop_watchdog()
+
+    def test_rearm_sentinel_with_daemon_at_5pct_util_and_rejects_stranger(self) -> None:
+        gpus_csv = "0, GPU-0000, NVIDIA GeForce RTX 4090, 392, 24172, 24564, 5, 0000:01:00.0"
+        apps_csv = "GPU-0000, 555, /usr/libexec/gnome-remote-desktop-daemon, 392"
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop(lg.ENV_HOLD_MAX_EXISTING_MIB, None)
+            mgr = self._make_mgr(
+                td,
+                gpus_csv,
+                apps_csv,
+                pid_uids={555: 120, 888: 2000},
+                pid_starttimes={555: 12345, 888: 34567},
+                our_uid=1000,
+            )
+            try:
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 999321
+                fake_proc.poll.return_value = None
+                mgr._standby_procs[0] = fake_proc
+                mgr._leases["l-rearm"] = {
+                    "lease_id": "l-rearm",
+                    "gpu_index": 0,
+                    "uuid": "GPU-0000",
+                    "was_held": True,
+                    "claim_idle": False,
+                    "hold_mib": 16384,
+                    "rehold_on_release": True,
+                    "owner_pid": None,
+                    "handoff_sentinel_pid": None,
+                    "handoff_sentinel_mib": 0,
+                    "label": "",
+                    "worktree": "",
+                    "acquired_at": "2026-12-27T00:00:00Z",
+                    "started_at": "2026-12-27T00:00:00Z",
+                    "workload_class": "default",
+                    "numa_policy": "",
+                    "pci_bus_id": "0000:01:00.0",
+                    "numa_node": 0,
+                    "draining": False,
+                    "baseline_system_apps": [{"pid": 555, "starttime": 12345}],
+                }
+                # Stranger PID 888 present at 0% util -> MUST NOT re-arm!
+                mgr.mock_apps.append(  # type: ignore[attr-defined]
+                    {"gpu_uuid": "GPU-0000", "pid": 888, "process_name": "stranger", "used_memory_mib": 200}
+                )
+                ok_s, raw_gs, raw_as, _ = mgr._get_raw_smi(force=True)
+                self.assertTrue(ok_s)
+                with mock.patch.object(mgr, "_send_proc_command", return_value=(True, 4096, "")):
+                    mgr._rearm_idle_lease_sentinels(raw_gs, raw_as, [("l-rearm", 0, "GPU-0000", 16384)])
+                self.assertIsNone(mgr._leases["l-rearm"]["handoff_sentinel_pid"])
+
+                # Only baseline daemon PID 555 at 5% util -> MUST re-arm cleanly!
+                mgr.mock_apps[:] = [a for a in mgr.mock_apps if a["pid"] == 555]  # type: ignore[attr-defined]
+                ok_raw, raw_gpus, raw_apps, _ = mgr._get_raw_smi(force=True)
+                self.assertTrue(ok_raw)
+                with mock.patch.object(mgr, "_send_proc_command", return_value=(True, 4096, "")):
+                    mgr._rearm_idle_lease_sentinels(raw_gpus, raw_apps, [("l-rearm", 0, "GPU-0000", 16384)])
+                self.assertEqual(mgr._leases["l-rearm"]["handoff_sentinel_pid"], 999321)
+                self.assertEqual(mgr._leases["l-rearm"]["handoff_sentinel_mib"], 4096)
+            finally:
+                mgr.stop_watchdog()
+
+    def test_watchdog_keeps_sentinel_alive_with_baseline_daemon(self) -> None:
+        gpus_csv = "0, GPU-0000, NVIDIA GeForce RTX 4090, 392, 24172, 24564, 0, 0000:01:00.0"
+        apps_csv = "GPU-0000, 555, /usr/libexec/gnome-remote-desktop-daemon, 392"
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop(lg.ENV_HOLD_MAX_EXISTING_MIB, None)
+            mgr = self._make_mgr(
+                td,
+                gpus_csv,
+                apps_csv,
+                pid_uids={555: 120, 777: 1000},
+                pid_starttimes={555: 12345, 777: 23456},
+                our_uid=1000,
+            )
+            try:
+                h = mgr.hold_gpu(0)
+                self.assertTrue(h["ok"], h)
+                holder_pid = h["pid"]
+                mgr.sentinel_pids[0] = holder_pid  # type: ignore[attr-defined]
+                acq = mgr.acquire_lease(lease_id="wd-0", gpu_index=0, held_only=True)
+                self.assertTrue(acq["ok"], acq)
+                self.assertEqual(acq["handoff_sentinel_pid"], holder_pid)
+                # Let watchdog poll twice with ONLY baseline daemon present -> sentinel MUST stay alive!
+                time.sleep(0.10)
+                self.assertEqual(mgr._leases["wd-0"]["handoff_sentinel_pid"], holder_pid)
+                self.assertIn(holder_pid, mgr.alive_pids)  # type: ignore[attr-defined]
+
+                # Now a real non-baseline app PID 777 starts -> sentinel MUST yield!
+                mgr.mock_apps.append(  # type: ignore[attr-defined]
+                    {"gpu_uuid": "GPU-0000", "pid": 777, "process_name": "python3", "used_memory_mib": 2000}
+                )
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and mgr._leases["wd-0"].get("handoff_sentinel_pid") is not None:
+                    time.sleep(0.02)
+                self.assertIsNone(mgr._leases["wd-0"]["handoff_sentinel_pid"])
+                self.assertIn(holder_pid, mgr.terminated_pids)  # type: ignore[attr-defined]
+            finally:
+                mgr.stop_watchdog()
+
+    def test_orphan_reclaim_with_daemon_and_async_drain_race(self) -> None:
+        gpus_csv = "\n".join(
+            [
+                "0, GPU-0000, NVIDIA GeForce RTX 4090, 20417, 4147, 24564, 0, 0000:01:00.0",
+                "1, GPU-1111, NVIDIA GeForce RTX 4090, 512, 24052, 24564, 0, 0000:02:00.0",
+            ]
+        )
+        apps_csv = "\n".join(
+            [
+                "GPU-0000, 555, /usr/libexec/gnome-remote-desktop-daemon, 392",
+                "GPU-0000, 4242, /usr/bin/python3, 20025",
+                "GPU-1111, 4343, /usr/bin/python3, 512",
+            ]
+        )
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop(lg.ENV_HOLD_MAX_EXISTING_MIB, None)
+            mgr = self._make_mgr(
+                td,
+                gpus_csv,
+                apps_csv,
+                pid_uids={555: 120, 4242: 1000, 4343: 1000},
+                pid_starttimes={4242: 100, 4343: 200, 555: 300},
+                our_uid=1000,
+            )
+            reclaimed_seen: list[tuple[int, list[int]]] = []
+
+            def _fake_ppid(pid: int) -> tuple[int, str] | None:
+                return {4242: (1, "S"), 4343: (1, "S"), 555: (1, "S")}.get(pid)
+
+            def _fake_cmd(pid: int) -> list[str] | None:
+                return {
+                    4242: ["/usr/bin/python3", "-m", "server.local_gpu", "--hold-worker", "--gpu", "0"],
+                    4343: ["/usr/bin/python3", "-m", "server.local_gpu", "--hold-worker", "--gpu", "1"],
+                    555: ["/usr/libexec/gnome-remote-desktop-daemon"],
+                }.get(pid)
+
+            def _fake_reclaim(gpu_index: int, orphan_pids: list[int], **_kw: Any) -> tuple[bool, list[int], str]:
+                reclaimed_seen.append((gpu_index, list(orphan_pids)))
+                mgr.mock_apps[:] = [a for a in mgr.mock_apps if a["pid"] not in orphan_pids]  # type: ignore[attr-defined]
+                if gpu_index == 1:
+                    mgr.mock_gpus[1]["memory_used_mib"] = 0  # type: ignore[attr-defined]
+                    mgr.mock_gpus[1]["memory_free_mib"] = 24564  # type: ignore[attr-defined]
+                # For GPU 0, simulate async VRAM drain: memory drops to 392 MiB only on the 2nd poll!
+                return True, list(orphan_pids), ""
+
+            orig_query = mgr._query_nvidia_smi
+            gpu0_poll_after_reclaim = [0]
+
+            def _delayed_gpu0_query() -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], str]:
+                if reclaimed_seen and reclaimed_seen[0][0] == 0 and mgr.mock_gpus[0]["memory_used_mib"] > 392:  # type: ignore[attr-defined]
+                    gpu0_poll_after_reclaim[0] += 1
+                    if gpu0_poll_after_reclaim[0] >= 2:
+                        mgr.mock_gpus[0]["memory_used_mib"] = 392  # type: ignore[attr-defined]
+                        mgr.mock_gpus[0]["memory_free_mib"] = 24172  # type: ignore[attr-defined]
+                return orig_query()
+
+            try:
+                with (
+                    mock.patch.object(mgr, "_get_pid_ppid_state", side_effect=_fake_ppid),
+                    mock.patch.object(mgr, "_get_pid_cmdline_tokens", side_effect=_fake_cmd),
+                    mock.patch.object(mgr, "_reclaim_orphan_hold_pids", side_effect=_fake_reclaim),
+                    mock.patch.object(mgr, "_query_nvidia_smi", side_effect=_delayed_gpu0_query),
+                ):
+                    st = mgr.get_state(force=True)
+                    g0, g1 = st["gpus"][0], st["gpus"][1]
+                    # GPU 0: orphan + 392 MiB daemon -> orphaned_hold with ONLY PID 4242 targeted
+                    self.assertTrue(g0["is_orphaned_hold"])
+                    self.assertEqual(g0["orphan_hold_pids"], [4242])
+                    # GPU 1: sub-1GiB orphan (512 MiB) -> NOT misclassified as holdable_low_vram!
+                    self.assertTrue(g1["is_orphaned_hold"])
+                    self.assertFalse(g1["is_holdable_low_vram"])
+                    self.assertEqual(g1["orphan_hold_pids"], [4343])
+
+                    # hold_gpu(0) waits through async VRAM drain with daemon 555 still present, then holds cleanly
+                    h0 = mgr.hold_gpu(0)
+                    self.assertTrue(h0["ok"], h0)
+                    self.assertGreaterEqual(gpu0_poll_after_reclaim[0], 2)
+                    self.assertTrue(h0["sub1g_system_vram"])
+                    self.assertEqual(h0["reclaimed_orphan_pids"], [4242])
+                    self.assertEqual(reclaimed_seen[0], (0, [4242]))
+                    self.assertEqual([a["pid"] for a in mgr.mock_apps if a["gpu_uuid"] == "GPU-0000"], [555])  # type: ignore[attr-defined]
+
+                    # hold_gpu(1) reclaims sub-1GiB orphan 4343 instead of spawning a duplicate holder
+                    h1 = mgr.hold_gpu(1)
+                    self.assertTrue(h1["ok"], h1)
+                    self.assertEqual(h1["reclaimed_orphan_pids"], [4343])
+                    self.assertEqual(reclaimed_seen[1], (1, [4343]))
+            finally:
+                mgr.stop_watchdog()
+
+    def test_low_or_zero_free_vram_refuses_hold_and_rehold_safely(self) -> None:
+        gpus_csv = "\n".join(
+            [
+                "0, GPU-0000, NVIDIA Tiny GPU, 392, 50, 442, 0, 0000:01:00.0",
+                "1, GPU-1111, NVIDIA Tiny GPU, 392, 0, 392, 0, 0000:02:00.0",
+            ]
+        )
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop(lg.ENV_HOLD_MAX_EXISTING_MIB, None)
+            mgr = self._make_mgr(td, gpus_csv)
+            try:
+                for idx in (0, 1):
+                    res = mgr.hold_gpu(idx)
+                    self.assertFalse(res["ok"], f"GPU {idx} should refuse insufficient free VRAM: {res}")
+                    self.assertIn("Insufficient free VRAM", res["error"])
+
+                # Also verify release_lease re-hold refuses safely when free VRAM < 64 MiB
+                mgr._leases["low-rehold"] = {
+                    "lease_id": "low-rehold",
+                    "gpu_index": 0,
+                    "uuid": "GPU-0000",
+                    "was_held": True,
+                    "claim_idle": False,
+                    "hold_mib": 16384,
+                    "rehold_on_release": True,
+                    "owner_pid": None,
+                    "handoff_sentinel_pid": None,
+                    "handoff_sentinel_mib": 0,
+                    "label": "",
+                    "worktree": "",
+                    "acquired_at": "2026-12-27T00:00:00Z",
+                    "started_at": "2026-12-27T00:00:00Z",
+                    "workload_class": "default",
+                    "numa_policy": "",
+                    "pci_bus_id": "0000:01:00.0",
+                    "numa_node": 0,
+                    "draining": False,
+                    "baseline_system_apps": [],
+                }
+                rel = mgr.release_lease("low-rehold")
+                self.assertTrue(rel["ok"])
+                self.assertFalse(rel["reheld"])
+                self.assertIn("Insufficient free VRAM", rel["rehold_error"])
+                self.assertEqual(mgr.spawned_calls, [])  # type: ignore[attr-defined]
+            finally:
+                mgr.stop_watchdog()
+
+    def test_stale_reported_free_mib_still_sizes_from_total_minus_used(self) -> None:
+        # reported free_mib erroneously says full 24564 while used_mib is 392
+        gpus_csv = "0, GPU-0000, NVIDIA GeForce RTX 4090, 392, 24564, 24564, 0, 0000:01:00.0"
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop(lg.ENV_HOLD_MAX_EXISTING_MIB, None)
+            mgr = self._make_mgr(td, gpus_csv)
+            try:
+                h = mgr.hold_gpu(0)
+                self.assertTrue(h["ok"], h)
+                self.assertEqual(h["mib"], int((24564 - 392) * 0.85))
+            finally:
+                mgr.stop_watchdog()
+
+    def test_boundary_1024mib_and_14136mib_strictly_refused(self) -> None:
+        gpus_csv = "\n".join(
+            [
+                "0, GPU-0000, NVIDIA GeForce RTX 4090, 1024, 23540, 24564, 0, 0000:01:00.0",
+                "1, GPU-1111, NVIDIA GeForce RTX 4090, 14136, 10428, 24564, 0, 0000:02:00.0",
+                "2, GPU-2222, NVIDIA GeForce RTX 4090, 200, 24364, 24564, 0, 0000:03:00.0",
+            ]
+        )
+        # GPU 2 has stale total used=200 but app reports 1024 MiB -> must still refuse!
+        apps_csv = "GPU-2222, 888, /usr/bin/python3, 1024"
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop(lg.ENV_HOLD_MAX_EXISTING_MIB, None)
+            mgr = self._make_mgr(td, gpus_csv, apps_csv, pid_uids={888: 2000})
+            try:
+                st = mgr.get_state(force=True)
+                self.assertEqual(st["hidden_busy_count"], 3)
+                self.assertEqual(st["visible_gpus"], [])
+                for idx in (0, 1, 2):
+                    res = mgr.hold_gpu(idx)
+                    self.assertFalse(res["ok"], f"GPU {idx} should be refused: {res}")
+                    self.assertIn("not idle", res["error"])
+            finally:
+                mgr.stop_watchdog()
+
+    def test_low_vram_high_util_strictly_refused(self) -> None:
+        gpus_csv = "\n".join(
+            [
+                "0, GPU-0000, NVIDIA GeForce RTX 4090, 500, 24064, 24564, 85, 0000:01:00.0",
+                "1, GPU-1111, NVIDIA GeForce RTX 4090, 392, 24172, 24564, 11, 0000:02:00.0",
+                "2, GPU-2222, NVIDIA GeForce RTX 4090, 392, 24172, 24564, 10, 0000:03:00.0",
+            ]
+        )
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop(lg.ENV_HOLD_MAX_EXISTING_MIB, None)
+            mgr = self._make_mgr(td, gpus_csv)
+            try:
+                # 500 MiB @ 85% util -> REFUSED
+                r0 = mgr.hold_gpu(0)
+                self.assertFalse(r0["ok"], r0)
+                self.assertIn("not idle", r0["error"])
+                self.assertIn("85%", r0["error"])
+
+                # 392 MiB @ 11% util -> REFUSED (> 10%)
+                r1 = mgr.hold_gpu(1)
+                self.assertFalse(r1["ok"], r1)
+                self.assertIn("not idle", r1["error"])
+
+                # 392 MiB @ 10% util -> ALLOWED (boundary <= 10%)
+                r2 = mgr.hold_gpu(2)
+                self.assertTrue(r2["ok"], r2)
+                self.assertEqual(r2["mib"], int((24564 - 392) * 0.85))
+            finally:
+                mgr.stop_watchdog()
+
+    def test_env_override_review_pane_hold_max_existing_mib(self) -> None:
+        gpus_csv = "0, GPU-0000, NVIDIA GeForce RTX 4090, 1200, 23364, 24564, 0, 0000:01:00.0"
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(os.environ, {lg.ENV_HOLD_MAX_EXISTING_MIB: "2048"}),
+        ):
+            mgr = self._make_mgr(td, gpus_csv)
+            try:
+                self.assertEqual(mgr.hold_max_existing_mib, 2048)
+                res = mgr.hold_gpu(0)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["mib"], int((24564 - 1200) * 0.85))
+            finally:
+                mgr.stop_watchdog()
+
+        for bad_val in ("invalid", "-1"):
+            with (
+                self.subTest(env_val=bad_val),
+                tempfile.TemporaryDirectory() as td,
+                mock.patch.dict(os.environ, {lg.ENV_HOLD_MAX_EXISTING_MIB: bad_val}),
+            ):
+                mgr = self._make_mgr(td, gpus_csv)
+                try:
+                    self.assertEqual(mgr.hold_max_existing_mib, lg.HOLD_ALLOW_EXISTING_VRAM_MIB)
+                    self.assertFalse(mgr.hold_gpu(0)["ok"])
+                finally:
+                    mgr.stop_watchdog()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2979,6 +2979,7 @@ class _MockLocalGPUManager(LocalGPUManager):
         pending_rehold_poll_sec: float = 0.03,
         handoff_poll_sec: float = 0.02,
         pid_uids: dict[int, int | None] | None = None,
+        hold_max_existing_mib: int | None = None,
         on_state_change=None,
     ) -> None:
         self.mock_gpus = parse_nvidia_smi_gpus_csv(gpus_csv)
@@ -2992,6 +2993,7 @@ class _MockLocalGPUManager(LocalGPUManager):
         self._next_pid = 800001
         super().__init__(
             max_hold_cards=max_hold_cards,
+            hold_max_existing_mib=hold_max_existing_mib,
             cache_ttl_sec=0.0,
             registry_path=registry_path,
             watchdog_interval_sec=watchdog_interval_sec,
@@ -3092,14 +3094,21 @@ class TestLocalGPUManager(unittest.TestCase):
             self.assertTrue(st["ok"])
             self.assertEqual(st["total_gpus"], 6)
             self.assertEqual(st["held_count"], 0)
-            # GPUs 0, 1 (compute apps) and GPU 4 (800 MiB > 500 MiB) are hidden as other_busy
-            self.assertEqual(st["hidden_busy_count"], 3)
+            # GPUs 0, 1 (compute apps) are hidden as other_busy; GPU 4 (800 MiB < 1024 MiB, 0% util) is holdable_low_vram
+            self.assertEqual(st["hidden_busy_count"], 2)
             self.assertEqual(st["idle_count"], 3)
+            self.assertEqual(st["holdable_low_vram_count"], 1)
             visible_indices = [g["index"] for g in st["visible_gpus"]]
-            self.assertEqual(visible_indices, [2, 3, 5])
+            self.assertEqual(visible_indices, [2, 3, 5, 4])
             for g in st["visible_gpus"]:
-                self.assertTrue(g["is_idle"])
-                self.assertEqual(g["status"], "idle")
+                if g["index"] == 4:
+                    self.assertFalse(g["is_idle"])
+                    self.assertTrue(g["is_holdable"])
+                    self.assertTrue(g["is_holdable_low_vram"])
+                    self.assertEqual(g["status"], "holdable_low_vram")
+                else:
+                    self.assertTrue(g["is_idle"])
+                    self.assertEqual(g["status"], "idle")
 
     def test_hold_unlimited_non_idle_refusal_clamp_and_readopt(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3111,12 +3120,20 @@ class TestLocalGPUManager(unittest.TestCase):
             )
             self.assertIsNone(mgr.max_hold_cards)
 
-            # Refuse busy GPUs (external process on GPU 0, >500 MiB used on GPU 4)
+            # Refuse busy GPU 0 (external process with 74226 MiB >= 1024 MiB)
             r_busy0 = mgr.hold_gpu(0)
             self.assertFalse(r_busy0["ok"])
             self.assertIn("not idle", r_busy0["error"])
 
-            r_busy4 = mgr.hold_gpu(4)
+            # GPU 4 (800 MiB < 1024 MiB, 0% util, no apps) is allowed via sub-1GiB hold rule
+            # only when explicitly requested; test strict refusal via hold_max_existing_mib=0
+            mgr_strict = _MockLocalGPUManager(
+                gpus_csv=self.SAMPLE_GPUS_CSV,
+                apps_csv=self.SAMPLE_APPS_CSV,
+                registry_path=Path(td) / "holders_strict.json",
+                hold_max_existing_mib=0,
+            )
+            r_busy4 = mgr_strict.hold_gpu(4)
             self.assertFalse(r_busy4["ok"])
             self.assertIn("not idle", r_busy4["error"])
 
@@ -3127,8 +3144,8 @@ class TestLocalGPUManager(unittest.TestCase):
             self.assertEqual(r1["state"]["held_count"], 1)
             self.assertEqual(r1["state"]["idle_count"], 2)
             self.assertTrue(r1["state"]["can_hold_more"])
-            # Held GPU sorted first in visible_gpus
-            self.assertEqual([g["index"] for g in r1["state"]["visible_gpus"]], [3, 2, 5])
+            # Held GPU sorted first, idle next, holdable_low_vram (GPU 4) last
+            self.assertEqual([g["index"] for g in r1["state"]["visible_gpus"]], [3, 2, 5, 4])
             self.assertEqual(r1["state"]["visible_gpus"][0]["status"], "held")
 
             # Hold smaller idle GPU 5 (24000 MiB free -> clamped to 85% = 20400 MiB)
@@ -3265,7 +3282,8 @@ class TestLocalGPUManager(unittest.TestCase):
                 st = get_json("/api/gpu/local/state?refresh=1")
                 self.assertTrue(st["ok"])
                 self.assertEqual(st["idle_count"], 3)
-                self.assertEqual(st["hidden_busy_count"], 3)
+                self.assertEqual(st["holdable_low_vram_count"], 1)
+                self.assertEqual(st["hidden_busy_count"], 2)
 
                 # POST /api/gpu/local/hold missing gpu_index -> 400
                 bad = post_json("/api/gpu/local/hold", {}, expect_status=400)
