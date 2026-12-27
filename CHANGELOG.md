@@ -3,6 +3,28 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.20] - 2026-12-27
+
+### New Features
+- **Zero-Dependency Multi-Node Fleet Daemon & Multi-GPU Local Pool (`server/fleet.py`, `server/fleet_ssh.py`, `server/local_gpu.py`, `ui/`)**:
+  - Added the Multi-Node Fleet Daemon with hot-reloading config on stat change, multi-GPU local pool support, and unified OpenSSH `ControlMaster` transport across SSH and Colab nodes (#10, #27, #28).
+  - Added **Build-Outside-Lease** guard, idle-lease warning telemetry, and P0 anti-poach VRAM sentinel for local GPU holds (#34, #35).
+  - Added remote SSH GPU occupancy badges and subagent background task visibility in the Review Pane UI (#39).
+
+### Major Infrastructure Changes
+- **UI Markdown Infinite-Loop Fix (`ui/src/app.ts`, `dist/sidecar.html`, `tests/test_review_pane.py`)**:
+  - Fixed a synchronous infinite loop in `renderMarkdown()` triggered by truncated or standalone leading-pipe (`|`) lines (such as a Markdown table header followed by `<truncated ... bytes>`), which previously froze the Review Pane renderer at 100% CPU on "姝ｅ湪杩炴帴瀹￠槄闈㈡澘...". Added a defensive forward-progress guard and a Node-based regression test.
+- **GPU Isolation, Fleet & Colab Reliability Hardening (`server/local_gpu.py`, `server/fleet.py`, `server/colab_auth.py`, `server/colab_info.py`)**:
+  - Enforced fail-closed `--allow-idle` boundaries, same-NUMA guards, fleet held-mode enforcement, orphaned hold-worker detection/reclamation, and fail-fast behavior on unheld `--gpu --wait` (#21, #30, #42).
+  - Hardened SSH/Colab remote PGID termination, self-timeout PGID watchdogs, in-flight subprocess cancellation, UTF-8 log chunking, and fail-closed handling for expired or CPU-downgraded Colab GPU sessions (#11, #13, #14, #16, #17, #18, #22, #32, #37).
+  - Prevented false Colab auth drops on transient SSL/network errors (#41).
+
+### Verification
+- Verified `cd ui && npm run build`, `python3 -m unittest discover -s tests`, live `a800-8` snapshot render verification (`4ms`), and `python3 scripts/create_release.py --tag v0.1.20 --check-versions --render-only`.
+
+### Breaking / Compatibility Notes
+- None.
+
 ## [0.1.19] - 2026-12-24
 
 ### New Features
