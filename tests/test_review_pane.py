@@ -7925,5 +7925,114 @@ class TestSubagentBackgroundTaskVisibility(unittest.TestCase):
         self.assertIn("子 Agent · ", dist_html.read_text(encoding="utf-8"))
 
 
+
+    def test_render_markdown_truncated_table_pipe_line_does_not_hang(self):
+        """Regression: a standalone/truncated leading-pipe line must not infinite-loop renderMarkdown."""
+        import re
+        import shutil
+        import subprocess
+        import tempfile
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        dist_html = Path(__file__).resolve().parent.parent / "dist" / "sidecar.html"
+        html = dist_html.read_text(encoding="utf-8")
+        scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html, flags=re.S)
+        self.assertTrue(scripts, "expected inline script in dist/sidecar.html")
+        bundle = scripts[-1]
+
+        sample_md = (
+            "## Summary\n\n"
+            "| 缁勫悎 | Best Chunk | SLO (鈮?0ms) |\n"
+            "<truncated 3898 bytes>\n\n"
+            "| col1 | col2 |\n"
+            "| --- | --- |\n"
+            "| a | b |\n\n"
+            "| trailing standalone pipe line at EOF |"
+        )
+        harness = """
+const vm = require("vm");
+const sampleMd = process.env.RP_SAMPLE_MD;
+const bundle = require("fs").readFileSync(process.env.RP_BUNDLE_PATH, "utf8");
+const makeEl = (id = "") => ({
+  id, innerHTML: "", textContent: "", value: "", dataset: {},
+  style: { setProperty() {} },
+  classList: { _s: new Set(), add(c){this._s.add(c)}, remove(c){this._s.delete(c)}, toggle(c,f){f?this._s.add(c):this._s.delete(c)}, contains(c){return this._s.has(c)} },
+  addEventListener(){}, querySelector(){return null}, querySelectorAll(){return []}, closest(){return null}, focus(){}, select(){},
+});
+const els = new Map();
+const getEl = (id) => { if (!els.has(id)) els.set(id, makeEl(id)); return els.get(id); };
+const ctx = {
+  console, setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  performance: { now: () => Date.now() }, URLSearchParams,
+  document: { hidden: false, documentElement: makeEl("html"), body: makeEl("body"), getElementById: getEl, querySelector: () => null, querySelectorAll: () => [], addEventListener(){}, createElement: () => makeEl() },
+  navigator: {}, sessionStorage: { getItem: () => null, setItem: () => {} }, localStorage: { getItem: () => null, setItem: () => {} },
+};
+ctx.window = ctx;
+ctx.window.location = { search: "", reload() {} };
+ctx.window.addEventListener = () => {};
+const snap = {
+  revision: 1,
+  ui_hash: 123,
+  active_session_id: "sess-1",
+  active_repo_path: "",
+  sessions: [{ id: "sess-1", title: "Test", run_state: "RUN_STATE_IDLE" }],
+  repos: [],
+  counts: { unread_timeline: 1, running_tasks: 0, running_subagents: 0 },
+  transcript: {
+    latest_agent_message: sampleMd,
+    timeline: [{ id: "t1", step_index: 1, kind: "agent", title: "msg", body: sampleMd, unread: true }],
+    running_tasks: [],
+  },
+  subagents: [],
+  git: {},
+  local_gpu: {},
+  fleet: { ok: true, nodes: {} },
+};
+ctx.window.sidecar = {
+  conversationId: "sess-1",
+  fetch: async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (body.name === "poll_local_state") {
+      return { ok: true, status: 200, json: async () => snap, text: async () => JSON.stringify(snap) };
+    }
+    if (body.name === "report_perf") {
+      const contentHtml = getEl("content").innerHTML;
+      if (!contentHtml.includes('<table class="md-table">')) {
+        console.error("Missing rendered valid table");
+        process.exit(2);
+      }
+      if (!contentHtml.includes("trailing standalone pipe line at EOF")) {
+        console.error("Missing rendered standalone pipe line");
+        process.exit(3);
+      }
+      console.log("OK");
+      process.exit(0);
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => "{}" };
+  },
+};
+vm.runInNewContext(bundle, ctx, { filename: "sidecar.js" });
+"""
+        with tempfile.TemporaryDirectory() as td:
+            bundle_path = Path(td) / "bundle.js"
+            bundle_path.write_text(bundle, encoding="utf-8")
+            env = dict(os.environ, RP_SAMPLE_MD=sample_md, RP_BUNDLE_PATH=str(bundle_path))
+            proc = subprocess.run(
+                [node, "-e", harness],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"sidecar render failed/hung: rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}",
+            )
+            self.assertIn("OK", proc.stdout)
+
 if __name__ == "__main__":
     unittest.main()

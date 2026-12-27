@@ -165,6 +165,11 @@ function renderMarkdown(md: string): string {
   const out: string[] = [];
   let i = 0;
 
+  const isTableStart = (idx: number): boolean =>
+    idx + 1 < lines.length &&
+    lines[idx].trim().startsWith('|') &&
+    /^\|[\s:|-]+\|?$/.test(lines[idx + 1].trim());
+
   while (i < lines.length) {
     const line = lines[i];
     const trimmed = line.trim();
@@ -188,11 +193,7 @@ function renderMarkdown(md: string): string {
     }
 
     // Markdown table
-    if (
-      trimmed.startsWith('|') &&
-      i + 1 < lines.length &&
-      /^\|[\s:|-]+\|?$/.test(lines[i + 1].trim())
-    ) {
+    if (isTableStart(i)) {
       const parseCells = (row: string) =>
         row
           .trim()
@@ -251,8 +252,8 @@ function renderMarkdown(md: string): string {
       i < lines.length &&
       lines[i].trim() &&
       !lines[i].trim().startsWith('```') &&
-      !lines[i].trim().startsWith('|') &&
-      !/^#{1,4}\s+/.test(lines[i].trim()) &&
+      !isTableStart(i) &&
+      !/^#{1,4}\s+.+$/.test(lines[i].trim()) &&
       !/^\s*[-*•]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i]) &&
       !/^-{3,}$/.test(lines[i].trim())
@@ -262,6 +263,10 @@ function renderMarkdown(md: string): string {
     }
     if (para.length > 0) {
       out.push(`<p>${para.join('<br/>')}</p>`);
+    } else {
+      // Defensive guard: guarantee forward progress on any unmatched line.
+      out.push(`<p>${renderInlineMarkdown(trimmed)}</p>`);
+      i++;
     }
   }
 
