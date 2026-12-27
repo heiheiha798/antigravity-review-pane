@@ -42,6 +42,7 @@ DEFAULT_DRAIN_POLL_SEC = 0.1
 DEFAULT_INLINE_REHOLD_WAIT_SEC = 2.0
 DEFAULT_REHOLD_WAIT_TIMEOUT_SEC = 120.0
 DEFAULT_PENDING_REHOLD_POLL_SEC = 0.15
+DEFAULT_WAITER_RESERVATION_SEC = 20.0
 DEFAULT_HANDOFF_SENTINEL_MIB = 4096
 DEFAULT_HANDOFF_POLL_SEC = 0.05
 DEFAULT_HOLDER_CMD_TIMEOUT_SEC = 5.0
@@ -1463,6 +1464,7 @@ class LocalGPUManager:
         inline_rehold_wait_sec: float = DEFAULT_INLINE_REHOLD_WAIT_SEC,
         rehold_wait_timeout_sec: float = DEFAULT_REHOLD_WAIT_TIMEOUT_SEC,
         pending_rehold_poll_sec: float = DEFAULT_PENDING_REHOLD_POLL_SEC,
+        waiter_reservation_sec: float = DEFAULT_WAITER_RESERVATION_SEC,
         handoff_sentinel_mib: int | None = None,
         handoff_poll_sec: float = DEFAULT_HANDOFF_POLL_SEC,
         idle_lease_warn_sec: float | None = None,
@@ -1502,6 +1504,7 @@ class LocalGPUManager:
         self.inline_rehold_wait_sec = max(0.0, float(inline_rehold_wait_sec))
         self.rehold_wait_timeout_sec = max(0.0, float(rehold_wait_timeout_sec))
         self.pending_rehold_poll_sec = max(0.01, float(pending_rehold_poll_sec))
+        self.waiter_reservation_sec = max(0.0, float(waiter_reservation_sec))
         self.handoff_sentinel_mib = max(
             0,
             _env_handoff_sentinel_mib()
@@ -1533,8 +1536,10 @@ class LocalGPUManager:
         self._entries: dict[str, dict[str, Any]] = self._holders
         self._leases: dict[str, dict[str, Any]] = {}
         self._pending_reholds: dict[str, dict[str, Any]] = {}
+        self._reholding_gpus: dict[int, int] = {}
         self._waiters: dict[str, dict[str, Any]] = {}
-        self._waiter_enqueued_history: dict[str, tuple[float, float]] = {}
+        self._waiter_reservations: dict[str, dict[str, Any]] = {}
+        self._waiter_enqueued_history: dict[str, tuple[float, float, int, float]] = {}
         self._waiter_seq = 0
         self._availability_gen = 0
         self._procs: dict[int, subprocess.Popen[Any]] = {}
@@ -2032,7 +2037,7 @@ class LocalGPUManager:
         if (
             not self._enable_watchdog
             or self._watchdog_stop.is_set()
-            or (not self._leases and not self._pending_reholds)
+            or (not self._leases and not self._pending_reholds and not self._waiter_reservations)
         ):
             return
         if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
@@ -2376,7 +2381,8 @@ class LocalGPUManager:
     def _watchdog_loop(self) -> None:
         while not self._watchdog_stop.is_set():
             with self._lock:
-                if not self._leases and not self._pending_reholds:
+                self._prune_dead_waiters_locked(notify=True)
+                if not self._leases and not self._pending_reholds and not self._waiter_reservations:
                     self._lease_idle_since.clear()
                     if self._watchdog_thread is threading.current_thread():
                         self._watchdog_thread = None
@@ -2562,11 +2568,17 @@ class LocalGPUManager:
                         pass
 
             with self._lock:
-                if not self._leases and not self._pending_reholds:
+                if not self._leases and not self._pending_reholds and not self._waiter_reservations:
                     if self._watchdog_thread is threading.current_thread():
                         self._watchdog_thread = None
                     return
                 has_pending = bool(self._pending_reholds)
+                has_reservations = bool(self._waiter_reservations)
+                res_delay = (
+                    self._next_reservation_expiry_delay_locked(now_mono=time.monotonic())
+                    if has_reservations
+                    else None
+                )
                 has_sentinel = any(
                     isinstance(lease.get("handoff_sentinel_pid"), int)
                     and lease["handoff_sentinel_pid"] > 1
@@ -2593,6 +2605,11 @@ class LocalGPUManager:
                 waits.append(self.handoff_poll_sec)
             if has_pending:
                 waits.append(self.pending_rehold_poll_sec)
+            if has_reservations:
+                wait_res = self.watchdog_interval_sec
+                if res_delay is not None:
+                    wait_res = min(wait_res, max(0.01, res_delay))
+                waits.append(wait_res)
             if has_watched_pid:
                 waits.append(self.watchdog_interval_sec)
             if has_idle_watch:
@@ -3248,10 +3265,141 @@ class LocalGPUManager:
         self._availability_gen += 1
         self._cond.notify_all()
 
+    @staticmethod
+    def _waiter_queue_key(entry: dict[str, Any]) -> tuple[float, int]:
+        return (float(entry.get("enqueued_monotonic", 0.0)), int(entry.get("seq", 0)))
+
+    @staticmethod
+    def _waiter_matches_gpu(entry: dict[str, Any], gpu_idx: int) -> bool:
+        target = entry.get("gpu_index")
+        return target is None or int(target) == int(gpu_idx)
+
+    def _is_waiter_alive_locked(self, entry: dict[str, Any], *, now_mono: float) -> bool:
+        expires_mono = entry.get("expires_monotonic")
+        if expires_mono is not None and now_mono >= float(expires_mono):
+            return False
+        owner_pid = entry.get("owner_pid")
+        if isinstance(owner_pid, int) and owner_pid > 1:
+            if not self._is_owner_pid_alive(owner_pid):
+                return False
+        return True
+
+    def _prune_dead_waiters_locked(
+        self,
+        *,
+        now_mono: float | None = None,
+        notify: bool = True,
+    ) -> bool:
+        cur_mono = time.monotonic() if now_mono is None else float(now_mono)
+        pruned_any = False
+        dead_active: list[str] = []
+        for wid, entry in self._waiters.items():
+            owner_pid = entry.get("owner_pid")
+            if isinstance(owner_pid, int) and owner_pid > 1 and not self._is_owner_pid_alive(owner_pid):
+                dead_active.append(wid)
+        for wid in dead_active:
+            self._waiters.pop(wid, None)
+            self._waiter_reservations.pop(wid, None)
+            self._waiter_enqueued_history.pop(wid, None)
+            pruned_any = True
+
+        dead_res: list[tuple[str, bool]] = []
+        for wid, entry in self._waiter_reservations.items():
+            owner_pid = entry.get("owner_pid")
+            pid_dead = isinstance(owner_pid, int) and owner_pid > 1 and not self._is_owner_pid_alive(owner_pid)
+            expired = cur_mono >= float(entry.get("expires_monotonic", 0.0))
+            if pid_dead or expired:
+                dead_res.append((wid, pid_dead))
+        for wid, pid_dead in dead_res:
+            self._waiter_reservations.pop(wid, None)
+            if pid_dead:
+                # Keep history on plain grace expiry so a slow-but-alive client retains
+                # its original timestamp on next poll, while dead PIDs are forgotten.
+                self._waiter_enqueued_history.pop(wid, None)
+            pruned_any = True
+
+        # Bound _waiter_enqueued_history so abandoned/expired/PID-less waiter_ids cannot
+        # leak memory indefinitely or jump ahead if reused much later.
+        history_ttl = max(60.0, 3.0 * self.waiter_reservation_sec)
+        stale_hist = [
+            wid
+            for wid, hist in self._waiter_enqueued_history.items()
+            if wid not in self._waiters
+            and wid not in self._waiter_reservations
+            and (cur_mono - float(hist[3])) >= history_ttl
+        ]
+        for wid in stale_hist:
+            self._waiter_enqueued_history.pop(wid, None)
+
+        if pruned_any and notify:
+            self._notify_availability_locked()
+        return pruned_any
+
+    def _next_reservation_expiry_delay_locked(self, *, now_mono: float) -> float | None:
+        if not self._waiter_reservations:
+            return None
+        earliest = min(float(e.get("expires_monotonic", now_mono)) for e in self._waiter_reservations.values())
+        return max(0.0, earliest - now_mono)
+
+    def _find_older_waiter_for_gpu_locked(
+        self,
+        gpu_idx: int,
+        *,
+        exclude_waiter_id: str | None = None,
+        my_key: tuple[float, int] | None = None,
+        now_mono: float | None = None,
+    ) -> dict[str, Any] | None:
+        cur_mono = time.monotonic() if now_mono is None else float(now_mono)
+        oldest: dict[str, Any] | None = None
+        oldest_key: tuple[float, int] | None = None
+        for pool in (self._waiters.values(), self._waiter_reservations.values()):
+            for entry in pool:
+                ewid = str(entry.get("waiter_id") or "")
+                if exclude_waiter_id and ewid == exclude_waiter_id:
+                    continue
+                if not self._waiter_matches_gpu(entry, gpu_idx):
+                    continue
+                if not self._is_waiter_alive_locked(entry, now_mono=cur_mono):
+                    continue
+                ekey = self._waiter_queue_key(entry)
+                if my_key is not None and ekey >= my_key:
+                    continue
+                if oldest_key is None or ekey < oldest_key:
+                    oldest = entry
+                    oldest_key = ekey
+        return oldest
+
+    def _has_older_matching_waiter_locked(
+        self,
+        *,
+        gpu_index: int | None,
+        exclude_waiter_id: str | None = None,
+        my_key: tuple[float, int] | None = None,
+    ) -> dict[str, Any] | None:
+        cur_mono = time.monotonic()
+        oldest: dict[str, Any] | None = None
+        oldest_key: tuple[float, int] | None = None
+        for pool in (self._waiters.values(), self._waiter_reservations.values()):
+            for entry in pool:
+                ewid = str(entry.get("waiter_id") or "")
+                if exclude_waiter_id and ewid == exclude_waiter_id:
+                    continue
+                if gpu_index is not None and not self._waiter_matches_gpu(entry, gpu_index):
+                    continue
+                if not self._is_waiter_alive_locked(entry, now_mono=cur_mono):
+                    continue
+                ekey = self._waiter_queue_key(entry)
+                if my_key is not None and ekey >= my_key:
+                    continue
+                if oldest_key is None or ekey < oldest_key:
+                    oldest = entry
+                    oldest_key = ekey
+        return oldest
+
     def _sorted_waiters_locked(self) -> list[dict[str, Any]]:
         return sorted(
             self._waiters.values(),
-            key=lambda e: (float(e.get("enqueued_monotonic", 0.0)), int(e.get("seq", 0))),
+            key=self._waiter_queue_key,
         )
 
     @staticmethod
@@ -3298,13 +3446,15 @@ class LocalGPUManager:
             # A retry with the same waiter_id supersedes a stale long-poll waiter while
             # preserving its original FIFO enqueued_at position (stored in history).
             self._waiters.pop(waiter_id, None)
+        self._waiter_reservations.pop(waiter_id, None)
         history = self._waiter_enqueued_history.get(waiter_id)
         if history is not None:
-            enqueued_mono, enqueued_epoch = history
+            enqueued_mono, enqueued_epoch, orig_seq, _last_seen = history
+            self._waiter_enqueued_history[waiter_id] = (enqueued_mono, enqueued_epoch, orig_seq, now_mono)
         else:
-            enqueued_mono, enqueued_epoch = now_mono, now_epoch
-            self._waiter_enqueued_history[waiter_id] = (enqueued_mono, enqueued_epoch)
-        self._waiter_seq += 1
+            self._waiter_seq += 1
+            enqueued_mono, enqueued_epoch, orig_seq = now_mono, now_epoch, self._waiter_seq
+            self._waiter_enqueued_history[waiter_id] = (enqueued_mono, enqueued_epoch, orig_seq, now_mono)
         entry = {
             "waiter_id": waiter_id,
             "label": label,
@@ -3319,7 +3469,7 @@ class LocalGPUManager:
             ),
             "enqueued_micros": enqueued_mono,
             "enqueued_monotonic": enqueued_mono,
-            "seq": self._waiter_seq,
+            "seq": orig_seq,
             "last_attempt_gen": int(last_attempt_gen),
             "waiting_reason": str(waiting_reason or "").strip(),
             "waiting_detail": str(waiting_detail or "").strip()[:180],
@@ -3330,10 +3480,31 @@ class LocalGPUManager:
     def _remove_waiter_locked(self, waiter_id: str, *, keep_history: bool) -> bool:
         existed = self._waiters.pop(waiter_id, None) is not None
         if not keep_history:
+            self._waiter_reservations.pop(waiter_id, None)
             self._waiter_enqueued_history.pop(waiter_id, None)
         return existed
 
+    def _reserve_waiter_slot_locked(self, entry: dict[str, Any], *, now_mono: float) -> None:
+        """Move a timed-out alive waiter into a bounded head-of-line reservation window."""
+        if self.waiter_reservation_sec <= 0.0:
+            return
+        reason = str(entry.get("waiting_reason") or "").strip()
+        if reason not in ("busy", "numa_busy", "no_held_gpu"):
+            return
+        owner_pid = entry.get("owner_pid")
+        if isinstance(owner_pid, int) and owner_pid > 1 and not self._is_owner_pid_alive(owner_pid):
+            return
+        wid = str(entry.get("waiter_id") or "")
+        if not wid:
+            return
+        res_entry = dict(entry)
+        res_entry["last_heartbeat_monotonic"] = now_mono
+        res_entry["expires_monotonic"] = now_mono + self.waiter_reservation_sec
+        self._waiter_reservations[wid] = res_entry
+        self._ensure_watchdog_locked()
+
     def _is_waiter_next_locked(self, waiter_id: str, gen: int) -> bool:
+        self._prune_dead_waiters_locked(notify=False)
         for entry in self._sorted_waiters_locked():
             if int(entry.get("last_attempt_gen", -1)) != gen:
                 return str(entry.get("waiter_id") or "") == waiter_id
@@ -3344,10 +3515,14 @@ class LocalGPUManager:
         if not wid:
             return {"ok": False, "error": "Missing waiter_id", "state": self.get_state(force=True)}
         with self._lock:
-            existed = self._remove_waiter_locked(wid, keep_history=True)
-            self._cond.notify_all()
+            existed = self._remove_waiter_locked(wid, keep_history=False)
+            res_existed = self._waiter_reservations.pop(wid, None) is not None
+            if existed or res_existed:
+                self._notify_availability_locked()
+            else:
+                self._cond.notify_all()
             state = self.get_state(force=True)
-        return {"ok": True, "waiter_id": wid, "removed": existed, "state": state}
+        return {"ok": True, "waiter_id": wid, "removed": (existed or res_existed), "state": state}
 
     def _build_state_from_raw(
         self,
@@ -4091,13 +4266,23 @@ class LocalGPUManager:
         did_change = False
         result: dict[str, Any] = {}
         with self._cond:
+            self._prune_dead_waiters_locked(notify=False)
             call_deadline = time.monotonic() + wait_sec_f if wait_enabled else 0.0
             entry: dict[str, Any] | None = None
             waiter_registered = False
             need_attempt = True
-            if wait_enabled and self._waiters:
-                # Preserve strict FIFO with existing waiters: enqueue at the tail first
-                # and let earlier waiters have their turn before attempting ourselves.
+            existing_history = self._waiter_enqueued_history.get(wid)
+            my_initial_key = (
+                (existing_history[0], existing_history[2]) if existing_history is not None else None
+            )
+            has_older_waiter = self._has_older_matching_waiter_locked(
+                gpu_index=gpu_index,
+                exclude_waiter_id=wid,
+                my_key=my_initial_key,
+            )
+            if wait_enabled and has_older_waiter is not None:
+                # Preserve strict FIFO with existing waiters/reservations: enqueue while
+                # keeping original history key if re-polling, and let earlier waiters go first.
                 entry = self._register_waiter_locked(
                     wid,
                     gpu_index=gpu_index,
@@ -4108,6 +4293,7 @@ class LocalGPUManager:
                     numa_policy=effective_policy,
                     last_attempt_gen=self._availability_gen - 1,
                     timeout_sec=wait_sec_f,
+                    waiting_reason="busy",
                 )
                 waiter_registered = True
                 need_attempt = False
@@ -4118,6 +4304,11 @@ class LocalGPUManager:
                     cur_gen = self._availability_gen
                     if entry is not None:
                         entry["last_attempt_gen"] = cur_gen
+                    caller_key = (
+                        self._waiter_queue_key(entry)
+                        if entry is not None
+                        else my_initial_key
+                    )
                     result = self._acquire_lease_locked(
                         lid=lid,
                         gpu_index=gpu_index,
@@ -4129,10 +4320,15 @@ class LocalGPUManager:
                         rehold_on_release=rehold_on_release,
                         numa_policy=effective_policy,
                         workload_class=clean_workload,
+                        caller_waiter_id=wid,
+                        caller_queue_key=caller_key,
                     )
                     if result.get("ok"):
                         if waiter_registered:
                             self._remove_waiter_locked(wid, keep_history=False)
+                        else:
+                            self._waiter_reservations.pop(wid, None)
+                            self._waiter_enqueued_history.pop(wid, None)
                         self._notify_availability_locked()
                         did_change = True
                         break
@@ -4145,7 +4341,12 @@ class LocalGPUManager:
                     ):
                         if waiter_registered:
                             self._remove_waiter_locked(wid, keep_history=False)
-                            self._cond.notify_all()
+                            self._notify_availability_locked()
+                        else:
+                            had_res = self._waiter_reservations.pop(wid, None) is not None
+                            self._waiter_enqueued_history.pop(wid, None)
+                            if had_res:
+                                self._notify_availability_locked()
                         break
                     wait_reason = str(result.get("reason") or "").strip()
                     wait_detail = str(result.get("error") or "").strip()[:180]
@@ -4176,6 +4377,8 @@ class LocalGPUManager:
                 timed_out = False
                 cancelled = False
                 while True:
+                    now_mono = time.monotonic()
+                    self._prune_dead_waiters_locked(now_mono=now_mono, notify=True)
                     if self._waiters.get(wid) is not entry:
                         cancelled = True
                         break
@@ -4186,11 +4389,15 @@ class LocalGPUManager:
                         entry["last_attempt_gen"] = now_gen
                         need_attempt = True
                         break
-                    remaining = call_deadline - time.monotonic()
+                    remaining = call_deadline - now_mono
                     if remaining <= 0:
                         timed_out = True
                         break
-                    self._cond.wait(timeout=remaining)
+                    wait_slice = remaining
+                    res_delay = self._next_reservation_expiry_delay_locked(now_mono=now_mono)
+                    if res_delay is not None:
+                        wait_slice = min(wait_slice, max(0.01, res_delay))
+                    self._cond.wait(timeout=wait_slice)
                 if cancelled:
                     result = {
                         "ok": False,
@@ -4201,6 +4408,8 @@ class LocalGPUManager:
                     }
                     break
                 if timed_out:
+                    now_mono = time.monotonic()
+                    self._reserve_waiter_slot_locked(entry, now_mono=now_mono)
                     self._remove_waiter_locked(wid, keep_history=True)
                     self._cond.notify_all()
                     result = {
@@ -4210,7 +4419,7 @@ class LocalGPUManager:
                         "waiter_id": wid,
                         "waited_sec": wait_sec_f,
                         "waiters": [
-                            self._public_waiter(w, now_mono=time.monotonic())
+                            self._public_waiter(w, now_mono=now_mono)
                             for w in self._sorted_waiters_locked()
                         ],
                         "waiter_count": len(self._waiters),
@@ -4235,9 +4444,12 @@ class LocalGPUManager:
         rehold_on_release: bool | None,
         numa_policy: str,
         workload_class: str,
+        caller_waiter_id: str | None = None,
+        caller_queue_key: tuple[float, int] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             self._prune_dead_holders_locked()
+            self._prune_dead_waiters_locked(notify=False)
             if lid in self._leases:
                 return {
                     "ok": False,
@@ -4323,6 +4535,13 @@ class LocalGPUManager:
                     was_held = True
                 elif g["is_idle"]:
                     if held_only:
+                        if self._reholding_gpus.get(idx, 0) > 0:
+                            return {
+                                "ok": False,
+                                "reason": "busy",
+                                "error": f"GPU {idx} is re-holding after lease release",
+                                "state": state_before,
+                            }
                         return {
                             "ok": False,
                             "reason": "no_held_gpu",
@@ -4416,6 +4635,24 @@ class LocalGPUManager:
                         ),
                         "state": state_before,
                     }
+                older = self._find_older_waiter_for_gpu_locked(
+                    idx,
+                    exclude_waiter_id=caller_waiter_id,
+                    my_key=caller_queue_key,
+                )
+                if older is not None:
+                    older_wid = str(older.get("waiter_id") or "")
+                    older_label = str(older.get("label") or "")
+                    return {
+                        "ok": False,
+                        "reason": "busy",
+                        "error": (
+                            f"GPU {idx} is reserved for older queued waiter "
+                            f"{older_wid!r} (label={older_label!r})"
+                        ),
+                        "reserved_for_waiter": older_wid,
+                        "state": state_before,
+                    }
                 chosen_idx = idx
             else:
                 held_gpus = [g for g in state_before["gpus"] if g["is_held"]]
@@ -4436,6 +4673,7 @@ class LocalGPUManager:
                     tiers = [(held_gpus, None), (idle_gpus, None)]
                 chosen_gpu: dict[str, Any] | None = None
                 first_unheld_numa_conflict: tuple[int, int, int, str] | None = None
+                first_reserved_waiter: tuple[int, str, str] | None = None
                 for group, free_req in tiers:
                     for gg in group:
                         if not gg["is_held"]:
@@ -4452,6 +4690,19 @@ class LocalGPUManager:
                         if free_req is True and not free_domain:
                             continue
                         if free_req is False and free_domain:
+                            continue
+                        older = self._find_older_waiter_for_gpu_locked(
+                            int(gg["index"]),
+                            exclude_waiter_id=caller_waiter_id,
+                            my_key=caller_queue_key,
+                        )
+                        if older is not None:
+                            if first_reserved_waiter is None:
+                                first_reserved_waiter = (
+                                    int(gg["index"]),
+                                    str(older.get("waiter_id") or ""),
+                                    str(older.get("label") or ""),
+                                )
                             continue
                         chosen_gpu = gg
                         break
@@ -4505,6 +4756,18 @@ class LocalGPUManager:
                             "conflict_gpu": c_other,
                             "state": state_before,
                         }
+                    if first_reserved_waiter is not None:
+                        r_idx, r_wid, r_label = first_reserved_waiter
+                        return {
+                            "ok": False,
+                            "reason": "busy",
+                            "error": (
+                                f"GPU {r_idx} is reserved for older queued waiter "
+                                f"{r_wid!r} (label={r_label!r})"
+                            ),
+                            "reserved_for_waiter": r_wid,
+                            "state": state_before,
+                        }
                     if (held_gpus or idle_gpus) and numa_policy != "any":
                         return {
                             "ok": False,
@@ -4517,7 +4780,7 @@ class LocalGPUManager:
                         }
                     if held_only:
                         has_leased_held = any(bool(l.get("was_held")) for l in self._leases.values())
-                        has_pending_rehold = bool(self._pending_reholds)
+                        has_pending_rehold = bool(self._pending_reholds) or bool(self._reholding_gpus)
                         if has_leased_held or has_pending_rehold:
                             return {
                                 "ok": False,
@@ -4701,6 +4964,8 @@ class LocalGPUManager:
                 else None
             )
             self._leases.pop(lid, None)
+            if rehold:
+                self._reholding_gpus[idx] = self._reholding_gpus.get(idx, 0) + 1
             self._save_registry()
             self.invalidate_cache()
             if not self._leases and not self._pending_reholds:
@@ -4710,256 +4975,264 @@ class LocalGPUManager:
                 exclude_pids.add(sentinel_pid)
 
         killed_pids: list[int] = []
-        if kill_processes and not auto_reaped:
-            killed_pids = self._kill_owned_gpu_processes(
-                gpu_index=idx,
-                gpu_uuid=gpu_uuid,
-                owner_pids=[owner_pid] if owner_pid is not None else [],
-                exclude_pids=exclude_pids,
-            )
-
         reheld = False
         pending_rehold = False
         rehold_error = ""
+        try:
+            if kill_processes and not auto_reaped:
+                killed_pids = self._kill_owned_gpu_processes(
+                    gpu_index=idx,
+                    gpu_uuid=gpu_uuid,
+                    owner_pids=[owner_pid] if owner_pid is not None else [],
+                    exclude_pids=exclude_pids,
+                )
 
-        # Zero-gap fast path: if the leased job finished while our handoff sentinel is still
-        # alive, either expand it right back to hold_mib (<5ms, 0 MiB gap) or terminate it cleanly.
-        if sentinel_pid is not None:
-            with self._lock:
-                if (
-                    rehold
-                    and self._is_holder_alive(sentinel_pid)
-                    and self._is_holder_controllable(sentinel_pid)
-                    and str(idx) not in self._holders
-                    and self._find_lease_by_gpu_locked(idx)[0] is None
-                ):
-                    ok_q, raw_gpus_q, raw_apps_q, _err_q = self._get_raw_smi(force=True)
-                    target_q = next((g for g in raw_gpus_q if g["index"] == idx), None) if ok_q else None
-                    uuid_q = (target_q.get("uuid") if target_q else "") or gpu_uuid
-                    other_apps_q = (
-                        [a for a in raw_apps_q if a["gpu_uuid"] == uuid_q and int(a.get("pid", 0)) != sentinel_pid]
-                        if ok_q
-                        else []
-                    )
-                    sentinel_used_mib = (
-                        sum(
-                            int(a.get("used_memory_mib", 0))
-                            for a in raw_apps_q
-                            if a["gpu_uuid"] == uuid_q and int(a.get("pid", 0)) == sentinel_pid
-                        )
-                        if ok_q
-                        else 0
-                    )
-                    if sentinel_used_mib <= 0:
-                        sentinel_used_mib = max(0, _safe_int(entry.get("handoff_sentinel_mib"), 0))
-                    non_sentinel_used_mib = (
-                        max(0, int(target_q["memory_used_mib"]) - sentinel_used_mib)
-                        if target_q is not None
-                        else (self.idle_mem_threshold_mib + 1)
-                    )
+            # Zero-gap fast path: if the leased job finished while our handoff sentinel is still
+            # alive, either expand it right back to hold_mib (<5ms, 0 MiB gap) or terminate it cleanly.
+            if sentinel_pid is not None:
+                with self._lock:
                     if (
-                        ok_q
-                        and target_q is not None
-                        and len(other_apps_q) == 0
-                        and non_sentinel_used_mib <= self.idle_mem_threshold_mib
+                        rehold
+                        and self._is_holder_alive(sentinel_pid)
+                        and self._is_holder_controllable(sentinel_pid)
+                        and str(idx) not in self._holders
+                        and self._find_lease_by_gpu_locked(idx)[0] is None
                     ):
-                        ok_exp, actual_exp, exp_err = self._send_holder_command(
-                            sentinel_pid, f"EXPAND {hold_mib}"
+                        ok_q, raw_gpus_q, raw_apps_q, _err_q = self._get_raw_smi(force=True)
+                        target_q = next((g for g in raw_gpus_q if g["index"] == idx), None) if ok_q else None
+                        uuid_q = (target_q.get("uuid") if target_q else "") or gpu_uuid
+                        other_apps_q = (
+                            [a for a in raw_apps_q if a["gpu_uuid"] == uuid_q and int(a.get("pid", 0)) != sentinel_pid]
+                            if ok_q
+                            else []
                         )
-                        if ok_exp and actual_exp > 0 and self._is_holder_alive(sentinel_pid):
-                            self._pending_reholds.pop(str(idx), None)
-                            self._holders[str(idx)] = {
-                                "gpu_index": idx,
-                                "pid": sentinel_pid,
-                                "uuid": uuid_q,
-                                "pci_bus_id": normalize_pci_bus_id(entry.get("pci_bus_id") or ""),
-                                "numa_node": _parse_numa_node_value(entry.get("numa_node")),
-                                "mib": actual_exp,
-                                "started_at": _utc_now_iso(),
-                            }
-                            self._terminate_standby_holder_locked(idx)
-                            self._save_registry()
-                            self.invalidate_cache()
-                            reheld = True
-                        else:
-                            sys.stderr.write(
-                                f"[local-gpu] release_lease({lid}): sentinel EXPAND failed for GPU {idx} "
-                                f"({exp_err}); terminating sentinel for standard re-hold\n"
+                        sentinel_used_mib = (
+                            sum(
+                                int(a.get("used_memory_mib", 0))
+                                for a in raw_apps_q
+                                if a["gpu_uuid"] == uuid_q and int(a.get("pid", 0)) == sentinel_pid
                             )
+                            if ok_q
+                            else 0
+                        )
+                        if sentinel_used_mib <= 0:
+                            sentinel_used_mib = max(0, _safe_int(entry.get("handoff_sentinel_mib"), 0))
+                        non_sentinel_used_mib = (
+                            max(0, int(target_q["memory_used_mib"]) - sentinel_used_mib)
+                            if target_q is not None
+                            else (self.idle_mem_threshold_mib + 1)
+                        )
+                        if (
+                            ok_q
+                            and target_q is not None
+                            and len(other_apps_q) == 0
+                            and non_sentinel_used_mib <= self.idle_mem_threshold_mib
+                        ):
+                            ok_exp, actual_exp, exp_err = self._send_holder_command(
+                                sentinel_pid, f"EXPAND {hold_mib}"
+                            )
+                            if ok_exp and actual_exp > 0 and self._is_holder_alive(sentinel_pid):
+                                self._pending_reholds.pop(str(idx), None)
+                                self._holders[str(idx)] = {
+                                    "gpu_index": idx,
+                                    "pid": sentinel_pid,
+                                    "uuid": uuid_q,
+                                    "pci_bus_id": normalize_pci_bus_id(entry.get("pci_bus_id") or ""),
+                                    "numa_node": _parse_numa_node_value(entry.get("numa_node")),
+                                    "mib": actual_exp,
+                                    "started_at": _utc_now_iso(),
+                                }
+                                self._terminate_standby_holder_locked(idx)
+                                self._save_registry()
+                                self.invalidate_cache()
+                                reheld = True
+                            else:
+                                sys.stderr.write(
+                                    f"[local-gpu] release_lease({lid}): sentinel EXPAND failed for GPU {idx} "
+                                    f"({exp_err}); terminating sentinel for standard re-hold\n"
+                                )
+                                self._terminate_holder(sentinel_pid)
+                        else:
                             self._terminate_holder(sentinel_pid)
                     else:
                         self._terminate_holder(sentinel_pid)
-                else:
-                    self._terminate_holder(sentinel_pid)
 
-        if not rehold:
-            with self._lock:
-                self._terminate_standby_holder_locked(idx)
-
-        def _queue_pending_rehold_locked(uuid_val: str, reason_val: str, detail_msg: str) -> None:
-            nonlocal pending_rehold
-            now_epoch = time.time()
-            now_mono = time.monotonic()
-            deadline_epoch = now_epoch + self.rehold_wait_timeout_sec
-            self._pending_reholds[str(idx)] = {
-                "gpu_index": idx,
-                "uuid": uuid_val,
-                "hold_mib": hold_mib,
-                "lease_id": lid,
-                "owner_pid": owner_pid,
-                "label": label,
-                "created_at": _utc_now_iso(),
-                "deadline_at": datetime.fromtimestamp(
-                    deadline_epoch, tz=timezone.utc
-                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "deadline_epoch": deadline_epoch,
-                "deadline_monotonic": now_mono + self.rehold_wait_timeout_sec,
-                "reason": reason_val,
-            }
-            self._save_registry()
-            self.invalidate_cache()
-            self._ensure_watchdog_locked()
-            pending_rehold = True
-            sys.stderr.write(
-                f"[local-gpu] release_lease({lid}): GPU {idx} {detail_msg}; "
-                f"queued pending_rehold (reason={reason_val}, timeout={self.rehold_wait_timeout_sec:.0f}s)\n"
-            )
-
-        if rehold and not reheld:
-            our_uid = self._get_our_uid()
-            # When watchdog auto-reaps, _wait_for_gpu_drain has already waited; do at most one
-            # quick retry for unknown-UID transient exits, and hand off same-UID drains immediately.
-            inline_wait = (
-                min(self.drain_poll_sec, self.inline_rehold_wait_sec)
-                if auto_reaped
-                else self.inline_rehold_wait_sec
-            )
-            inline_deadline = time.monotonic() + inline_wait
-
-            while True:
+            if not rehold:
                 with self._lock:
-                    if str(idx) in self._holders or self._find_lease_by_gpu_locked(idx)[0] is not None:
-                        break
-                    if (
-                        self.max_hold_cards is not None
-                        and self._active_managed_count_locked() >= self.max_hold_cards
-                    ):
-                        rehold_error = f"At max hold limit ({self.max_hold_cards})"
-                        self._terminate_standby_holder_locked(idx)
-                        break
+                    self._terminate_standby_holder_locked(idx)
 
-                    ok, raw_gpus, raw_apps, err = self._get_raw_smi(force=True)
-                    if not ok:
-                        rehold_error = err or "nvidia-smi unavailable"
+            def _queue_pending_rehold_locked(uuid_val: str, reason_val: str, detail_msg: str) -> None:
+                nonlocal pending_rehold
+                now_epoch = time.time()
+                now_mono = time.monotonic()
+                deadline_epoch = now_epoch + self.rehold_wait_timeout_sec
+                self._pending_reholds[str(idx)] = {
+                    "gpu_index": idx,
+                    "uuid": uuid_val,
+                    "hold_mib": hold_mib,
+                    "lease_id": lid,
+                    "owner_pid": owner_pid,
+                    "label": label,
+                    "created_at": _utc_now_iso(),
+                    "deadline_at": datetime.fromtimestamp(
+                        deadline_epoch, tz=timezone.utc
+                    ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "deadline_epoch": deadline_epoch,
+                    "deadline_monotonic": now_mono + self.rehold_wait_timeout_sec,
+                    "reason": reason_val,
+                }
+                self._save_registry()
+                self.invalidate_cache()
+                self._ensure_watchdog_locked()
+                pending_rehold = True
+                sys.stderr.write(
+                    f"[local-gpu] release_lease({lid}): GPU {idx} {detail_msg}; "
+                    f"queued pending_rehold (reason={reason_val}, timeout={self.rehold_wait_timeout_sec:.0f}s)\n"
+                )
+
+            if rehold and not reheld:
+                our_uid = self._get_our_uid()
+                # When watchdog auto-reaps, _wait_for_gpu_drain has already waited; do at most one
+                # quick retry for unknown-UID transient exits, and hand off same-UID drains immediately.
+                inline_wait = (
+                    min(self.drain_poll_sec, self.inline_rehold_wait_sec)
+                    if auto_reaped
+                    else self.inline_rehold_wait_sec
+                )
+                inline_deadline = time.monotonic() + inline_wait
+
+                while True:
+                    with self._lock:
+                        if str(idx) in self._holders or self._find_lease_by_gpu_locked(idx)[0] is not None:
+                            break
                         if (
-                            self._enable_watchdog
-                            and not self._watchdog_stop.is_set()
-                            and self.rehold_wait_timeout_sec > 0
+                            self.max_hold_cards is not None
+                            and self._active_managed_count_locked() >= self.max_hold_cards
                         ):
-                            _queue_pending_rehold_locked(
-                                gpu_uuid,
-                                "smi_unavailable",
-                                f"transient GPU query failure ({rehold_error})",
-                            )
-                        else:
+                            rehold_error = f"At max hold limit ({self.max_hold_cards})"
+                            self._terminate_standby_holder_locked(idx)
+                            break
+
+                        ok, raw_gpus, raw_apps, err = self._get_raw_smi(force=True)
+                        if not ok:
+                            rehold_error = err or "nvidia-smi unavailable"
+                            if (
+                                self._enable_watchdog
+                                and not self._watchdog_stop.is_set()
+                                and self.rehold_wait_timeout_sec > 0
+                            ):
+                                _queue_pending_rehold_locked(
+                                    gpu_uuid,
+                                    "smi_unavailable",
+                                    f"transient GPU query failure ({rehold_error})",
+                                )
+                            else:
+                                sys.stderr.write(
+                                    f"[local-gpu] release_lease({lid}): cannot verify GPU {idx} ({rehold_error}); skipping re-hold\n"
+                                )
+                            break
+
+                        target_gpu = next((g for g in raw_gpus if g["index"] == idx), None)
+                        if target_gpu is None:
+                            rehold_error = f"GPU {idx} not found"
+                            self._terminate_standby_holder_locked(idx)
                             sys.stderr.write(
-                                f"[local-gpu] release_lease({lid}): cannot verify GPU {idx} ({rehold_error}); skipping re-hold\n"
+                                f"[local-gpu] release_lease({lid}): GPU {idx} missing; skipping re-hold\n"
                             )
-                        break
+                            break
 
-                    target_gpu = next((g for g in raw_gpus if g["index"] == idx), None)
-                    if target_gpu is None:
-                        rehold_error = f"GPU {idx} not found"
-                        self._terminate_standby_holder_locked(idx)
-                        sys.stderr.write(
-                            f"[local-gpu] release_lease({lid}): GPU {idx} missing; skipping re-hold\n"
-                        )
-                        break
+                        uuid_key = target_gpu.get("uuid") or gpu_uuid
+                        gpu_apps = [a for a in raw_apps if a["gpu_uuid"] == uuid_key]
 
-                    uuid_key = target_gpu.get("uuid") or gpu_uuid
-                    gpu_apps = [a for a in raw_apps if a["gpu_uuid"] == uuid_key]
+                        # Clean -> immediately re-hold directly without redundant nvidia-smi round-trip!
+                        if len(gpu_apps) == 0 and target_gpu["memory_used_mib"] <= self.idle_mem_threshold_mib:
+                            free_mib = target_gpu["memory_free_mib"]
+                            max_safe = int(free_mib * 0.85) if free_mib > 0 else hold_mib
+                            alloc_mib = max(64, min(hold_mib, max_safe))
+                            try:
+                                pid, actual_mib = self._spawn_or_promote_holder(idx, alloc_mib)
+                                self._pending_reholds.pop(str(idx), None)
+                                self._holders[str(idx)] = {
+                                    "gpu_index": idx,
+                                    "pid": pid,
+                                    "uuid": uuid_key,
+                                    "pci_bus_id": normalize_pci_bus_id(
+                                        target_gpu.get("pci_bus_id") or entry.get("pci_bus_id") or ""
+                                    ),
+                                    "numa_node": (
+                                        _parse_numa_node_value(target_gpu.get("numa_node"))
+                                        if target_gpu.get("numa_node") is not None
+                                        else _parse_numa_node_value(entry.get("numa_node"))
+                                    ),
+                                    "mib": actual_mib,
+                                    "started_at": _utc_now_iso(),
+                                }
+                                self._save_registry()
+                                self.invalidate_cache()
+                                reheld = True
+                            except Exception as exc:
+                                rehold_error = str(exc)
+                                sys.stderr.write(
+                                    f"[local-gpu] release_lease({lid}): re-hold GPU {idx} failed: {rehold_error}\n"
+                                )
+                            break
 
-                    # Clean -> immediately re-hold directly without redundant nvidia-smi round-trip!
-                    if len(gpu_apps) == 0 and target_gpu["memory_used_mib"] <= self.idle_mem_threshold_mib:
-                        free_mib = target_gpu["memory_free_mib"]
-                        max_safe = int(free_mib * 0.85) if free_mib > 0 else hold_mib
-                        alloc_mib = max(64, min(hold_mib, max_safe))
-                        try:
-                            pid, actual_mib = self._spawn_or_promote_holder(idx, alloc_mib)
-                            self._pending_reholds.pop(str(idx), None)
-                            self._holders[str(idx)] = {
-                                "gpu_index": idx,
-                                "pid": pid,
-                                "uuid": uuid_key,
-                                "pci_bus_id": normalize_pci_bus_id(
-                                    target_gpu.get("pci_bus_id") or entry.get("pci_bus_id") or ""
-                                ),
-                                "numa_node": (
-                                    _parse_numa_node_value(target_gpu.get("numa_node"))
-                                    if target_gpu.get("numa_node") is not None
-                                    else _parse_numa_node_value(entry.get("numa_node"))
-                                ),
-                                "mib": actual_mib,
-                                "started_at": _utc_now_iso(),
-                            }
-                            self._save_registry()
-                            self.invalidate_cache()
-                            reheld = True
-                        except Exception as exc:
-                            rehold_error = str(exc)
-                            sys.stderr.write(
-                                f"[local-gpu] release_lease({lid}): re-hold GPU {idx} failed: {rehold_error}\n"
-                            )
-                        break
-
-                    # Another user on GPU -> fail closed immediately (never fight another tenant!)
-                    if _gpu_has_other_user_apps(gpu_apps, our_uid, pid_uid_fn=self._get_pid_uid):
-                        self._terminate_standby_holder_locked(idx)
-                        rehold_error = (
-                            f"GPU {idx} is not idle "
-                            f"(occupied by another user: used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
-                        )
-                        sys.stderr.write(
-                            f"[local-gpu] release_lease({lid}): {rehold_error}; failing closed\n"
-                        )
-                        break
-
-                    all_same_uid = _gpu_apps_all_same_uid(
-                        gpu_apps, our_uid, pid_uid_fn=self._get_pid_uid
-                    )
-                    remaining = inline_deadline - time.monotonic()
-
-                    # Hand off immediately on auto_reaped same-UID drains, or once inline wait expires.
-                    should_finalize = (
-                        (auto_reaped and all_same_uid)
-                        or remaining <= 0
-                        or self._watchdog_stop.is_set()
-                    )
-                    if should_finalize:
-                        if (
-                            all_same_uid
-                            and self._enable_watchdog
-                            and not self._watchdog_stop.is_set()
-                            and self.rehold_wait_timeout_sec > 0
-                        ):
-                            reason = "draining_same_uid" if len(gpu_apps) > 0 else "draining_memory"
-                            _queue_pending_rehold_locked(
-                                uuid_key,
-                                reason,
-                                f"still draining (used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} app(s))",
-                            )
-                        else:
+                        # Another user on GPU -> fail closed immediately (never fight another tenant!)
+                        if _gpu_has_other_user_apps(gpu_apps, our_uid, pid_uid_fn=self._get_pid_uid):
                             self._terminate_standby_holder_locked(idx)
                             rehold_error = (
                                 f"GPU {idx} is not idle "
-                                f"(used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
+                                f"(occupied by another user: used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
                             )
                             sys.stderr.write(
-                                f"[local-gpu] release_lease({lid}): {rehold_error}; skipping re-hold\n"
+                                f"[local-gpu] release_lease({lid}): {rehold_error}; failing closed\n"
                             )
-                        break
+                            break
 
-                self._watchdog_stop.wait(timeout=min(self.drain_poll_sec, remaining))
+                        all_same_uid = _gpu_apps_all_same_uid(
+                            gpu_apps, our_uid, pid_uid_fn=self._get_pid_uid
+                        )
+                        remaining = inline_deadline - time.monotonic()
+
+                        # Hand off immediately on auto_reaped same-UID drains, or once inline wait expires.
+                        should_finalize = (
+                            (auto_reaped and all_same_uid)
+                            or remaining <= 0
+                            or self._watchdog_stop.is_set()
+                        )
+                        if should_finalize:
+                            if (
+                                all_same_uid
+                                and self._enable_watchdog
+                                and not self._watchdog_stop.is_set()
+                                and self.rehold_wait_timeout_sec > 0
+                            ):
+                                reason = "draining_same_uid" if len(gpu_apps) > 0 else "draining_memory"
+                                _queue_pending_rehold_locked(
+                                    uuid_key,
+                                    reason,
+                                    f"still draining (used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} app(s))",
+                                )
+                            else:
+                                self._terminate_standby_holder_locked(idx)
+                                rehold_error = (
+                                    f"GPU {idx} is not idle "
+                                    f"(used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
+                                )
+                                sys.stderr.write(
+                                    f"[local-gpu] release_lease({lid}): {rehold_error}; skipping re-hold\n"
+                                )
+                            break
+
+                    self._watchdog_stop.wait(timeout=min(self.drain_poll_sec, remaining))
+        finally:
+            if rehold:
+                with self._lock:
+                    cnt = self._reholding_gpus.get(idx, 0)
+                    if cnt <= 1:
+                        self._reholding_gpus.pop(idx, None)
+                    else:
+                        self._reholding_gpus[idx] = cnt - 1
 
         state = self.get_state(force=True)
         with self._lock:
