@@ -3,6 +3,31 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.21] - 2026-12-27
+
+### New Features
+- **Sub-1 GiB Idle System/Display VRAM GPU Hold Support (`server/local_gpu.py`, `ui/src/app.ts`, `dist/sidecar.html`, `tests/test_local_gpu_isolation.py`, `tests/test_review_pane.py`)**:
+  - Allowed `local_gpu` hold workers to reserve GPUs carrying minimal background/display VRAM usage (strictly `< 1024 MiB` total and external compute-app VRAM, and `<= 10%` GPU utilization, configurable via `REVIEW_PANE_HOLD_MAX_EXISTING_MIB`) to prevent external jobs from poaching NUMA 0 GPUs (#47, #48).
+  - Preserved strict `--run` / `--allow-idle` anti-poach boundaries while exposing `is_holdable`, `is_holdable_low_vram`, `status="holdable_low_vram"`, `holdable_low_vram_count`, `hold_max_existing_mib`, and `hold_max_util_pct`.
+  - Tracked pre-existing daemon `PID + kernel starttime` (`baseline_system_apps`, failing closed on `None` or PID reuse) across holders, leases, pending re-holds, sentinel `EXPAND`, and standard re-hold so newly launched foreign-UID apps always fail closed even below 1 GiB / 0% utilization.
+  - Added `_compute_safe_hold_mib()` sizing from `min(reported_free, total - used)` with a 15% safety margin (refusing safely when `< 64 MiB` after margin) and updated orphan hold-worker detection/reclamation to reclaim sub-1 GiB orphans cleanly while tolerating async VRAM release.
+  - Updated the Review Pane UI to render `holdable_low_vram` cards with an enabled Hold (`占用`) button, dynamic `<N GiB`/`MiB` threshold label, and neutral pending-rehold process wording.
+
+### Major Infrastructure Changes
+- **SSH-First Colab Telemetry & Hardened Keepalives (`server/colab_info.py`, `server/fleet_ssh.py`, `tests/test_colab_ssh_probe_and_fifo.py`)**:
+  - Updated `probe_colab_sessions_telemetry()` and `ColabKeepaliveManager.tick_once()` to prefer OpenSSH `ssh` (using `colab ssh --proxy-mode` as `ProxyCommand`, falling back to `colab exec`) when a valid Ed25519/ECDSA Colab SSH identity is available, propagating `config_dir` via both `COLAB_CLI_CONFIG_DIR` and `--config <sessions.json>` (#45, #46).
+  - Hardened OpenSSH keepalive options (`build_colab_ssh_options()` defaults: `ServerAliveInterval=15`, `ServerAliveCountMax=3`, `TCPKeepAlive=yes`, `ConnectTimeout=15`; `build_ssh_options()` adds `TCPKeepAlive=yes` with default `ConnectTimeout=10`), deduplicated single-valued `-o` flags in `_merge_ssh_options_dedup()`, and added `build_colab_ssh_command()` for standalone proxy-mode probes (defaults: `ServerAliveInterval=15`, `ServerAliveCountMax=2`, `TCPKeepAlive=yes`, `ConnectTimeout=10`).
+  - Enforced pre-connect and post-connect GPU session guards to prevent expired GPU sessions from auto-creating CPU runtimes and to catch CPU downgrades, with clean fallback to `colab exec`, transient-error cache/ping preservation, bounded exponential backoff, and timeout reaping.
+- **Strict FIFO Waiter Reservation for `local_gpu --run --gpu <id> --wait` (`server/local_gpu.py`, `tests/test_colab_ssh_probe_and_fifo.py`)**:
+  - Added bounded head-of-line waiter reservations (`waiter_reservation_sec=20.0`) so alive long-poll waiters retain their original `(enqueued_monotonic, seq)` slot across HTTP round-trips without inflating active `waiter_count` (#44, #46).
+  - Enforced FIFO priority across explicit-GPU and wildcard acquisitions, immediate dead/zombie `owner_pid` pruning, reservation-expiry wakeup, TTL cleanup for waiter history, `cancel_waiter()` cleanup, and refcounted `_reholding_gpus` tracking to eliminate false `no_held_gpu` failures during brief re-hold gaps.
+
+### Verification
+- Verified `python3 -m pytest tests/ -q` (`222 passed, 69 subtests passed, 1 warning`, CPU-only) and `python3 scripts/create_release.py --tag v0.1.21 --check-versions --render-only`.
+
+### Breaking / Compatibility Notes
+- None. (Previous release `v0.1.20` already included #39/#40 remote SSH GPU occupancy & subagent background tasks and #41/#42/#43 Colab transient SSL auth error protection & unheld `--gpu --wait` fail-fast.)
+
 ## [0.1.20] - 2026-12-27
 
 ### New Features
