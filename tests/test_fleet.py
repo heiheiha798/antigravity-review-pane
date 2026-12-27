@@ -2133,6 +2133,7 @@ class TestFleetSyncCancelAndColabTimeout(unittest.TestCase):
             try:
                 with (
                     mock.patch("server.colab_info.resolve_colab_bin", return_value=str(colab1)),
+                    mock.patch("server.colab_info.resolve_colab_ssh_identity", return_value=None),
                     mock.patch("server.colab_info.subprocess.Popen", side_effect=_ShortTimeoutPopen),
                 ):
                     res = probe_colab_sessions_telemetry(sess_name, config_dir=cfg_dir, lock_dir=lock_dir)
@@ -6044,7 +6045,10 @@ class TestFleetReloadAndMultiGPU(unittest.TestCase):
                     {"gpu_memory_used_mib": 8000, "gpu_utilization": 50},
                     endpoint="gpu-l4-ka",
                 )
-                with mock.patch("server.colab_info.resolve_colab_bin", return_value=str(fake_colab_exec)):
+                with (
+                    mock.patch("server.colab_info.resolve_colab_bin", return_value=str(fake_colab_exec)),
+                    mock.patch("server.colab_info.resolve_colab_ssh_identity", return_value=None),
+                ):
                     st_404 = ka.tick_once()
                     self.assertEqual(st_404["sessions"]["colab-exec-l4"]["last_status"], "expired")
                     self.assertIn("404", st_404["sessions"]["colab-exec-l4"]["last_error"])

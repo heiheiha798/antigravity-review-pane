@@ -938,6 +938,7 @@ class TestColabKeepalive(unittest.TestCase):
 
             with (
                 mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
+                mock.patch("server.colab_info.resolve_colab_ssh_identity", return_value=None),
                 mock.patch("server.colab_info.subprocess.Popen", return_value=fake_proc) as popen_mock,
                 mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:7890"}),
             ):
@@ -1054,6 +1055,7 @@ class TestColabKeepalive(unittest.TestCase):
             ka = ColabKeepaliveManager(config_dir=cfg, tick_sec=0.05)
             with (
                 mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
+                mock.patch("server.colab_info.resolve_colab_ssh_identity", return_value=None),
                 mock.patch("server.colab_info.subprocess.Popen", return_value=failed_proc),
             ):
                 started = ka.start(interval_sec=120)
@@ -7691,6 +7693,7 @@ class TestColabSetup(unittest.TestCase):
                 probe_proc.communicate.return_value = (f"__RP_COLAB_TEL__:{busy_payload}\n", "")
                 with (
                     mock.patch("server.colab_info.resolve_colab_bin", return_value="/usr/local/bin/colab"),
+                    mock.patch("server.colab_info.resolve_colab_ssh_identity", return_value=None),
                     mock.patch("server.colab_info.subprocess.Popen", return_value=probe_proc),
                 ):
                     pr = colab_info.probe_colab_sessions_telemetry(config_dir=cfg, lock_dir=lock_dir)

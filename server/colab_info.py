@@ -23,7 +23,14 @@ from server.colab_auth import (
     read_colab_log_tail,
 )
 from server.colab_setup import get_colab_runtime_dir
-from server.fleet_ssh import make_pdeathsig_preexec, terminate_session_group
+from server.fleet_ssh import (
+    build_colab_ssh_command,
+    evaluate_colab_gpu_session_guard,
+    evaluate_colab_post_connect_guard,
+    make_pdeathsig_preexec,
+    resolve_colab_ssh_identity,
+    terminate_session_group,
+)
 
 COLAB_CONFIG_DIR = Path(
     os.environ.get("COLAB_CLI_CONFIG_DIR", str(Path.home() / ".config" / "colab-cli"))
@@ -82,6 +89,153 @@ _KEEPALIVE_MAX_LOGS = 25
 _COLAB_TELEMETRY_PREFIX = "__RP_COLAB_TEL__:"
 _COLAB_TELEMETRY_DEFAULT_TTL_SEC = 600.0
 _LOCAL_COLAB_PROC_CACHE_TTL_SEC = 1.5
+_COLAB_SSH_PROBE_TIMEOUT_SEC = 20.0
+_COLAB_EXEC_TRANSIENT_RETRY_DELAY_SEC = 0.25
+_COLAB_KEEPALIVE_TRANSIENT_BASE_BACKOFF_SEC = 15.0
+_TRANSIENT_COLAB_EXEC_RE = re.compile(
+    r"connection was lost|connection closed|connection reset|broken pipe|"
+    r"websocket.*(?:closed|error|disconnect|timeout)|"
+    r"timed out|timeout|temporary failure|\beof\b|"
+    r"kex_exchange_identification|keepalive|"
+    r"ssl(?:eof)?error|unexpected_eof_while_reading|"
+    r"\b(?:502|503|504)\b",
+    re.I,
+)
+
+
+def _is_transient_colab_exec_error(text: str) -> bool:
+    """Return True if Colab probe/keepalive failure looks like a transient drop/timeout."""
+    raw = _ANSI_RE.sub("", text or "")
+    if not raw.strip():
+        return False
+    low = raw.lower()
+    if (
+        "not found" in low
+        or "404" in low
+        or "no active sessions" in low
+        or "already terminated" in low
+        or "invalid_grant" in low
+        or "invalid_client" in low
+        or "unauthorized_client" in low
+        or "401 unauthorized" in low
+    ):
+        return False
+    return bool(_TRANSIENT_COLAB_EXEC_RE.search(raw))
+
+
+def _run_colab_telemetry_probe_ssh(
+    colab_bin: str,
+    session_name: str,
+    *,
+    env: dict[str, str],
+    config_dir: Path | None = None,
+    session_state: dict[str, Any] | None = None,
+    timeout_sec: float = _COLAB_SSH_PROBE_TIMEOUT_SEC,
+    on_proc_start: Callable[[subprocess.Popen[str]], None] | None = None,
+    on_proc_end: Callable[[subprocess.Popen[str]], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> tuple[bool, str, str, str, int | None] | None:
+    """Run the lightweight telemetry probe over ``ssh`` via ``colab ssh --proxy-mode``.
+
+    Returns ``None`` if no valid Ed25519/ECDSA SSH identity is available (or the
+    pre-connect GPU session guard refuses SSH so ``colab exec`` can safely detect
+    404/auth without auto-creating an ``accelerator=NONE`` CPU runtime). Otherwise
+    returns ``(ok, stdout_txt, stderr_txt, err_summary, returncode)``.
+    """
+    identity = resolve_colab_ssh_identity()
+    if identity is None:
+        return None
+    before_state = session_state if isinstance(session_state, dict) else read_colab_session_raw_state(
+        session_name,
+        config_dir=config_dir,
+    )
+    before_accel = str(before_state.get("raw_accelerator") or before_state.get("accelerator") or "").strip()
+    observed_gpu = "" if before_accel.upper() in ("", "NONE", "CPU") else before_accel
+    if observed_gpu:
+        pre_ok, _pre_reason, _pre_err = evaluate_colab_gpu_session_guard(
+            session_name,
+            session_state=before_state,
+            observed_gpu_accelerator=observed_gpu,
+        )
+        if not pre_ok:
+            # Skip SSH-first so `colab ssh --proxy-mode` cannot auto-create a CPU runtime;
+            # let `colab exec` fallback detect 404/expiry cleanly.
+            return None
+    priv_key, pub_key = identity
+    probe_env = dict(env)
+    config_path: Path | None = None
+    if config_dir is not None:
+        cfg_p = Path(config_dir).expanduser()
+        probe_env["COLAB_CLI_CONFIG_DIR"] = str(cfg_p)
+        config_path = cfg_p / "sessions.json"
+    cmd = build_colab_ssh_command(
+        colab_bin,
+        session_name,
+        priv_key,
+        pub_key,
+        remote_command="python3 -",
+        force=True,
+        config_path=config_path,
+        server_alive_interval_sec=15,
+        server_alive_count_max=2,
+        connect_timeout_sec=10,
+    )
+    proc: subprocess.Popen[str] | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=probe_env,
+            start_new_session=True,
+            preexec_fn=make_pdeathsig_preexec(os.getpid()),
+        )
+        _register_own_colab_pid(proc.pid)
+        if on_proc_start is not None:
+            on_proc_start(proc)
+        if should_cancel is not None and should_cancel():
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            stdout_txt, stderr_txt = proc.communicate(
+                input=_COLAB_TELEMETRY_PROBE_CODE,
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired:
+            _reap_colab_exec_timeout(proc, timeout_sec=1.0)
+            return (False, "", "", f"colab ssh 探测超时 ({int(timeout_sec)}s)", None)
+        if observed_gpu:
+            after_state = read_colab_session_raw_state(session_name, config_dir=config_dir)
+            post_ok, _post_reason, post_err = evaluate_colab_post_connect_guard(
+                session_name,
+                before_state=before_state,
+                after_state=after_state,
+                observed_gpu_accelerator=observed_gpu,
+            )
+            if not post_ok:
+                return (False, "", "", post_err, 127)
+        if proc.returncode == 0 and _parse_colab_telemetry_stdout(stdout_txt or "") is not None:
+            return (True, stdout_txt or "", stderr_txt or "", "", 0)
+        raw_err = ((stderr_txt or "") + "\n" + (stdout_txt or "")).strip()
+        summary = (
+            _format_colab_cli_error(raw_err, proc.returncode)
+            if proc.returncode != 0
+            else "ssh probe returned no telemetry payload"
+        )
+        return (False, stdout_txt or "", stderr_txt or "", summary, proc.returncode)
+    except Exception as exc:
+        if proc is not None:
+            _reap_colab_exec_timeout(proc, timeout_sec=1.0)
+        return (False, "", "", str(exc)[:200] or exc.__class__.__name__, None)
+    finally:
+        if proc is not None:
+            _unregister_own_colab_pid(proc.pid)
+            if on_proc_end is not None:
+                on_proc_end(proc)
 
 # Lightweight read-only NVML/nvidia-smi telemetry snippet piggybacked onto keepalive/probe execs.
 # Never creates a CUDA context or touches GPU memory; degrades cleanly on CPU-only runtimes.
@@ -1302,64 +1456,121 @@ def probe_colab_sessions_telemetry(
                 skipped.append(name)
                 continue
             env = build_colab_subprocess_env(config_dir=config_dir)
-            log_offset = get_colab_log_size(config_dir=config_dir)
+
+            def _track_probe_start(p: subprocess.Popen[str]) -> None:
+                with _PROBE_PROCS_LOCK:
+                    _PROBE_PROCS[name] = p
+
+            def _track_probe_end(p: subprocess.Popen[str]) -> None:
+                with _PROBE_PROCS_LOCK:
+                    if _PROBE_PROCS.get(name) is p:
+                        _PROBE_PROCS.pop(name, None)
+
+            # 1) SSH-first probe via `colab ssh --proxy-mode` to avoid Jupyter WebSocket hangs.
+            ssh_res = _run_colab_telemetry_probe_ssh(
+                colab_bin,
+                name,
+                env=env,
+                config_dir=config_dir,
+                session_state=cur_state,
+                timeout_sec=_COLAB_SSH_PROBE_TIMEOUT_SEC,
+                on_proc_start=_track_probe_start,
+                on_proc_end=_track_probe_end,
+                should_cancel=lambda n=name: _is_session_stopping(n),
+            )
+            if _is_session_stopping(name) or _session_stopped_at(name) >= probe_started_mono:
+                skipped.append(name)
+                continue
+            if ssh_res is not None and ssh_res[0]:
+                tel = _parse_colab_telemetry_stdout(ssh_res[1])
+                if tel is not None:
+                    record_colab_telemetry(name, tel, endpoint=str(sess.get("endpoint") or ""))
+                probed.append(name)
+                continue
+            if ssh_res is not None and ssh_res[4] == 127 and (
+                "colab_session_downgraded_to_cpu" in ssh_res[3]
+                or "colab_session_missing_or_no_gpu" in ssh_res[3]
+            ):
+                clear_colab_telemetry(name)
+                errors[name] = ssh_res[3]
+                continue
+
+            # 2) Fallback to `colab exec` when SSH identity is unavailable or SSH transport failed.
             cmd = [colab_bin]
             if config_dir is not None:
                 cmd.extend(["--config", str(Path(config_dir) / "sessions.json")])
             cmd.extend(["exec", "-s", name, "--timeout", "25"])
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=env,
-                start_new_session=True,
-                preexec_fn=make_pdeathsig_preexec(os.getpid()),
-            )
-            _register_own_colab_pid(proc.pid)
-            with _PROBE_PROCS_LOCK:
-                _PROBE_PROCS[name] = proc
-            if _is_session_stopping(name):
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-            try:
-                stdout_txt, stderr_txt = proc.communicate(
-                    input=_COLAB_TELEMETRY_PROBE_CODE,
-                    timeout=35.0,
+            for exec_attempt in range(2):
+                log_offset = get_colab_log_size(config_dir=config_dir)
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                    start_new_session=True,
+                    preexec_fn=make_pdeathsig_preexec(os.getpid()),
                 )
-            except subprocess.TimeoutExpired:
-                _reap_colab_exec_timeout(proc, timeout_sec=1.0)
-                errors[name] = "colab exec 探测超时 (35s)"
-                continue
-            if _is_session_stopping(name) or _session_stopped_at(name) >= probe_started_mono:
-                skipped.append(name)
-                continue
-            if proc.returncode == 0:
-                tel = _parse_colab_telemetry_stdout(stdout_txt or "")
-                if tel is not None:
-                    record_colab_telemetry(name, tel, endpoint=str(sess.get("endpoint") or ""))
-                probed.append(name)
-            else:
+                _register_own_colab_pid(proc.pid)
+                _track_probe_start(proc)
+                if _is_session_stopping(name):
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                try:
+                    stdout_txt, stderr_txt = proc.communicate(
+                        input=_COLAB_TELEMETRY_PROBE_CODE,
+                        timeout=35.0,
+                    )
+                    rc = proc.returncode
+                except subprocess.TimeoutExpired:
+                    _reap_colab_exec_timeout(proc, timeout_sec=1.0)
+                    # Preserve cached telemetry on transient timeout — never falsely drop session.
+                    errors[name] = "colab exec 探测超时 (35s)"
+                    break
+                finally:
+                    _unregister_own_colab_pid(proc.pid)
+                    _track_probe_end(proc)
+                    proc = None
+
+                if _is_session_stopping(name) or _session_stopped_at(name) >= probe_started_mono:
+                    skipped.append(name)
+                    break
+                if rc == 0:
+                    tel = _parse_colab_telemetry_stdout(stdout_txt or "")
+                    if tel is not None:
+                        record_colab_telemetry(name, tel, endpoint=str(sess.get("endpoint") or ""))
+                    probed.append(name)
+                    break
                 raw_err = ((stderr_txt or "") + "\n" + (stdout_txt or "")).strip()
                 log_tail, _ = read_colab_log_tail(offset=log_offset, config_dir=config_dir)
                 classified = classify_colab_error(
                     stdout_txt or "",
                     stderr_txt or "",
-                    proc.returncode,
+                    rc,
                     log_tail=log_tail,
                     has_valid_token=has_valid_colab_token(config_dir=config_dir),
                 )
                 if classified["kind"] == "auth":
                     COLAB_AUTH_MANAGER.mark_auth_error(classified["summary"])
+                    errors[name] = classified["summary"] or f"exit={rc}"
+                    break
                 if _is_colab_missing_or_unassign_404(raw_err):
                     clear_colab_telemetry(name)
-                    base_msg = classified["summary"] or f"exit={proc.returncode}"
+                    base_msg = classified["summary"] or f"exit={rc}"
                     errors[name] = f"运行时已过期或已被释放 (404): {base_msg}"
-                else:
-                    errors[name] = classified["summary"] or f"exit={proc.returncode}"
+                    break
+                if exec_attempt == 0 and _is_transient_colab_exec_error(raw_err):
+                    # Transient WebSocket drop (e.g. "Connection was lost"): brief backoff + 1 retry.
+                    time.sleep(_COLAB_EXEC_TRANSIENT_RETRY_DELAY_SEC)
+                    if _is_session_stopping(name):
+                        skipped.append(name)
+                        break
+                    continue
+                errors[name] = classified["summary"] or f"exit={rc}"
+                break
         except Exception as exc:
             errors[name] = str(exc)[:200] or exc.__class__.__name__
         finally:
@@ -1955,6 +2166,7 @@ class ColabKeepaliveManager:
         self._tick_sec = max(0.05, float(tick_sec))
         self._on_change: Callable[[], None] | None = None
         self._retry_after: dict[str, float] = {}
+        self._transient_failures: dict[str, int] = {}
         self._state: dict[str, Any] = {
             "enabled": False,
             "interval_sec": int(_KEEPALIVE_DEFAULT_INTERVAL_SECONDS),
@@ -2106,6 +2318,7 @@ class ColabKeepaliveManager:
                 if self._state["sessions"]:
                     self._state["sessions"].clear()
                     self._retry_after.clear()
+                    self._transient_failures.clear()
                     self._state["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
                     changed = True
             if changed and notify_cb:
@@ -2158,6 +2371,7 @@ class ColabKeepaliveManager:
                 retry_after = 0.0
                 with self._lock:
                     self._retry_after.pop(name, None)
+                    self._transient_failures.pop(name, None)
                     self._append_log_locked(
                         f"检测到实例变更：{name}（{prev_endpoint} -> {cur_endpoint}, accelerator={cur_raw_accel or 'NONE'}），已重置保活与 GPU 遥测缓存"
                     )
@@ -2237,6 +2451,83 @@ class ColabKeepaliveManager:
                 # Another operation (stop or post-assign probe) holds this session; skip this tick.
                 continue
 
+            def _record_keepalive_success(
+                out_txt: str,
+                *,
+                via_ssh: bool = False,
+            ) -> None:
+                nonlocal changed
+                ping_ts = time.time() if now is None else now_ts
+                ping_iso = datetime.fromtimestamp(ping_ts).astimezone().isoformat(timespec="seconds")
+                new_count = prev_ping_count + 1
+                parsed_tel = _parse_colab_telemetry_stdout(out_txt)
+                if parsed_tel is not None:
+                    record_colab_telemetry(
+                        name,
+                        parsed_tel,
+                        probed_at=ping_ts,
+                        ttl_sec=max(2.0 * interval_sec, _COLAB_TELEMETRY_DEFAULT_TTL_SEC),
+                        endpoint=str(sess.get("endpoint") or ""),
+                    )
+                with self._lock:
+                    self._state["sessions"][name] = {
+                        "last_ping_at": ping_ts,
+                        "last_ping_iso": ping_iso,
+                        "last_checked_at": ping_ts,
+                        "last_status": "ok",
+                        "last_error": "",
+                        "ping_count": new_count,
+                        "endpoint": cur_endpoint,
+                        "raw_accelerator": cur_raw_accel,
+                        "transport": "ssh" if via_ssh else "exec",
+                    }
+                    self._retry_after.pop(name, None)
+                    self._transient_failures.pop(name, None)
+                    self._state["total_pings"] = int(self._state["total_pings"]) + 1
+                    tel_note = ""
+                    if parsed_tel is not None:
+                        u = parsed_tel.get("gpu_utilization")
+                        m = parsed_tel.get("gpu_memory_used_mib")
+                        if isinstance(m, int) and m > 0:
+                            tel_note = f" · {m / 1024.0:.1f}GB" + (f"/{u}%" if isinstance(u, int) else "")
+                    via_note = " via SSH" if via_ssh else ""
+                    self._append_log_locked(f"保活成功：{name}（第 {new_count} 次{via_note}{tel_note}）")
+                    changed = True
+
+            def _record_keepalive_transient_error(err_msg: str) -> None:
+                nonlocal changed
+                with self._lock:
+                    fails = int(self._transient_failures.get(name, 0)) + 1
+                    self._transient_failures[name] = fails
+                    backoff_sec = min(
+                        min(interval_sec, 60.0),
+                        _COLAB_KEEPALIVE_TRANSIENT_BASE_BACKOFF_SEC * (2 ** min(fails - 1, 2)),
+                    )
+                    self._state["sessions"][name] = {
+                        "last_ping_at": prev_ping_at,
+                        "last_ping_iso": prev_ping_iso,
+                        "last_checked_at": now_ts,
+                        "last_status": "error",
+                        "last_error": err_msg,
+                        "ping_count": prev_ping_count,
+                        "endpoint": cur_endpoint,
+                        "raw_accelerator": cur_raw_accel,
+                    }
+                    self._retry_after[name] = now_ts + backoff_sec
+                    self._append_log_locked(f"保活临时断连：{name} — {err_msg}（{int(backoff_sec)}s 后重试）")
+                    changed = True
+
+            def _track_ping_start(p: subprocess.Popen[str]) -> None:
+                with self._lock:
+                    self._ping_proc = p
+                    self._ping_session = name
+
+            def _track_ping_end(p: subprocess.Popen[str]) -> None:
+                with self._lock:
+                    if self._ping_proc is p:
+                        self._ping_proc = None
+                        self._ping_session = ""
+
             env = build_colab_subprocess_env(config_dir=self._config_dir)
             log_offset = get_colab_log_size(config_dir=self._config_dir)
             ping_started_mono = time.monotonic()
@@ -2247,6 +2538,47 @@ class ColabKeepaliveManager:
                 if not any(s.get("name") == name for s in live_now):
                     continue
 
+                # 4a) SSH-first keepalive/telemetry ping via `colab ssh --proxy-mode`.
+                cur_state = read_colab_session_raw_state(name, config_dir=self._config_dir)
+                ssh_res = _run_colab_telemetry_probe_ssh(
+                    colab_bin,
+                    name,
+                    env=env,
+                    config_dir=self._config_dir,
+                    session_state=cur_state,
+                    timeout_sec=_COLAB_SSH_PROBE_TIMEOUT_SEC,
+                    on_proc_start=_track_ping_start,
+                    on_proc_end=_track_ping_end,
+                    should_cancel=lambda n=name, ev=stop_event: _is_session_stopping(n) or (ev is not None and ev.is_set()),
+                )
+                if _is_session_stopping(name) or _session_stopped_at(name) >= ping_started_mono:
+                    continue
+                if ssh_res is not None and ssh_res[0]:
+                    _record_keepalive_success(ssh_res[1], via_ssh=True)
+                    continue
+                if ssh_res is not None and ssh_res[4] == 127 and (
+                    "colab_session_downgraded_to_cpu" in ssh_res[3]
+                    or "colab_session_missing_or_no_gpu" in ssh_res[3]
+                ):
+                    clear_colab_telemetry(name)
+                    with self._lock:
+                        self._state["sessions"][name] = {
+                            "last_ping_at": prev_ping_at,
+                            "last_ping_iso": prev_ping_iso,
+                            "last_checked_at": now_ts,
+                            "last_status": "expired",
+                            "last_error": ssh_res[3],
+                            "ping_count": prev_ping_count,
+                            "endpoint": cur_endpoint,
+                            "raw_accelerator": cur_raw_accel,
+                        }
+                        self._retry_after[name] = now_ts + max(interval_sec, 300.0)
+                        self._transient_failures.pop(name, None)
+                        self._append_log_locked(f"保活检测到实例降级/过期：{name} — {ssh_res[3]}")
+                        changed = True
+                    continue
+
+                # 4b) Fallback to `colab exec` when SSH identity is unavailable or SSH transport failed.
                 proc = subprocess.Popen(
                     [colab_bin, "exec", "-s", name, "--timeout", "30"],
                     stdin=subprocess.PIPE,
@@ -2258,9 +2590,7 @@ class ColabKeepaliveManager:
                     preexec_fn=make_pdeathsig_preexec(os.getpid()),
                 )
                 _register_own_colab_pid(proc.pid)
-                with self._lock:
-                    self._ping_proc = proc
-                    self._ping_session = name
+                _track_ping_start(proc)
                 if _is_session_stopping(name) or (stop_event is not None and stop_event.is_set()):
                     try:
                         proc.terminate()
@@ -2276,45 +2606,10 @@ class ColabKeepaliveManager:
                     raise
                 finally:
                     _unregister_own_colab_pid(proc.pid)
-                    with self._lock:
-                        if self._ping_proc is proc:
-                            self._ping_proc = None
-                            self._ping_session = ""
+                    _track_ping_end(proc)
 
                 if proc.returncode == 0 and not (_is_session_stopping(name) or _session_stopped_at(name) >= ping_started_mono):
-                    ping_ts = time.time() if now is None else now_ts
-                    ping_iso = datetime.fromtimestamp(ping_ts).astimezone().isoformat(timespec="seconds")
-                    new_count = prev_ping_count + 1
-                    parsed_tel = _parse_colab_telemetry_stdout(stdout_txt or "")
-                    if parsed_tel is not None:
-                        record_colab_telemetry(
-                            name,
-                            parsed_tel,
-                            probed_at=ping_ts,
-                            ttl_sec=max(2.0 * interval_sec, _COLAB_TELEMETRY_DEFAULT_TTL_SEC),
-                            endpoint=str(sess.get("endpoint") or ""),
-                        )
-                    with self._lock:
-                        self._state["sessions"][name] = {
-                            "last_ping_at": ping_ts,
-                            "last_ping_iso": ping_iso,
-                            "last_checked_at": ping_ts,
-                            "last_status": "ok",
-                            "last_error": "",
-                            "ping_count": new_count,
-                            "endpoint": cur_endpoint,
-                            "raw_accelerator": cur_raw_accel,
-                        }
-                        self._retry_after.pop(name, None)
-                        self._state["total_pings"] = int(self._state["total_pings"]) + 1
-                        tel_note = ""
-                        if parsed_tel is not None:
-                            u = parsed_tel.get("gpu_utilization")
-                            m = parsed_tel.get("gpu_memory_used_mib")
-                            if isinstance(m, int) and m > 0:
-                                tel_note = f" · {m / 1024.0:.1f}GB" + (f"/{u}%" if isinstance(u, int) else "")
-                        self._append_log_locked(f"保活成功：{name}（第 {new_count} 次{tel_note}）")
-                        changed = True
+                    _record_keepalive_success(stdout_txt or "", via_ssh=False)
                 elif _is_session_stopping(name) or _session_stopped_at(name) >= ping_started_mono:
                     # Cancelled cleanly because the user stopped this session.
                     continue
@@ -2349,8 +2644,11 @@ class ColabKeepaliveManager:
                                 "raw_accelerator": cur_raw_accel,
                             }
                             self._retry_after[name] = now_ts + max(interval_sec, 300.0)
+                            self._transient_failures.pop(name, None)
                             self._append_log_locked(f"保活检测到实例已过期：{name} — {exp_msg}")
                             changed = True
+                    elif classified["kind"] != "auth" and _is_transient_colab_exec_error(raw_err):
+                        _record_keepalive_transient_error(err_msg)
                     else:
                         with self._lock:
                             self._state["sessions"][name] = {
@@ -2367,21 +2665,7 @@ class ColabKeepaliveManager:
                             self._append_log_locked(f"保活失败：{name} — {err_msg}")
                             changed = True
             except subprocess.TimeoutExpired:
-                err_msg = "colab exec 超时 (45s)"
-                with self._lock:
-                    self._state["sessions"][name] = {
-                        "last_ping_at": prev_ping_at,
-                        "last_ping_iso": prev_ping_iso,
-                        "last_checked_at": now_ts,
-                        "last_status": "error",
-                        "last_error": err_msg,
-                        "ping_count": prev_ping_count,
-                        "endpoint": cur_endpoint,
-                        "raw_accelerator": cur_raw_accel,
-                    }
-                    self._retry_after[name] = now_ts + min(interval_sec, 60.0)
-                    self._append_log_locked(f"保活失败：{name} — {err_msg}")
-                    changed = True
+                _record_keepalive_transient_error("colab exec 超时 (45s)")
             except Exception as exc:
                 err_msg = str(exc)[:200] or exc.__class__.__name__
                 with self._lock:
@@ -2407,6 +2691,7 @@ class ColabKeepaliveManager:
             for stale in stale_names:
                 del self._state["sessions"][stale]
                 self._retry_after.pop(stale, None)
+                self._transient_failures.pop(stale, None)
                 changed = True
             if stale_names:
                 self._state["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")

@@ -75,6 +75,77 @@ _DEFAULT_SYNC_EXCLUDES = (
     "*.pyc",
 )
 _COLAB_ALLOWED_KEY_PREFIXES = ("ssh-ed25519", "ecdsa-sha2-")
+_SINGLE_VALUE_SSH_OPTIONS = frozenset(
+    {
+        "serveraliveinterval",
+        "serveralivecountmax",
+        "tcpkeepalive",
+        "connecttimeout",
+        "batchmode",
+        "controlmaster",
+        "controlpersist",
+        "controlpath",
+        "identitiesonly",
+        "stricthostkeychecking",
+        "userknownhostsfile",
+        "loglevel",
+        "proxycommand",
+    }
+)
+
+
+def _merge_ssh_options_dedup(
+    base_opts: list[str] | tuple[str, ...],
+    extra_opts: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Merge SSH CLI option lists while deduplicating single-valued ``-o Key=Value`` flags.
+
+    Preserves the first occurrence of each single-valued option key (case-insensitive),
+    matching OpenSSH's own first-match-wins semantics.
+    """
+    merged: list[str] = []
+    seen_keys: set[str] = set()
+    sources: list[list[str] | tuple[str, ...]] = [base_opts]
+    if extra_opts:
+        sources.append(extra_opts)
+    for src in sources:
+        tokens = [str(x) for x in src]
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "-o" and i + 1 < len(tokens):
+                opt = tokens[i + 1]
+                key = (
+                    opt.split("=", 1)[0].strip().lower()
+                    if "=" in opt
+                    else (opt.split(None, 1)[0].strip().lower() if opt.strip() else "")
+                )
+                if key in _SINGLE_VALUE_SSH_OPTIONS:
+                    if key in seen_keys:
+                        i += 2
+                        continue
+                    seen_keys.add(key)
+                merged.extend([tok, opt])
+                i += 2
+                continue
+            if tok.startswith("-o") and len(tok) > 2:
+                opt = tok[2:]
+                key = (
+                    opt.split("=", 1)[0].strip().lower()
+                    if "=" in opt
+                    else (opt.split(None, 1)[0].strip().lower() if opt.strip() else "")
+                )
+                if key in _SINGLE_VALUE_SSH_OPTIONS:
+                    if key in seen_keys:
+                        i += 1
+                        continue
+                    seen_keys.add(key)
+                merged.append(tok)
+                i += 1
+                continue
+            merged.append(tok)
+            i += 1
+    return merged
 
 
 def build_colab_ssh_target(session: str) -> str:
@@ -145,9 +216,13 @@ def build_colab_ssh_proxy_command(
     pub_key: str,
     *,
     force: bool = True,
+    config_path: str | Path | None = None,
 ) -> str:
     """Return shell-quoted OpenSSH ProxyCommand invoking ``colab ssh --proxy-mode``."""
-    parts = [str(colab_bin), "ssh", "--proxy-mode"]
+    parts = [str(colab_bin)]
+    if config_path is not None and str(config_path).strip():
+        parts.extend(["--config", str(config_path)])
+    parts.extend(["ssh", "--proxy-mode"])
     if force:
         parts.append("--force")
     parts.extend(["-s", str(session), "-i", str(pub_key)])
@@ -163,6 +238,10 @@ def build_colab_ssh_options(
     pub_key: str,
     *,
     force: bool = True,
+    config_path: str | Path | None = None,
+    server_alive_interval_sec: int = _DEFAULT_SERVER_ALIVE_INTERVAL_SEC,
+    server_alive_count_max: int = _DEFAULT_SERVER_ALIVE_COUNT_MAX,
+    connect_timeout_sec: int = 15,
 ) -> list[str]:
     """Return OpenSSH flags for multiplexing a Colab runtime via ``--proxy-mode``."""
     proxy_cmd = build_colab_ssh_proxy_command(
@@ -170,6 +249,7 @@ def build_colab_ssh_options(
         session,
         pub_key,
         force=force,
+        config_path=config_path,
     )
     return [
         "-i", str(priv_key),
@@ -177,8 +257,57 @@ def build_colab_ssh_options(
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",
         "-o", "LogLevel=ERROR",
+        "-o", f"ServerAliveInterval={int(server_alive_interval_sec)}",
+        "-o", f"ServerAliveCountMax={int(server_alive_count_max)}",
+        "-o", "TCPKeepAlive=yes",
+        "-o", f"ConnectTimeout={int(connect_timeout_sec)}",
         "-o", f"ProxyCommand={proxy_cmd}",
     ]
+
+
+def build_colab_ssh_command(
+    colab_bin: str,
+    session: str,
+    priv_key: str,
+    pub_key: str,
+    *,
+    remote_command: str | None = None,
+    force: bool = True,
+    config_path: str | Path | None = None,
+    server_alive_interval_sec: int = 15,
+    server_alive_count_max: int = 2,
+    connect_timeout_sec: int = 10,
+    ssh_bin: str | None = None,
+    extra_ssh_options: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Build a standalone hardened OpenSSH argv for ``colab ssh --proxy-mode`` probes."""
+    exe = ssh_bin or resolve_ssh_bin()
+    target = build_colab_ssh_target(session)
+    base_opts = [
+        "-o", "BatchMode=yes",
+        "-o", "ControlMaster=no",
+        "-o", f"ServerAliveInterval={int(server_alive_interval_sec)}",
+        "-o", f"ServerAliveCountMax={int(server_alive_count_max)}",
+        "-o", "TCPKeepAlive=yes",
+        "-o", f"ConnectTimeout={int(connect_timeout_sec)}",
+    ]
+    colab_opts = build_colab_ssh_options(
+        colab_bin,
+        session,
+        priv_key,
+        pub_key,
+        force=force,
+        config_path=config_path,
+        server_alive_interval_sec=server_alive_interval_sec,
+        server_alive_count_max=server_alive_count_max,
+        connect_timeout_sec=connect_timeout_sec,
+    )
+    # Place caller extra_ssh_options first so explicit overrides win under OpenSSH first-match-wins.
+    merged = _merge_ssh_options_dedup([*(extra_ssh_options or ()), *base_opts], colab_opts)
+    argv = [exe, *merged, target]
+    if remote_command:
+        argv.append(remote_command)
+    return argv
 
 
 def _extract_raw_colab_accelerator(session_state: dict[str, Any] | None) -> str:
@@ -354,12 +483,11 @@ def build_ssh_options(
         "-o", f"ControlPath={ctrl_path}",
         "-o", f"ServerAliveInterval={int(server_alive_interval_sec)}",
         "-o", f"ServerAliveCountMax={int(server_alive_count_max)}",
+        "-o", "TCPKeepAlive=yes",
         "-o", "BatchMode=yes",
         "-o", f"ConnectTimeout={int(connect_timeout_sec)}",
     ]
-    if extra_ssh_options:
-        opts.extend(str(x) for x in extra_ssh_options)
-    return opts
+    return _merge_ssh_options_dedup(opts, extra_ssh_options)
 
 
 def build_ssh_base_argv(

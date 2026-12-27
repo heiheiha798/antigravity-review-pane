@@ -361,6 +361,8 @@ class TestColabTransientAuthErrors(unittest.TestCase):
             ka = colab_info.ColabKeepaliveManager(config_dir=cfg)
             with mock.patch("pathlib.Path.home", return_value=root), mock.patch.object(
                 colab_info, "resolve_colab_bin", return_value=str(fake_colab)
+            ), mock.patch.object(
+                colab_info, "resolve_colab_ssh_identity", return_value=None
             ), mock.patch.object(colab_info.COLAB_AUTH_MANAGER, "mark_auth_error") as mock_mark:
                 ka.tick_once()
                 mock_mark.assert_not_called()
