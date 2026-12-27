@@ -1110,7 +1110,7 @@ function renderAttentionTab(): string {
         const prLabel = String(pr.label || '').trim();
         const subMeta = [
           `${formatGib(g.memory_used_mib)} / ${formatGib(g.memory_total_mib)} GB`,
-          g.external_app_count > 0 ? `${g.external_app_count} 个本用户进程` : '',
+          g.external_app_count > 0 ? `${g.external_app_count} 个进程` : '',
         ]
           .filter(Boolean)
           .join(' · ');
@@ -1122,7 +1122,7 @@ function renderAttentionTab(): string {
             <div class="card-meta">
               <span class="pill pill-info">等待回占中</span>
               ${renderNumaBadge(g)}
-              <span>等待本用户进程释放显存后自动回占...</span>
+              <span>等待任务进程释放显存后自动回占...</span>
             </div>
             ${prLabel ? `<div class="gpu-lease-label" title="${esc(prLabel)}">${esc(prLabel)}</div>` : ''}
             ${subMeta ? `<div class="card-meta"><span>${esc(subMeta)}</span></div>` : ''}
@@ -2509,6 +2509,7 @@ function renderLocalGpuSection(snap: any): string {
     leased_count: 0,
     pending_rehold_count: 0,
     idle_count: 0,
+    holdable_low_vram_count: 0,
     hidden_busy_count: 0,
     visible_gpus: [],
   };
@@ -2516,6 +2517,12 @@ function renderLocalGpuSection(snap: any): string {
   const leasedCount = Number(localGpu.leased_count || 0);
   const pendingReholdCount = Number(localGpu.pending_rehold_count || 0);
   const idleCount = Number(localGpu.idle_count || 0);
+  const holdableLowVramCount = Number(localGpu.holdable_low_vram_count || 0);
+  const holdMaxExistingMib = Number(localGpu.hold_max_existing_mib || 1024);
+  const holdMaxThresholdLabel =
+    holdMaxExistingMib > 0 && holdMaxExistingMib % 1024 === 0
+      ? `${holdMaxExistingMib / 1024}GiB`
+      : `${holdMaxExistingMib} MiB`;
   const totalGpus = Number(localGpu.total_gpus || 0);
   const hiddenBusyCount = Number(localGpu.hidden_busy_count || 0);
   const visibleGpus: any[] = localGpu.visible_gpus || [];
@@ -2562,10 +2569,14 @@ function renderLocalGpuSection(snap: any): string {
 
   const leasedPart = leasedCount > 0 ? ` · 借用中 ${leasedCount} 张` : '';
   const pendingPart = pendingReholdCount > 0 ? ` · 等待回占 ${pendingReholdCount} 张` : '';
+  const lowVramPart =
+    holdableLowVramCount > 0
+      ? ` · 可占用(<${esc(holdMaxThresholdLabel)}系统占用) ${holdableLowVramCount} 张`
+      : '';
   const hiddenPart = hiddenBusyCount > 0 ? `，已隐藏 ${hiddenBusyCount} 张他人占用` : '';
   const summaryHtml = `
     <div class="gpu-summary-line">
-      已占用 ${heldCount} 张${leasedPart}${pendingPart} · 当前空闲 ${idleCount} 张（共 ${totalGpus} 张本地卡${hiddenPart}）
+      已占用 ${heldCount} 张${leasedPart}${pendingPart} · 当前空闲 ${idleCount} 张${lowVramPart}（共 ${totalGpus} 张本地卡${hiddenPart}）
     </div>
     ${localCpuBadgesHtml ? `<div class="gpu-waiters-line">${localCpuBadgesHtml}</div>` : ''}
   `;
@@ -2672,7 +2683,7 @@ function renderLocalGpuSection(snap: any): string {
         const prLabel = String(pr.label || '').trim();
         const util = Number(g.utilization_gpu || 0);
         const vramText = `${formatGib(g.memory_used_mib)} / ${formatGib(g.memory_total_mib)} GB · ${util}% 算力`;
-        const appsText = g.external_app_count > 0 ? `${g.external_app_count} 个本用户进程` : '';
+        const appsText = g.external_app_count > 0 ? `${g.external_app_count} 个进程` : '';
         const subMeta = [appsText, vramText].filter(Boolean).join(' · ');
         return `
           <div class="card card-info">
@@ -2682,7 +2693,7 @@ function renderLocalGpuSection(snap: any): string {
                 <div class="card-meta">
                   <span class="pill pill-info">等待回占中</span>
                   ${renderNumaBadge(g)}
-                  <span>等待本用户进程释放显存后自动回占...</span>
+                  <span>等待任务进程释放显存后自动回占...</span>
                 </div>
                 ${prLabel ? `<div class="gpu-lease-label" title="${esc(prLabel)}">${esc(prLabel)}</div>` : ''}
                 ${subMeta ? `<div class="card-meta"><span>${esc(subMeta)}</span></div>` : ''}
@@ -2695,6 +2706,37 @@ function renderLocalGpuSection(snap: any): string {
                   title="取消自动回占并终止本用户在该卡上的进程"
                   ${isReleasing ? 'disabled' : ''}
                 >${isReleasing ? '释放中...' : '释放'}</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      if (g.is_holdable_low_vram || g.status === 'holdable_low_vram') {
+        const usedMib = Number(g.memory_used_mib || 0);
+        const util = Number(g.utilization_gpu || 0);
+        const btnTooltip = `占位 GPU ${idx}（当前仅 ${usedMib} MiB / ${util}% 算力系统占用，按剩余空闲显存安全占位）`;
+        return `
+          <div class="card">
+            <div class="card-top">
+              <div class="card-title-wrap">
+                <div class="card-title">GPU ${idx} · ${esc(g.name)}</div>
+                <div class="card-meta">
+                  <span class="pill pill-info">可占用 (&lt;${esc(holdMaxThresholdLabel)}系统占用)</span>
+                  ${renderNumaBadge(g)}
+                  <span>已用 ${usedMib} MiB · ${formatGib(g.memory_free_mib)} / ${formatGib(g.memory_total_mib)} GB 空闲</span>
+                  <span>${util}% 算力</span>
+                  ${renderFleetJobBadges(fleetGpuJobsForIdx(idx))}
+                </div>
+              </div>
+              <div class="card-actions">
+                <button
+                  class="btn btn-sm btn-primary-soft"
+                  data-action="local-gpu-hold"
+                  data-gpu-index="${idx}"
+                  title="${esc(btnTooltip)}"
+                  ${isHolding ? 'disabled' : ''}
+                >${isHolding ? '占用中...' : '占用'}</button>
               </div>
             </div>
           </div>
