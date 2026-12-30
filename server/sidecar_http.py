@@ -754,10 +754,12 @@ def create_sidecar_server(
                         return
                     auto_reaped = bool(data.get("auto_reaped", False))
                     kill_processes = bool(data.get("kill_processes", False))
+                    kill_escaped_gpu_apps = bool(data.get("kill_escaped_gpu_apps", False))
                     result = local_gpu.release_lease(
                         lease_id=lease_id,
                         auto_reaped=auto_reaped,
                         kill_processes=kill_processes,
+                        kill_escaped_gpu_apps=kill_escaped_gpu_apps,
                         on_change=ENGINE.trigger_refresh,
                     )
                     self._send_json(200, result)

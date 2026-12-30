@@ -3,6 +3,20 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.23] - 2026-12-30
+
+### New Features
+- **Escaped Same-UID GPU Process Sweep on Lease Release (`server/local_gpu.py`, `server/sidecar_http.py`, `tests/test_local_gpu_isolation.py`)**:
+  - Prevented GPU hold drops caused by subprocesses that escape the child process group (e.g. `compute-sanitizer` / `TreeLauncherSubreaper` + deadlocked CUDA child) lingering on a released GPU until `pending_rehold` times out after 120s.
+  - Added `kill_escaped_gpu_apps=True` to `--run` `/api/gpu/local/release_lease` calls (and enabled the same escaped-app sweep on watchdog `auto_reaped=True` releases), targeting ONLY same-UID non-baseline compute apps lingering on the released GPU while strictly protecting `owner_pid`, `baseline_system_apps`, managed holders/sentinels, sidecar ancestors, and foreign-UID users.
+
+### Major Infrastructure Changes
+- **Last-Resort Pending Re-Hold Rescue (`server/local_gpu.py`)**:
+  - Added a single non-blocking last-resort same-UID escaped-app sweep outside `self._lock` right before `pending_rehold` abandons a GPU at timeout, extending the deadline by 5s to complete re-hold while preserving immediate fail-closed behavior whenever a foreign-UID process is detected.
+
+### Verification
+- Verified full `pytest tests/ -q` suite (including 3 new regression tests reproducing escaped same-UID apps on `--run` release, watchdog `auto_reaped`, and `pending_rehold` last-resort sweep + foreign-UID fail-closed) and `scripts/create_release.py --tag v0.1.23 --check-versions --render-only`.
+
 ## [0.1.22] - 2026-12-30
 
 ### New Features

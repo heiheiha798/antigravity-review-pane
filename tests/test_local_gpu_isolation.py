@@ -1554,6 +1554,166 @@ class TestLocalGPUSub1GiBHold(unittest.TestCase):
                 finally:
                     mgr.stop_watchdog()
 
+    def test_release_lease_sweeps_escaped_same_uid_gpu_apps_without_killing_owner(self) -> None:
+        """Escaped same-UID child (e.g. compute-sanitizer TreeLauncherSubreaper) is swept on release,
+        leaving owner_pid and baseline_system_apps untouched and immediately re-holding the GPU."""
+        gpu_idle = "0, GPU-0000, NVIDIA A800-SXM4-80GB, 0, 81920, 81920, 0, 0000:23:00.0"
+        gpu_busy = "0, GPU-0000, NVIDIA A800-SXM4-80GB, 5726, 76194, 81920, 0, 0000:23:00.0"
+        owner_pid = 41000
+        escaped_pid = 42000
+        baseline_pid = 43000
+        escaped_alive = {"v": True}
+        signaled: list[tuple[int, int]] = []
+
+        def fake_query():
+            apps = [{"gpu_uuid": "GPU-0000", "pid": baseline_pid, "process_name": "Xorg", "used_memory_mib": 120}]
+            if escaped_alive["v"]:
+                apps.append({"gpu_uuid": "GPU-0000", "pid": escaped_pid, "process_name": "python3", "used_memory_mib": 5606})
+                gpus = [{"index": 0, "uuid": "GPU-0000", "name": "NVIDIA A800-SXM4-80GB", "memory_used_mib": 5726, "memory_free_mib": 76194, "memory_total_mib": 81920, "utilization_gpu": 0, "pci_bus_id": "0000:23:00.0", "numa_node": 0}]
+            else:
+                gpus = [{"index": 0, "uuid": "GPU-0000", "name": "NVIDIA A800-SXM4-80GB", "memory_used_mib": 120, "memory_free_mib": 81800, "memory_total_mib": 81920, "utilization_gpu": 0, "pci_bus_id": "0000:23:00.0", "numa_node": 0}]
+            return True, gpus, apps, ""
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = self._make_mgr(td, gpu_idle)
+            try:
+                our_uid = mgr._get_our_uid()
+                mgr._query_nvidia_smi = fake_query  # type: ignore[method-assign]
+                mgr._get_pid_uid = lambda p: our_uid  # type: ignore[method-assign]
+                mgr._get_pid_starttime = lambda p: 12345  # type: ignore[method-assign]
+                mgr._is_owner_pid_alive = lambda p: (p == escaped_pid and escaped_alive["v"]) or p in (owner_pid, baseline_pid)  # type: ignore[method-assign]
+
+                def fake_signal(pid: int, sig: int) -> bool:
+                    signaled.append((pid, sig))
+                    if pid == escaped_pid:
+                        escaped_alive["v"] = False
+                    return True
+
+                mgr._signal_pid = fake_signal  # type: ignore[method-assign]
+
+                # Inject active lease as if GPU 0 was held with baseline_pid then leased to owner_pid
+                mgr._leases["lease-esc"] = {
+                    "lease_id": "lease-esc",
+                    "gpu_index": 0,
+                    "uuid": "GPU-0000",
+                    "pci_bus_id": "0000:23:00.0",
+                    "numa_node": 0,
+                    "owner_pid": owner_pid,
+                    "label": "sanitizer-test",
+                    "was_held": True,
+                    "claim_idle": False,
+                    "rehold_on_release": True,
+                    "hold_mib": 49152,
+                    "baseline_system_apps": [{"pid": baseline_pid, "starttime": 12345, "process_name": "Xorg"}],
+                }
+
+                res = mgr.release_lease("lease-esc", kill_escaped_gpu_apps=True)
+                self.assertTrue(res["ok"], res)
+                self.assertTrue(res["reheld"], res)
+                self.assertIn(escaped_pid, res["killed_pids"])
+                signaled_pids = {p for p, _ in signaled}
+                self.assertIn(escaped_pid, signaled_pids)
+                self.assertNotIn(owner_pid, signaled_pids)
+                self.assertNotIn(baseline_pid, signaled_pids)
+            finally:
+                mgr.stop_watchdog()
+
+    def test_release_lease_auto_reaped_sweeps_escaped_same_uid_gpu_apps(self) -> None:
+        """When watchdog auto-reaps a dead owner_pid, escaped same-UID GPU apps must be swept so rehold succeeds."""
+        gpu_idle = "0, GPU-0000, NVIDIA A800-SXM4-80GB, 0, 81920, 81920, 0, 0000:23:00.0"
+        escaped_pid = 42100
+        escaped_alive = {"v": True}
+
+        def fake_query():
+            if escaped_alive["v"]:
+                return (
+                    True,
+                    [{"index": 0, "uuid": "GPU-0000", "name": "NVIDIA A800-SXM4-80GB", "memory_used_mib": 4096, "memory_free_mib": 77824, "memory_total_mib": 81920, "utilization_gpu": 0, "pci_bus_id": "0000:23:00.0", "numa_node": 0}],
+                    [{"gpu_uuid": "GPU-0000", "pid": escaped_pid, "process_name": "python3", "used_memory_mib": 4096}],
+                    "",
+                )
+            return (
+                True,
+                [{"index": 0, "uuid": "GPU-0000", "name": "NVIDIA A800-SXM4-80GB", "memory_used_mib": 0, "memory_free_mib": 81920, "memory_total_mib": 81920, "utilization_gpu": 0, "pci_bus_id": "0000:23:00.0", "numa_node": 0}],
+                [],
+                "",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = self._make_mgr(td, gpu_idle)
+            try:
+                our_uid = mgr._get_our_uid()
+                mgr._query_nvidia_smi = fake_query  # type: ignore[method-assign]
+                mgr._get_pid_uid = lambda p: our_uid  # type: ignore[method-assign]
+                mgr._is_owner_pid_alive = lambda p: p == escaped_pid and escaped_alive["v"]  # type: ignore[method-assign]
+
+                def fake_signal(pid: int, sig: int) -> bool:
+                    if pid == escaped_pid:
+                        escaped_alive["v"] = False
+                    return True
+
+                mgr._signal_pid = fake_signal  # type: ignore[method-assign]
+                mgr._leases["lease-reap"] = {
+                    "lease_id": "lease-reap",
+                    "gpu_index": 0,
+                    "uuid": "GPU-0000",
+                    "pci_bus_id": "0000:23:00.0",
+                    "numa_node": 0,
+                    "owner_pid": 41999,
+                    "label": "dead-owner",
+                    "was_held": True,
+                    "claim_idle": False,
+                    "rehold_on_release": True,
+                    "hold_mib": 49152,
+                    "baseline_system_apps": [],
+                }
+                res = mgr.release_lease("lease-reap", auto_reaped=True)
+                self.assertTrue(res["ok"], res)
+                self.assertTrue(res["reheld"], res)
+                self.assertIn(escaped_pid, res["killed_pids"])
+            finally:
+                mgr.stop_watchdog()
+
+    def test_pending_rehold_last_resort_sweep_rescues_same_uid_never_other_user(self) -> None:
+        """Pending rehold requests one last-resort sweep for stuck same-UID apps before giving up,
+        while still failing closed immediately on foreign-UID apps."""
+        gpu_idle = "0, GPU-0000, NVIDIA A800-SXM4-80GB, 0, 81920, 81920, 0, 0000:23:00.0"
+        with tempfile.TemporaryDirectory() as td:
+            mgr = self._make_mgr(td, gpu_idle)
+            try:
+                our_uid = mgr._get_our_uid()
+                mgr._get_pid_uid = lambda p: our_uid if p == 55001 else (our_uid + 1)  # type: ignore[method-assign]
+                mgr._pending_reholds["0"] = {
+                    "gpu_index": 0,
+                    "uuid": "GPU-0000",
+                    "hold_mib": 49152,
+                    "deadline_monotonic": 0.0,
+                    "baseline_system_apps": [],
+                }
+                raw_gpus = [{"index": 0, "uuid": "GPU-0000", "memory_used_mib": 4096, "memory_free_mib": 77824, "memory_total_mib": 81920, "utilization_gpu": 0}]
+                raw_apps = [{"gpu_uuid": "GPU-0000", "pid": 55001, "process_name": "python3", "used_memory_mib": 4096}]
+                sweeps: list[tuple[int, str, set[int]]] = []
+                with mgr._lock:
+                    changed = mgr._process_pending_rehold_locked("0", True, raw_gpus, raw_apps, "", sweep_out=sweeps)
+                self.assertFalse(changed)
+                self.assertEqual(len(sweeps), 1)
+                self.assertEqual(sweeps[0][0], 0)
+                self.assertIn("0", mgr._pending_reholds)
+                self.assertTrue(mgr._pending_reholds["0"].get("last_resort_swept"))
+
+                # Foreign-UID app must STILL fail closed immediately with zero sweep requests
+                mgr._pending_reholds["0"]["deadline_monotonic"] = 0.0
+                mgr._pending_reholds["0"].pop("last_resort_swept", None)
+                foreign_apps = [{"gpu_uuid": "GPU-0000", "pid": 66001, "process_name": "vllm", "used_memory_mib": 4096}]
+                sweeps2: list[tuple[int, str, set[int]]] = []
+                with mgr._lock:
+                    changed2 = mgr._process_pending_rehold_locked("0", True, raw_gpus, foreign_apps, "", sweep_out=sweeps2)
+                self.assertTrue(changed2)
+                self.assertEqual(sweeps2, [])
+                self.assertNotIn("0", mgr._pending_reholds)
+            finally:
+                mgr.stop_watchdog()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2325,6 +2325,8 @@ class LocalGPUManager:
         raw_gpus: list[dict[str, Any]],
         raw_apps: list[dict[str, Any]],
         err: str,
+        *,
+        sweep_out: list[tuple[int, str, set[int]]] | None = None,
     ) -> bool:
         entry = self._pending_reholds.get(gpu_key)
         if entry is None:
@@ -2417,8 +2419,31 @@ class LocalGPUManager:
                 self._notify_availability_locked()
             return True
 
-        # 3. Deadline exceeded -> abandon cleanly
+        # 3. Deadline exceeded -> one last-resort sweep for stuck same-UID compute apps before abandoning
         if now_mono >= deadline_mono:
+            if (
+                len(uid_check_apps) > 0
+                and sweep_out is not None
+                and not entry.get("last_resort_swept")
+                and _gpu_apps_all_same_uid(uid_check_apps, our_uid, pid_uid_fn=self._get_pid_uid)
+            ):
+                entry["last_resort_swept"] = True
+                entry["deadline_monotonic"] = now_mono + 5.0
+                sweep_exclude = self._get_managed_holder_pids_locked() | {
+                    int(a["pid"])
+                    for a in baseline_apps
+                    if isinstance(a.get("pid"), int) and int(a["pid"]) > 1
+                }
+                owner_p = entry.get("owner_pid")
+                if isinstance(owner_p, int) and owner_p > 1:
+                    sweep_exclude.add(owner_p)
+                sweep_out.append((idx, uuid_key, sweep_exclude))
+                sys.stderr.write(
+                    f"[local-gpu] pending_rehold deadline reached for GPU {idx} with "
+                    f"{len(uid_check_apps)} same-UID app(s); triggering last-resort sweep\n"
+                )
+                return False
+
             self._pending_reholds.pop(gpu_key, None)
             self._terminate_standby_holder_locked(idx)
             self._save_registry()
@@ -2808,16 +2833,35 @@ class LocalGPUManager:
             if pending_keys and not self._watchdog_stop.is_set():
                 ok, raw_gpus, raw_apps, err = self._get_raw_smi(force=True)
                 any_changed = False
+                pending_sweeps: list[tuple[int, str, set[int]]] = []
                 for gpu_key in pending_keys:
                     if self._watchdog_stop.is_set():
                         return
                     try:
                         with self._lock:
-                            if self._process_pending_rehold_locked(gpu_key, ok, raw_gpus, raw_apps, err):
+                            if self._process_pending_rehold_locked(
+                                gpu_key, ok, raw_gpus, raw_apps, err, sweep_out=pending_sweeps
+                            ):
                                 any_changed = True
                     except Exception as exc:
                         sys.stderr.write(
                             f"[local-gpu] pending_rehold poll error for GPU {gpu_key}: {exc}\n"
+                        )
+                for s_idx, s_uuid, s_exclude in pending_sweeps:
+                    if self._watchdog_stop.is_set():
+                        return
+                    try:
+                        killed = self._kill_owned_gpu_processes(
+                            gpu_index=s_idx,
+                            gpu_uuid=s_uuid,
+                            owner_pids=[],
+                            exclude_pids=s_exclude,
+                        )
+                        if killed:
+                            self.invalidate_cache()
+                    except Exception as exc:
+                        sys.stderr.write(
+                            f"[local-gpu] pending_rehold last-resort sweep error for GPU {s_idx}: {exc}\n"
                         )
                 if any_changed and self._on_state_change:
                     try:
@@ -5282,6 +5326,7 @@ class LocalGPUManager:
         *,
         auto_reaped: bool = False,
         kill_processes: bool = False,
+        kill_escaped_gpu_apps: bool = False,
         on_change: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         lid = (lease_id or "").strip()
@@ -5332,6 +5377,10 @@ class LocalGPUManager:
             exclude_pids = self._get_managed_holder_pids_locked()
             if sentinel_pid is not None:
                 exclude_pids.add(sentinel_pid)
+            for b_app in baseline_system_apps:
+                b_pid = b_app.get("pid")
+                if isinstance(b_pid, int) and b_pid > 1:
+                    exclude_pids.add(b_pid)
 
         killed_pids: list[int] = []
         reheld = False
@@ -5344,6 +5393,19 @@ class LocalGPUManager:
                     gpu_uuid=gpu_uuid,
                     owner_pids=[owner_pid] if owner_pid is not None else [],
                     exclude_pids=exclude_pids,
+                )
+            elif kill_escaped_gpu_apps or auto_reaped:
+                # Sweep same-UID compute apps still lingering on this exclusive leased GPU
+                # (e.g. compute-sanitizer / TreeLauncherSubreaper children that escaped child PGID)
+                # without signaling owner_pid itself or any managed holder/baseline daemon.
+                esc_exclude = set(exclude_pids)
+                if owner_pid is not None and not auto_reaped:
+                    esc_exclude.add(owner_pid)
+                killed_pids = self._kill_owned_gpu_processes(
+                    gpu_index=idx,
+                    gpu_uuid=gpu_uuid,
+                    owner_pids=[],
+                    exclude_pids=esc_exclude,
                 )
 
             # Zero-gap fast path: if the leased job finished while our handoff sentinel is still
@@ -6621,7 +6683,7 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
                 release_status, release_body = _sidecar_post_json(
                     base_url,
                     "/api/gpu/local/release_lease",
-                    {"lease_id": lease_id},
+                    {"lease_id": lease_id, "kill_escaped_gpu_apps": True},
                     token=token,
                     timeout=20.0,
                 )
@@ -6660,7 +6722,7 @@ def _run_with_lease(args: argparse.Namespace, cmd: list[str]) -> int:
                             r_status, r_body = _sidecar_post_json(
                                 fresh_url,
                                 "/api/gpu/local/release_lease",
-                                {"lease_id": lease_id},
+                                {"lease_id": lease_id, "kill_escaped_gpu_apps": True},
                                 token=fresh_token,
                                 timeout=15.0,
                             )
