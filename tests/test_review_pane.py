@@ -2959,6 +2959,256 @@ class TestSubagentObservability(unittest.TestCase):
                 self.assertNotIn(c_idle, by_id)
                 self.assertNotIn(c_killed, by_id)
 
+    def test_run_workflow_subagents_and_grandchildren_via_raw_summary_protobuf(self) -> None:
+        from server import conversations
+
+        def _varint(v: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = v & 0x7F
+                v >>= 7
+                if v:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    break
+            return bytes(out)
+
+        def _pb_bytes(fnum: int, payload: bytes) -> bytes:
+            return _varint((fnum << 3) | 2) + _varint(len(payload)) + payload
+
+        def _pb_str(fnum: int, s: str) -> bytes:
+            return _pb_bytes(fnum, s.encode("utf-8"))
+
+        def _pb_int(fnum: int, v: int) -> bytes:
+            return _varint((fnum << 3) | 0) + _varint(v)
+
+        def _make_raw_summary(
+            *,
+            root_id: str,
+            parent_id: str = "",
+            wf_parent_id: str = "",
+            wf_step: int | None = None,
+            wf_tool: str = "",
+            wf_role: str = "",
+            sub_type: str = "",
+            sub_role: str = "",
+            sub_model: str = "",
+        ) -> bytes:
+            meta = b""
+            if parent_id:
+                meta += _pb_str(5, parent_id)
+            if root_id:
+                meta += _pb_str(6, root_id)
+            if sub_type or sub_role or sub_model:
+                sub = b""
+                if sub_type:
+                    sub += _pb_str(1, sub_type)
+                if sub_role:
+                    sub += _pb_str(2, sub_role)
+                if sub_model:
+                    sub += _pb_str(12, sub_model)
+                meta += _pb_bytes(8, sub)
+            if wf_parent_id or wf_role or wf_tool:
+                wf_inner = b""
+                if wf_parent_id:
+                    wf_inner += _pb_str(1, wf_parent_id)
+                if wf_step is not None:
+                    wf_inner += _pb_int(2, wf_step)
+                if wf_tool:
+                    wf_inner += _pb_bytes(3, _pb_str(1, "call_123") + _pb_str(2, wf_tool))
+                if wf_role:
+                    wf_inner += _pb_str(4, wf_role)
+                meta += _pb_bytes(12, _pb_int(3, 1) + _pb_bytes(1, wf_inner))
+            return _pb_bytes(17, meta)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            brain_dir = root / "brain"
+            db_path = root / "conversation_summaries.db"
+            parent_id = "parent-wf-root"
+            other_parent_id = "other-wf-root"
+            wf_run = "wf-child-1-running"
+            wf_bg = "wf-child-2-bg-task"
+            wf_grand = "wf-grandchild-3"
+            wf_other = "wf-child-other-parent"
+
+            for cid in (parent_id, other_parent_id, wf_run, wf_bg, wf_grand, wf_other):
+                tpath = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+                tpath.parent.mkdir(parents=True, exist_ok=True)
+                tpath.write_text("", encoding="utf-8")
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT,
+                    title TEXT,
+                    preview TEXT,
+                    step_count INTEGER,
+                    last_modified_time TEXT,
+                    status TEXT,
+                    project_id TEXT,
+                    agent_name TEXT,
+                    parent_conversation_id TEXT,
+                    killed INTEGER,
+                    nesting_depth INTEGER,
+                    not_fully_idle INTEGER,
+                    raw_summary BLOB
+                )
+                """
+            )
+            rows = [
+                (
+                    parent_id,
+                    "Repo Codebase Review",
+                    "Review repo",
+                    48,
+                    "2026-12-30 05:55:00+00:00",
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "proj",
+                    "",
+                    "",
+                    0,
+                    0,
+                    1,
+                    _make_raw_summary(root_id=parent_id),
+                ),
+                (
+                    wf_run,
+                    "",
+                    "Audit CUDA & C++ runtime",
+                    126,
+                    "2026-12-30 05:56:52+00:00",
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    "proj",
+                    "self",
+                    "",
+                    0,
+                    0,
+                    1,
+                    _make_raw_summary(
+                        root_id=parent_id,
+                        wf_parent_id=parent_id,
+                        wf_step=32,
+                        wf_tool="run_workflow",
+                        wf_role="CUDA & C++ Runtime (csrc/)",
+                    ),
+                ),
+                (
+                    wf_bg,
+                    "",
+                    "Audit Engine Core",
+                    90,
+                    "2026-12-30 05:56:40+00:00",
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "proj",
+                    "self",
+                    "",
+                    0,
+                    0,
+                    0,
+                    _make_raw_summary(
+                        root_id=parent_id,
+                        wf_parent_id=parent_id,
+                        wf_step=32,
+                        wf_tool="run_workflow",
+                        wf_role="Engine Core (engine/)",
+                    ),
+                ),
+                (
+                    wf_grand,
+                    "",
+                    "Review diff",
+                    22,
+                    "2026-12-30 05:56:55+00:00",
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    "proj",
+                    "research",
+                    wf_run,
+                    0,
+                    1,
+                    1,
+                    _make_raw_summary(
+                        root_id=parent_id,
+                        parent_id=wf_run,
+                        sub_type="research",
+                        sub_role="Adversarial PR Reviewer",
+                        sub_model="Gemini Helium (High)",
+                    ),
+                ),
+                (
+                    wf_other,
+                    "",
+                    "Unrelated workflow",
+                    15,
+                    "2026-12-30 05:56:59+00:00",
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    "proj",
+                    "self",
+                    "",
+                    0,
+                    0,
+                    1,
+                    _make_raw_summary(
+                        root_id=other_parent_id,
+                        wf_parent_id=other_parent_id,
+                        wf_step=10,
+                        wf_tool="run_workflow",
+                        wf_role="Other Session Worker",
+                    ),
+                ),
+            ]
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+            conn.close()
+
+            live_proc_by_cid = {
+                wf_bg: [{"task_id": "task-12", "pid": 7777, "summary": "pytest engine"}],
+            }
+
+            with (
+                mock.patch.object(conversations, "BRAIN_DIR", brain_dir),
+                mock.patch.object(conversations, "SUMMARIES_DB_PATH", db_path),
+                mock.patch.object(conversations, "SUMMARIES_WAL_PATH", root / "none.wal"),
+                mock.patch.object(conversations, "ANNOTATIONS_DIR", root / "ann"),
+            ):
+                conversations._SESSIONS_CACHE = None
+                conversations._CHILDREN_CACHE.clear()
+                conversations._PARENT_INVOCATIONS_CACHE.clear()
+                conversations._SUBAGENT_TAIL_CACHE.clear()
+
+                # Top-level session list must NOT include depth=0 run_workflow children
+                top_sessions = conversations.list_sessions(limit=20)
+                self.assertEqual([s["id"] for s in top_sessions], [parent_id])
+
+                # Running child subagents must include workflow children + grandchild, not other session's
+                subs = conversations.list_running_child_subagents(
+                    parent_id,
+                    limit=20,
+                    live_proc_by_cid=live_proc_by_cid,
+                )
+                by_id = {s["id"]: s for s in subs}
+                self.assertEqual(set(by_id.keys()), {wf_run, wf_bg, wf_grand})
+                self.assertNotIn(wf_other, by_id)
+
+                self.assertEqual(by_id[wf_run]["role"], "CUDA & C++ Runtime (csrc/)")
+                self.assertEqual(by_id[wf_run]["type_name"], "run_workflow")
+                self.assertEqual(by_id[wf_run]["step_index"], 32)
+                self.assertEqual(by_id[wf_run]["subagent_state"], "running")
+                self.assertEqual(by_id[wf_run]["prompt_preview"], "Audit CUDA & C++ runtime")
+
+                self.assertEqual(by_id[wf_bg]["role"], "Engine Core (engine/)")
+                self.assertEqual(by_id[wf_bg]["subagent_state"], "waiting_task")
+                self.assertEqual(by_id[wf_bg]["background_tasks"][0]["summary"], "pytest engine")
+
+                self.assertEqual(by_id[wf_grand]["role"], "Adversarial PR Reviewer")
+                self.assertEqual(by_id[wf_grand]["type_name"], "research")
+                self.assertEqual(by_id[wf_grand]["model"], "Gemini Helium (High)")
+
 
 class _MockLocalGPUManager(LocalGPUManager):
     """Test double that simulates nvidia-smi and holder child processes without touching real GPUs."""

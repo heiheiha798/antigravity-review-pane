@@ -3,6 +3,21 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.22] - 2026-12-30
+
+### New Features
+- **Live `run_workflow` Subagent & Grandchild Visibility (`server/conversations.py`, `tests/test_review_pane.py`)**:
+  - Added a bounds-safe protobuf decoder for `conversation_summaries.raw_summary` (`field 17`: `root_id`, `parent_id`, `subagent_config`, and `run_workflow` origin metadata `17.12.1.{parent_id, step, tool_name, role}`) so child agents spawned via Antigravity's `run_workflow` tool — whose SQL `parent_conversation_id` is empty and `nesting_depth` is `0` — now appear live under **运行中子 Agent** with their exact workflow role, tool label (`run_workflow`), step index, and prompt preview.
+  - Also surfaces active grandchildren (`root_id == parent_id`) and paused workflow subagents holding live `/proc` background `run_command` tasks (`waiting_task`).
+
+### Major Infrastructure Changes
+- **Top-Level Session Picker Isolation (`server/conversations.py`)**:
+  - Filtered `depth=0` `run_workflow` child agents (`agent_name != ''` or non-root `raw_summary` linkage) out of `list_sessions()` so large workflow swarms no longer pollute or starve the top-level session dropdown.
+  - Preserved backward compatibility with minimal test SQLite schemas lacking `raw_summary` or `not_fully_idle` columns via `PRAGMA table_info` inspection.
+
+### Verification
+- Verified full CPU-only test suite (`pytest tests/ -q`, including new protobuf `run_workflow` / grandchild / top-level isolation test) and `scripts/create_release.py --tag v0.1.22 --check-versions --render-only`.
+
 ## [0.1.21] - 2026-12-27
 
 ### New Features

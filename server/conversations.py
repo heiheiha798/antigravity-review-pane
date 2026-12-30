@@ -114,6 +114,176 @@ def _normalize_timestamp(ts: str) -> str:
     return s
 
 
+def _iter_pb_fields(buf: bytes) -> list[tuple[int, int, Any]]:
+    """Minimal, bounds-safe protobuf wire decoder returning `(field_number, wire_type, value)`."""
+    if not isinstance(buf, (bytes, bytearray, memoryview)):
+        return []
+    data = bytes(buf)
+    i = 0
+    n = len(data)
+    out: list[tuple[int, int, Any]] = []
+    while i < n:
+        tag = 0
+        shift = 0
+        while i < n and shift < 64:
+            b = data[i]
+            i += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        else:
+            break
+        fnum = tag >> 3
+        wtype = tag & 7
+        if fnum <= 0:
+            break
+        if wtype == 0:
+            val = 0
+            shift = 0
+            while i < n and shift < 64:
+                b = data[i]
+                i += 1
+                val |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            else:
+                break
+            out.append((fnum, 0, val))
+        elif wtype == 1:
+            if i + 8 > n:
+                break
+            out.append((fnum, 1, data[i : i + 8]))
+            i += 8
+        elif wtype == 2:
+            ln = 0
+            shift = 0
+            while i < n and shift < 64:
+                b = data[i]
+                i += 1
+                ln |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            else:
+                break
+            if ln < 0 or i + ln > n:
+                break
+            out.append((fnum, 2, data[i : i + ln]))
+            i += ln
+        elif wtype == 5:
+            if i + 4 > n:
+                break
+            out.append((fnum, 5, data[i : i + 4]))
+            i += 4
+        else:
+            break
+    return out
+
+
+def _pb_str(raw: Any) -> str:
+    if not isinstance(raw, (bytes, bytearray)):
+        return ""
+    return raw.decode("utf-8", errors="ignore").strip()
+
+
+def _parse_raw_summary_meta(raw_summary: Any) -> dict[str, Any]:
+    """Extract parent/root/workflow/subagent metadata from `conversation_summaries.raw_summary`.
+
+    Antigravity's `run_workflow` spawns child agents with empty `parent_conversation_id`
+    and `nesting_depth = 0` SQL columns, storing the true linkage & role inside the
+    protobuf `raw_summary` blob (`field 17`: `6=root_id`, `12.1.{1=parent_id, 2=step,
+    3.2=tool_name, 4=role}`). Standard `invoke_subagent` children also carry `17.5`,
+    `17.6`, and `17.8.{1=type, 2=role, 12=model}`.
+    """
+    meta: dict[str, Any] = {}
+    if not isinstance(raw_summary, (bytes, bytearray, memoryview)) or not raw_summary:
+        return meta
+    for fnum, wtype, val in _iter_pb_fields(bytes(raw_summary)):
+        if fnum != 17 or wtype != 2:
+            continue
+        for sf, sw, sv in _iter_pb_fields(val):
+            if sf == 5 and sw == 2:
+                s = _pb_str(sv)
+                if s:
+                    meta["parent_id"] = s
+            elif sf == 6 and sw == 2:
+                s = _pb_str(sv)
+                if s:
+                    meta["root_id"] = s
+            elif sf == 8 and sw == 2:
+                for cf, cw, cv in _iter_pb_fields(sv):
+                    if cf == 1 and cw == 2:
+                        s = _pb_str(cv)
+                        if s:
+                            meta["sub_type"] = s
+                    elif cf == 2 and cw == 2:
+                        s = _pb_str(cv)
+                        if s:
+                            meta["sub_role"] = s
+                    elif cf == 12 and cw == 2:
+                        s = _pb_str(cv)
+                        if s:
+                            meta["sub_model"] = s
+            elif sf == 12 and sw == 2:
+                for wf, ww, wv in _iter_pb_fields(sv):
+                    if wf != 1 or ww != 2:
+                        continue
+                    for af, aw, av in _iter_pb_fields(wv):
+                        if af == 1 and aw == 2:
+                            s = _pb_str(av)
+                            if s:
+                                meta["wf_parent_id"] = s
+                        elif af == 2 and aw == 0 and isinstance(av, int):
+                            meta["wf_step"] = av
+                        elif af == 3 and aw == 2:
+                            for tf, tw, tv in _iter_pb_fields(av):
+                                if tf == 2 and tw == 2:
+                                    s = _pb_str(tv)
+                                    if s:
+                                        meta["wf_tool"] = s
+                        elif af == 4 and aw == 2:
+                            s = _pb_str(av)
+                            if s:
+                                meta["wf_role"] = s
+    return meta
+
+
+def _is_child_of_parent(row: dict[str, Any], pb_meta: dict[str, Any], parent_id: str) -> bool:
+    cid = str(row.get("conversation_id") or "")
+    if not cid or cid == parent_id:
+        return False
+    if str(row.get("parent_conversation_id") or "") == parent_id:
+        return True
+    if pb_meta.get("wf_parent_id") == parent_id:
+        return True
+    if pb_meta.get("parent_id") == parent_id:
+        return True
+    if pb_meta.get("root_id") == parent_id:
+        return True
+    return False
+
+
+def _is_non_root_conversation(row: dict[str, Any], pb_meta: dict[str, Any]) -> bool:
+    cid = str(row.get("conversation_id") or "")
+    if str(row.get("parent_conversation_id") or "").strip():
+        return True
+    if pb_meta.get("wf_parent_id") or pb_meta.get("parent_id"):
+        return True
+    root_id = str(pb_meta.get("root_id") or "").strip()
+    if root_id and cid and root_id != cid:
+        return True
+    return False
+
+
+def _table_columns(conn: sqlite3.Connection) -> set[str]:
+    try:
+        return {str(r[1]) for r in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
+    except Exception:
+        return set()
+
+
 def _query_summaries_db(
     *,
     parent_id: str | None = None,
@@ -134,11 +304,13 @@ def _query_summaries_db(
         return []
 
     try:
+        cols = _table_columns(conn)
+        raw_col = ", raw_summary" if "raw_summary" in cols else ""
         if conv_id is not None:
             rows = conn.execute(
-                """
+                f"""
                 SELECT conversation_id, title, preview, step_count, last_modified_time,
-                       status, project_id, agent_name, parent_conversation_id, killed
+                       status, project_id, agent_name, parent_conversation_id, killed{raw_col}
                 FROM conversation_summaries
                 WHERE conversation_id = ?
                 """,
@@ -146,9 +318,9 @@ def _query_summaries_db(
             ).fetchall()
         elif parent_id is not None:
             rows = conn.execute(
-                """
+                f"""
                 SELECT conversation_id, title, preview, step_count, last_modified_time,
-                       status, project_id, agent_name, parent_conversation_id, killed
+                       status, project_id, agent_name, parent_conversation_id, killed{raw_col}
                 FROM conversation_summaries
                 WHERE parent_conversation_id = ?
                 ORDER BY last_modified_time DESC
@@ -158,12 +330,13 @@ def _query_summaries_db(
             ).fetchall()
         else:
             rows = conn.execute(
-                """
+                f"""
                 SELECT conversation_id, title, preview, step_count, last_modified_time,
-                       status, project_id, agent_name, parent_conversation_id, killed
+                       status, project_id, agent_name, parent_conversation_id, killed{raw_col}
                 FROM conversation_summaries
                 WHERE (parent_conversation_id = '' OR parent_conversation_id IS NULL)
                   AND nesting_depth = 0
+                  AND COALESCE(agent_name, '') = ''
                 ORDER BY last_modified_time DESC
                 LIMIT ?
                 """,
@@ -203,6 +376,9 @@ def list_sessions(limit: int = 25) -> list[dict[str, Any]]:
     for row in db_rows:
         cid = row.get("conversation_id") or ""
         if not cid:
+            continue
+        pb_meta = _parse_raw_summary_meta(row.get("raw_summary"))
+        if _is_non_root_conversation(row, pb_meta):
             continue
         _, archived = _read_annotation(cid)
         if archived:
@@ -440,70 +616,100 @@ def _query_active_child_rows(
     limit: int,
     extra_cids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    try:
-        rows = conn.execute(
-            """
-            SELECT conversation_id, title, preview, step_count, last_modified_time,
-                   status, project_id, agent_name, parent_conversation_id, killed,
-                   COALESCE(not_fully_idle, 0) AS not_fully_idle
-            FROM conversation_summaries
-            WHERE parent_conversation_id = ?
-              AND COALESCE(killed, 0) = 0
-              AND (
-                UPPER(status) LIKE '%RUNNING%'
-                OR UPPER(status) LIKE '%IN_PROGRESS%'
-                OR UPPER(status) LIKE '%CANCELLING%'
-                OR COALESCE(not_fully_idle, 0) != 0
-              )
-            ORDER BY last_modified_time DESC
-            LIMIT ?
-            """,
-            (parent_id, limit),
-        ).fetchall()
-        has_nfi = True
-    except sqlite3.OperationalError:
-        rows = conn.execute(
-            """
-            SELECT conversation_id, title, preview, step_count, last_modified_time,
-                   status, project_id, agent_name, parent_conversation_id, killed
-            FROM conversation_summaries
-            WHERE parent_conversation_id = ?
-              AND COALESCE(killed, 0) = 0
-              AND (
-                UPPER(status) LIKE '%RUNNING%'
-                OR UPPER(status) LIKE '%IN_PROGRESS%'
-                OR UPPER(status) LIKE '%CANCELLING%'
-              )
-            ORDER BY last_modified_time DESC
-            LIMIT ?
-            """,
-            (parent_id, limit),
-        ).fetchall()
-        has_nfi = False
+    cols = _table_columns(conn)
+    has_nfi = "not_fully_idle" in cols
+    has_raw_summary = "raw_summary" in cols
+    nfi_col = ", COALESCE(not_fully_idle, 0) AS not_fully_idle" if has_nfi else ""
+    raw_col = ", raw_summary" if has_raw_summary else ""
+    active_predicate = (
+        "UPPER(status) LIKE '%RUNNING%' OR UPPER(status) LIKE '%IN_PROGRESS%' "
+        "OR UPPER(status) LIKE '%CANCELLING%'"
+    )
+    if has_nfi:
+        active_predicate += " OR COALESCE(not_fully_idle, 0) != 0"
 
-    out = [dict(r) for r in rows]
-    seen = {str(r.get("conversation_id") or "") for r in out}
+    if has_raw_summary:
+        # Active rows across the whole DB are tiny (typically 1-20 rows) and include
+        # `run_workflow` children whose SQL `parent_conversation_id` is empty and whose
+        # true parent/root linkage lives in `raw_summary` field 17.
+        rows = conn.execute(
+            f"""
+            SELECT conversation_id, title, preview, step_count, last_modified_time,
+                   status, project_id, agent_name, parent_conversation_id, killed{nfi_col}{raw_col}
+            FROM conversation_summaries
+            WHERE COALESCE(killed, 0) = 0
+              AND ({active_predicate})
+            ORDER BY last_modified_time DESC
+            """
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"""
+            SELECT conversation_id, title, preview, step_count, last_modified_time,
+                   status, project_id, agent_name, parent_conversation_id, killed{nfi_col}
+            FROM conversation_summaries
+            WHERE parent_conversation_id = ?
+              AND COALESCE(killed, 0) = 0
+              AND ({active_predicate})
+            ORDER BY last_modified_time DESC
+            LIMIT ?
+            """,
+            (parent_id, limit),
+        ).fetchall()
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for r in rows:
+        d = dict(r)
+        raw_blob = d.pop("raw_summary", None)
+        pb_meta = _parse_raw_summary_meta(raw_blob) if has_raw_summary else {}
+        if has_raw_summary and not _is_child_of_parent(d, pb_meta, parent_id):
+            continue
+        cid = str(d.get("conversation_id") or "")
+        if not cid or cid in seen:
+            continue
+        d["_pb_meta"] = pb_meta
+        seen.add(cid)
+        out.append(d)
+        if len(out) >= limit:
+            break
 
     missing = [c for c in (extra_cids or []) if c and c not in seen]
     if missing:
         placeholders = ",".join("?" for _ in missing)
-        nfi_col = ", COALESCE(not_fully_idle, 0) AS not_fully_idle" if has_nfi else ""
         try:
-            extra_rows = conn.execute(
-                f"""
-                SELECT conversation_id, title, preview, step_count, last_modified_time,
-                       status, project_id, agent_name, parent_conversation_id, killed{nfi_col}
-                FROM conversation_summaries
-                WHERE parent_conversation_id = ?
-                  AND COALESCE(killed, 0) = 0
-                  AND conversation_id IN ({placeholders})
-                """,
-                (parent_id, *missing),
-            ).fetchall()
+            if has_raw_summary:
+                extra_rows = conn.execute(
+                    f"""
+                    SELECT conversation_id, title, preview, step_count, last_modified_time,
+                           status, project_id, agent_name, parent_conversation_id, killed{nfi_col}{raw_col}
+                    FROM conversation_summaries
+                    WHERE COALESCE(killed, 0) = 0
+                      AND conversation_id IN ({placeholders})
+                    """,
+                    (*missing,),
+                ).fetchall()
+            else:
+                extra_rows = conn.execute(
+                    f"""
+                    SELECT conversation_id, title, preview, step_count, last_modified_time,
+                           status, project_id, agent_name, parent_conversation_id, killed{nfi_col}
+                    FROM conversation_summaries
+                    WHERE parent_conversation_id = ?
+                      AND COALESCE(killed, 0) = 0
+                      AND conversation_id IN ({placeholders})
+                    """,
+                    (parent_id, *missing),
+                ).fetchall()
             for r in extra_rows:
                 d = dict(r)
+                raw_blob = d.pop("raw_summary", None)
+                pb_meta = _parse_raw_summary_meta(raw_blob) if has_raw_summary else {}
+                if has_raw_summary and not _is_child_of_parent(d, pb_meta, parent_id):
+                    continue
                 cid = str(d.get("conversation_id") or "")
                 if cid and cid not in seen:
+                    d["_pb_meta"] = pb_meta
                     seen.add(cid)
                     out.append(d)
         except Exception:
@@ -566,17 +772,30 @@ def list_running_child_subagents(
         tpath = get_transcript_path(cid)
         summary = _read_subagent_tail(tpath)
         inv = invocations.get(cid) or {}
+        pb_meta = row.get("_pb_meta") if isinstance(row.get("_pb_meta"), dict) else {}
         ann_title, _ = _read_annotation(cid)
         role = (
             inv.get("role")
+            or pb_meta.get("wf_role")
+            or pb_meta.get("sub_role")
             or ann_title
             or (row.get("title") or "").strip()
             or summary.get("inferred_role")
             or (row.get("agent_name") or "").strip()
             or f"子 Agent {cid[:8]}"
         )
-        type_name = inv.get("type_name") or (row.get("agent_name") or "").strip()
-        prompt_preview = inv.get("prompt_preview") or ""
+        type_name = (
+            inv.get("type_name")
+            or pb_meta.get("wf_tool")
+            or pb_meta.get("sub_type")
+            or (row.get("agent_name") or "").strip()
+        )
+        prompt_preview = (
+            inv.get("prompt_preview")
+            or _clean_prompt_preview(str(row.get("preview") or ""))
+        )
+        model_name = summary.get("model", "") or str(pb_meta.get("sub_model") or "")
+        step_idx = int(pb_meta["wf_step"]) if isinstance(pb_meta.get("wf_step"), int) else -1
         update_time = (
             _normalize_timestamp(row.get("last_modified_time") or "")
             or _normalize_timestamp(summary.get("last_time") or "")
@@ -601,7 +820,7 @@ def list_running_child_subagents(
                 "source": "agy",
                 "role": role,
                 "type_name": type_name,
-                "model": summary.get("model", ""),
+                "model": model_name,
                 "reasoning_effort": "",
                 "prompt": prompt_preview,
                 "prompt_preview": prompt_preview,
@@ -614,7 +833,7 @@ def list_running_child_subagents(
                 "update_time": update_time,
                 "started_at": _normalize_timestamp(summary.get("started_at") or ""),
                 "elapsed_ms": 0,
-                "step_index": -1,
+                "step_index": step_idx,
                 "steps_count": steps_count,
                 "tool_calls_count": int(summary.get("tool_calls_count") or 0),
                 "active_tool": active_tool,
