@@ -16,6 +16,8 @@ from typing import Any, Callable
 
 from server.colab_auth import (
     COLAB_AUTH_MANAGER,
+    _PERMANENT_AUTH_ERROR_RE,
+    _TRANSIENT_NETWORK_RE,
     build_colab_subprocess_env,
     classify_colab_error,
     get_colab_log_size,
@@ -108,17 +110,11 @@ def _is_transient_colab_exec_error(text: str) -> bool:
     raw = _ANSI_RE.sub("", text or "")
     if not raw.strip():
         return False
-    low = raw.lower()
-    if (
-        "not found" in low
-        or "404" in low
-        or "no active sessions" in low
-        or "already terminated" in low
-        or "invalid_grant" in low
-        or "invalid_client" in low
-        or "unauthorized_client" in low
-        or "401 unauthorized" in low
-    ):
+    if _PERMANENT_AUTH_ERROR_RE.search(raw):
+        return False
+    if _TRANSIENT_NETWORK_RE.search(raw):
+        return True
+    if _is_colab_missing_or_unassign_404(raw):
         return False
     return bool(_TRANSIENT_COLAB_EXEC_RE.search(raw))
 
@@ -635,7 +631,10 @@ def _format_colab_cli_error(raw_output: str, returncode: int) -> str:
 
 
 def _is_colab_missing_or_unassign_404(raw_output: str) -> bool:
-    low = _ANSI_RE.sub("", raw_output or "").lower()
+    raw = _ANSI_RE.sub("", raw_output or "")
+    if _TRANSIENT_NETWORK_RE.search(raw):
+        return False
+    low = raw.lower()
     return (
         "not found" in low
         or "404" in low
@@ -1557,18 +1556,21 @@ def probe_colab_sessions_telemetry(
                     COLAB_AUTH_MANAGER.mark_auth_error(classified["summary"])
                     errors[name] = classified["summary"] or f"exit={rc}"
                     break
+                if classified["kind"] == "transient_network" or _is_transient_colab_exec_error(raw_err):
+                    if exec_attempt == 0:
+                        # Transient network/WebSocket drop: brief backoff + 1 retry.
+                        time.sleep(_COLAB_EXEC_TRANSIENT_RETRY_DELAY_SEC)
+                        if _is_session_stopping(name):
+                            skipped.append(name)
+                            break
+                        continue
+                    errors[name] = classified["summary"] or f"exit={rc}"
+                    break
                 if _is_colab_missing_or_unassign_404(raw_err):
                     clear_colab_telemetry(name)
                     base_msg = classified["summary"] or f"exit={rc}"
                     errors[name] = f"运行时已过期或已被释放 (404): {base_msg}"
                     break
-                if exec_attempt == 0 and _is_transient_colab_exec_error(raw_err):
-                    # Transient WebSocket drop (e.g. "Connection was lost"): brief backoff + 1 retry.
-                    time.sleep(_COLAB_EXEC_TRANSIENT_RETRY_DELAY_SEC)
-                    if _is_session_stopping(name):
-                        skipped.append(name)
-                        break
-                    continue
                 errors[name] = classified["summary"] or f"exit={rc}"
                 break
         except Exception as exc:
@@ -2629,7 +2631,12 @@ class ColabKeepaliveManager:
                     )
                     if classified["kind"] == "auth":
                         COLAB_AUTH_MANAGER.mark_auth_error(err_msg)
-                    if _is_colab_missing_or_unassign_404(raw_err):
+                    if classified["kind"] != "auth" and (
+                        classified["kind"] == "transient_network"
+                        or _is_transient_colab_exec_error(raw_err)
+                    ):
+                        _record_keepalive_transient_error(err_msg)
+                    elif classified["kind"] != "auth" and _is_colab_missing_or_unassign_404(raw_err):
                         clear_colab_telemetry(name)
                         exp_msg = f"运行时已过期或已被释放 (404): {err_msg}"
                         with self._lock:
@@ -2647,8 +2654,6 @@ class ColabKeepaliveManager:
                             self._transient_failures.pop(name, None)
                             self._append_log_locked(f"保活检测到实例已过期：{name} — {exp_msg}")
                             changed = True
-                    elif classified["kind"] != "auth" and _is_transient_colab_exec_error(raw_err):
-                        _record_keepalive_transient_error(err_msg)
                     else:
                         with self._lock:
                             self._state["sessions"][name] = {

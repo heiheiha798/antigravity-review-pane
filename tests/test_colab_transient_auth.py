@@ -405,6 +405,311 @@ class TestColabTransientAuthErrors(unittest.TestCase):
                 self.assertNotIn("To authorize colab-cli", res["error"])
                 mock_mark.assert_not_called()
 
+    def test_is_colab_missing_or_unassign_404_rejects_transport_errors(self) -> None:
+        transport_with_404 = (
+            "ProxyError: Cannot connect to proxy (404 Not Found)",
+            "HTTPSConnectionPool(host='colab.research.google.com', port=443): "
+            "Max retries exceeded with url: /api/kernels/abc (Caused by ProxyError('404 not found'))",
+            "SSLError: EOF occurred while reading (resource not found)",
+            "SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING]') 404",
+            "ConnectionError: tunnel returned 404 Not Found",
+            "ConnectionResetError: [Errno 104] Connection reset by peer (404)",
+            "ConnectionAbortedError: Software caused connection abort (not found)",
+            "ConnectionRefusedError: [Errno 111] Connection refused (404)",
+            "NewConnectionError: Failed to establish a new connection (not found)",
+            "RemoteDisconnected: Remote end closed connection without response (404)",
+            "ProtocolError: ('Connection aborted.', 404)",
+            "ChunkedEncodingError: Response ended prematurely (404 not found)",
+            "ReadTimeout: Read timed out (404)",
+            "ConnectTimeout: connect timed out (not found)",
+            "TimeoutError: timed out (404)",
+            "NameResolutionError: Failed to resolve proxy (not found)",
+            "Temporary failure in name resolution (404)",
+            "TransportError: backend proxy returned 404 Not Found",
+        )
+        for msg in transport_with_404:
+            with self.subTest(msg=msg):
+                self.assertFalse(colab_info._is_colab_missing_or_unassign_404(msg))
+
+        genuine_404 = (
+            "HTTP 404 Not Found: /api/kernels",
+            "404 Client Error: Not Found for url: https://colab.research.google.com/tun/m/unassign",
+            "RuntimeError: Session 'colab-l4' not found",
+            "No active sessions found",
+            "Runtime already terminated",
+            "[colab keepalive] 404 Not Found: /api/kernels",
+        )
+        for msg in genuine_404:
+            with self.subTest(msg=msg):
+                self.assertTrue(colab_info._is_colab_missing_or_unassign_404(msg))
+
+    def test_is_transient_colab_exec_error_handles_proxy_404_and_auth(self) -> None:
+        for msg in (
+            "ProxyError: Cannot connect to proxy (404 Not Found)",
+            "HTTPSConnectionPool(host='x', port=443): Max retries exceeded with url: /k/1 "
+            "(Caused by ProxyError('not found'))",
+            "SSLError: unexpected EOF (404)",
+            "ConnectionError: 404 tunnel error",
+            "NameResolutionError: Temporary failure in name resolution (not found)",
+            "TransportError: proxy unavailable (404)",
+            "Connection was lost",
+            "websocket closed unexpectedly",
+        ):
+            with self.subTest(msg=msg):
+                self.assertTrue(colab_info._is_transient_colab_exec_error(msg))
+
+        for msg in (
+            "HTTP 404 Not Found: /api/kernels",
+            "404 Client Error: Not Found for url: https://colab.research.google.com/tun/m/unassign",
+            "No active sessions found",
+            "Runtime already terminated",
+            "[colab keepalive] 404 Not Found: /api/kernels",
+            "invalid_grant: Token has been expired or revoked",
+            "invalid_client: The OAuth client was not found",
+            "unauthorized_client: Unauthorized",
+            "401 Unauthorized",
+            "ProxyError: invalid_grant: Token has been expired or revoked",
+            "SSLError invalid_client: The OAuth client was not found",
+            "SyntaxError: invalid syntax",
+            "",
+        ):
+            with self.subTest(msg=msg):
+                self.assertFalse(colab_info._is_transient_colab_exec_error(msg))
+
+    def _make_keepalive_fixture(self, root: Path, script_body: str) -> tuple[Path, Path]:
+        cfg = root / ".config" / "colab-cli"
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "token.json").write_text(
+            json.dumps({"refresh_token": "1//valid-refresh-token"}),
+            encoding="utf-8",
+        )
+        (cfg / "colab.log").write_text("", encoding="utf-8")
+        (cfg / "sessions.json").write_text(
+            json.dumps(
+                {
+                    "colab-l4": {
+                        "name": "colab-l4",
+                        "endpoint": "m-s-proxy-test",
+                        "status": "active",
+                        "accelerator": "L4",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_colab = root / "colab"
+        fake_colab.write_text("#!/usr/bin/env bash\n" + script_body, encoding="utf-8")
+        os.chmod(fake_colab, 0o755)
+        return cfg, fake_colab
+
+    def test_keepalive_proxy_error_with_404_preserves_telemetry_and_uses_short_backoff(self) -> None:
+        session_name = "colab-l4"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg, fake_colab = self._make_keepalive_fixture(
+                root,
+                "echo \"ProxyError: HTTPSConnectionPool(host='colab.research.google.com', port=443): "
+                "Max retries exceeded with url: /api/kernels/abc (Caused by ProxyError('404 Not Found'))\" >&2\n"
+                "exit 1\n",
+            )
+            colab_info.record_colab_telemetry(
+                session_name,
+                {"gpu_name": "L4", "gpu_memory_used_mib": 1024, "gpu_memory_total_mib": 23034},
+                endpoint="m-s-proxy-test",
+            )
+            ka = colab_info.ColabKeepaliveManager(config_dir=cfg)
+            now_ts = 1_700_000_000.0
+            try:
+                with mock.patch("pathlib.Path.home", return_value=root), mock.patch.object(
+                    colab_info, "resolve_colab_bin", return_value=str(fake_colab)
+                ), mock.patch.object(
+                    colab_info, "resolve_colab_ssh_identity", return_value=None
+                ), mock.patch.object(
+                    colab_info.COLAB_AUTH_MANAGER, "mark_auth_error"
+                ) as mock_mark:
+                    st = ka.tick_once(now=now_ts)
+                    mock_mark.assert_not_called()
+                    sess = st["sessions"][session_name]
+                    self.assertEqual(sess["last_status"], "error", st)
+                    self.assertNotIn("已过期", sess["last_error"])
+                    self.assertTrue(any("保活临时断连" in ln for ln in st["logs"]), st["logs"])
+                    self.assertFalse(any("已过期" in ln for ln in st["logs"]), st["logs"])
+                    retry_delay = ka._retry_after[session_name] - now_ts
+                    self.assertGreater(retry_delay, 0.0)
+                    self.assertLessEqual(retry_delay, 60.0)
+                    tel = colab_info.get_cached_colab_telemetry(session_name)
+                    self.assertIsNotNone(tel)
+            finally:
+                colab_info.clear_colab_telemetry(session_name)
+
+    def test_keepalive_genuine_404_clears_telemetry_and_marks_expired(self) -> None:
+        session_name = "colab-l4"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg, fake_colab = self._make_keepalive_fixture(
+                root,
+                "echo \"HTTP 404 Not Found: /api/kernels/abc\" >&2\nexit 1\n",
+            )
+            colab_info.record_colab_telemetry(
+                session_name,
+                {"gpu_name": "L4", "gpu_memory_used_mib": 1024, "gpu_memory_total_mib": 23034},
+                endpoint="m-s-proxy-test",
+            )
+            ka = colab_info.ColabKeepaliveManager(config_dir=cfg)
+            now_ts = 1_700_000_000.0
+            try:
+                with mock.patch("pathlib.Path.home", return_value=root), mock.patch.object(
+                    colab_info, "resolve_colab_bin", return_value=str(fake_colab)
+                ), mock.patch.object(
+                    colab_info, "resolve_colab_ssh_identity", return_value=None
+                ):
+                    st = ka.tick_once(now=now_ts)
+                    sess = st["sessions"][session_name]
+                    self.assertEqual(sess["last_status"], "expired", st)
+                    self.assertIn("404", sess["last_error"])
+                    self.assertTrue(any("保活检测到实例已过期" in ln for ln in st["logs"]), st["logs"])
+                    self.assertGreaterEqual(ka._retry_after[session_name] - now_ts, 300.0)
+                    self.assertIsNone(colab_info.get_cached_colab_telemetry(session_name))
+            finally:
+                colab_info.clear_colab_telemetry(session_name)
+
+    def test_keepalive_auth_error_containing_404_does_not_fall_through_to_expired(self) -> None:
+        session_name = "colab-l4"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg, fake_colab = self._make_keepalive_fixture(
+                root,
+                "echo \"invalid_client: The OAuth client was not found (404)\" >&2\nexit 1\n",
+            )
+            colab_info.record_colab_telemetry(
+                session_name,
+                {"gpu_name": "L4", "gpu_memory_used_mib": 1024, "gpu_memory_total_mib": 23034},
+                endpoint="m-s-proxy-test",
+            )
+            ka = colab_info.ColabKeepaliveManager(config_dir=cfg)
+            now_ts = 1_700_000_000.0
+            try:
+                with mock.patch("pathlib.Path.home", return_value=root), mock.patch.object(
+                    colab_info, "resolve_colab_bin", return_value=str(fake_colab)
+                ), mock.patch.object(
+                    colab_info, "resolve_colab_ssh_identity", return_value=None
+                ), mock.patch.object(
+                    colab_info.COLAB_AUTH_MANAGER, "mark_auth_error"
+                ) as mock_mark:
+                    st = ka.tick_once(now=now_ts)
+                    mock_mark.assert_called_once()
+                    sess = st["sessions"][session_name]
+                    self.assertEqual(sess["last_status"], "error", st)
+                    self.assertFalse(any("已过期" in ln for ln in st["logs"]), st["logs"])
+                    self.assertLessEqual(ka._retry_after[session_name] - now_ts, 60.0)
+                    self.assertIsNotNone(colab_info.get_cached_colab_telemetry(session_name))
+            finally:
+                colab_info.clear_colab_telemetry(session_name)
+
+    def test_probe_colab_sessions_retries_on_proxy_404_and_succeeds(self) -> None:
+        session_name = "colab-l4"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            counter_file = root / "attempt_count"
+            payload = json.dumps(
+                {
+                    "gpu_name": "L4",
+                    "gpu_memory_used_mib": 512,
+                    "gpu_memory_total_mib": 23034,
+                    "gpu_utilization": 10,
+                }
+            )
+            cfg, fake_colab = self._make_keepalive_fixture(
+                root,
+                f"n=0\n"
+                f"if [ -f '{counter_file}' ]; then n=$(cat '{counter_file}'); fi\n"
+                f"n=$((n + 1))\n"
+                f"echo $n > '{counter_file}'\n"
+                f"if [ \"$n\" -eq 1 ]; then\n"
+                f"  echo \"ProxyError: Max retries exceeded (404 Not Found)\" >&2\n"
+                f"  exit 1\n"
+                f"fi\n"
+                f"echo '__RP_COLAB_TEL__:{payload}'\n"
+                f"exit 0\n",
+            )
+            colab_info.record_colab_telemetry(
+                session_name,
+                {"gpu_name": "L4", "gpu_memory_used_mib": 256, "gpu_memory_total_mib": 23034},
+                endpoint="m-s-proxy-test",
+            )
+            try:
+                with mock.patch("pathlib.Path.home", return_value=root), mock.patch.object(
+                    colab_info, "resolve_colab_bin", return_value=str(fake_colab)
+                ), mock.patch.object(
+                    colab_info, "resolve_colab_ssh_identity", return_value=None
+                ), mock.patch.object(
+                    colab_info, "_COLAB_EXEC_TRANSIENT_RETRY_DELAY_SEC", 0.0
+                ):
+                    res = colab_info.probe_colab_sessions_telemetry(
+                        session_name=session_name,
+                        config_dir=cfg,
+                    )
+                    self.assertTrue(res["ok"], res)
+                    self.assertEqual(res["probed"], [session_name], res)
+                    self.assertEqual(res["errors"], {}, res)
+                    self.assertEqual(counter_file.read_text(encoding="utf-8").strip(), "2")
+                    tel = colab_info.get_cached_colab_telemetry(session_name)
+                    self.assertIsNotNone(tel)
+                    self.assertEqual(tel["gpu_memory_used_mib"], 512)
+            finally:
+                colab_info.clear_colab_telemetry(session_name)
+
+    def test_probe_colab_sessions_does_not_clear_telemetry_when_proxy_404_persists(self) -> None:
+        session_name = "colab-l4"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg, fake_colab = self._make_keepalive_fixture(
+                root,
+                "echo \"ProxyError: Max retries exceeded (404 Not Found)\" >&2\nexit 1\n",
+            )
+            colab_info.record_colab_telemetry(
+                session_name,
+                {"gpu_name": "L4", "gpu_memory_used_mib": 256, "gpu_memory_total_mib": 23034},
+                endpoint="m-s-proxy-test",
+            )
+            try:
+                with mock.patch("pathlib.Path.home", return_value=root), mock.patch.object(
+                    colab_info, "resolve_colab_bin", return_value=str(fake_colab)
+                ), mock.patch.object(
+                    colab_info, "resolve_colab_ssh_identity", return_value=None
+                ), mock.patch.object(
+                    colab_info, "_COLAB_EXEC_TRANSIENT_RETRY_DELAY_SEC", 0.0
+                ):
+                    res = colab_info.probe_colab_sessions_telemetry(
+                        session_name=session_name,
+                        config_dir=cfg,
+                    )
+                    self.assertFalse(res["ok"], res)
+                    self.assertEqual(res["probed"], [], res)
+                    self.assertNotIn("已过期", res["errors"][session_name])
+                    self.assertIsNotNone(colab_info.get_cached_colab_telemetry(session_name))
+            finally:
+                colab_info.clear_colab_telemetry(session_name)
+
+    def test_stop_colab_session_skips_sessions_sync_on_proxy_404(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            calls_file = root / "calls"
+            cfg, fake_colab = self._make_keepalive_fixture(
+                root,
+                f"echo \"$*\" >> '{calls_file}'\n"
+                "echo \"ProxyError: Cannot connect to proxy (404 Not Found)\" >&2\n"
+                "exit 1\n",
+            )
+            with mock.patch("pathlib.Path.home", return_value=root), mock.patch.object(
+                colab_info, "resolve_colab_bin", return_value=str(fake_colab)
+            ):
+                res = colab_info.stop_colab_session("colab-l4", config_dir=cfg)
+                self.assertFalse(res["ok"])
+                calls = calls_file.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(calls), 1, calls)
+                self.assertIn("stop", calls[0])
+
 
 if __name__ == "__main__":
     unittest.main()
