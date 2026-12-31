@@ -3,6 +3,20 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.24] - 2026-12-31
+
+### New Features
+- **Resilient Colab Keepalive & Telemetry Probe Error Classification (`server/colab_info.py`, `tests/test_colab_transient_auth.py`, #50, #51)**:
+  - Prevented `ProxyError` and other transport/TLS/DNS/connection/WebSocket errors whose message or URL contains `404` or `not found` from being misclassified as expired Colab runtimes (`404`), preserving cached GPU telemetry and using exponential transient backoff (`15s -> 30s -> 60s`) instead of clearing telemetry and entering a 300s expired cooldown.
+
+### Major Infrastructure Changes
+- **Unified Transport & Anchored 404 Matching (`server/colab_info.py`)**:
+  - Consolidated transient transport detection (`_matches_transient_colab_transport`) across `_TRANSIENT_NETWORK_RE` and `_TRANSIENT_COLAB_EXEC_RE`, scoped `keepalive` matching to timeout/failure phrases, excluded `_PERMANENT_AUTH_ERROR_RE` from `_is_colab_missing_or_unassign_404`, and anchored 404 detection (`_COLAB_MISSING_OR_404_RE`) to avoid unanchored substring false positives (e.g. `/api/kernels/404abc`, `line 404`).
+  - Enforced strict error precedence (`auth` -> direct transient transport -> genuine 404 -> log-derived `transient_network`) in `probe_colab_sessions_telemetry` and `ColabKeepaliveManager.tick_once`, and classified standalone proxy/transport failures in `stop_colab_session` as `error_kind="transient_network"`.
+
+### Verification
+- Verified full `pytest -q` suite (`238 passed, 134 subtests passed`) and `scripts/create_release.py --tag v0.1.24 --check-versions --render-only`.
+
 ## [0.1.23] - 2026-12-30
 
 ### New Features
