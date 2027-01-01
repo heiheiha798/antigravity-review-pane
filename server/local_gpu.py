@@ -40,7 +40,7 @@ DEFAULT_IDLE_LEASE_WARN_SEC = 30.0
 DEFAULT_IDLE_LEASE_MEM_MIB = 512
 DEFAULT_IDLE_LEASE_POLL_SEC = 2.0
 DEFAULT_DRAIN_TIMEOUT_SEC = 3.0
-DEFAULT_DRAIN_POLL_SEC = 0.1
+DEFAULT_DRAIN_POLL_SEC = 0.03
 DEFAULT_INLINE_REHOLD_WAIT_SEC = 2.0
 DEFAULT_REHOLD_WAIT_TIMEOUT_SEC = 120.0
 DEFAULT_PENDING_REHOLD_POLL_SEC = 0.15
@@ -2259,21 +2259,88 @@ class LocalGPUManager:
         Returns 0 when VRAM capacity is known and free VRAM is too small to safely
         allocate the 64 MiB hold-worker floor without risking OOM of existing daemons.
         """
+        return self._compute_safe_rehold_mib(target_gpu, requested_mib, already_held_mib=0)
+
+    def _compute_safe_rehold_mib(
+        self,
+        target_gpu: dict[str, Any],
+        requested_mib: int,
+        *,
+        already_held_mib: int = 0,
+    ) -> int:
+        """Size a hold/re-hold allocation from free VRAM (plus already-held sentinel VRAM) with 15% margin.
+
+        Returns 0 when VRAM capacity is known and safe headroom is below the 64 MiB floor.
+        """
         total_mib = max(0, _safe_int(target_gpu.get("memory_total_mib"), 0))
         used_mib = max(0, _safe_int(target_gpu.get("memory_used_mib"), 0))
         reported_free_mib = max(0, _safe_int(target_gpu.get("memory_free_mib"), 0))
+        held_mib = max(0, int(already_held_mib))
         has_capacity_info = total_mib > 0 or reported_free_mib > 0
         if total_mib > 0:
-            computed_free = max(0, total_mib - used_mib)
-            free_mib = min(reported_free_mib, computed_free) if reported_free_mib > 0 else computed_free
+            non_held_used = max(0, used_mib - held_mib)
+            computed_avail = max(0, total_mib - non_held_used)
+            if reported_free_mib > 0:
+                avail_mib = min(reported_free_mib + held_mib, computed_avail)
+            else:
+                avail_mib = computed_avail
         else:
-            free_mib = reported_free_mib
+            avail_mib = reported_free_mib + held_mib if reported_free_mib > 0 else 0
         if has_capacity_info:
-            max_safe = int(free_mib * 0.85)
-            if free_mib <= 0 or max_safe < 64:
+            max_safe = int(avail_mib * 0.85)
+            if avail_mib <= 0 or max_safe < 64:
                 return 0
             return max(64, min(requested_mib, max_safe))
         return max(64, requested_mib)
+
+    def _rehold_gpu_locked(
+        self,
+        idx: int,
+        target_gpu: dict[str, Any],
+        uuid_key: str,
+        hold_mib: int,
+        baseline_system_apps: Sequence[dict[str, Any]],
+        *,
+        fallback_pci_bus_id: str = "",
+        fallback_numa_node: Any = None,
+    ) -> tuple[bool, int, str]:
+        """Reclaim an already-held GPU using safe free VRAM without initial-hold idle gates.
+
+        Must be called with ``self._lock`` held. Preserves original baseline_system_apps
+        and never absorbs intruder PIDs into baseline.
+        """
+        alloc_mib = self._compute_safe_hold_mib(target_gpu, hold_mib)
+        if alloc_mib <= 0:
+            return (
+                False,
+                0,
+                f"Insufficient free VRAM on GPU {idx} to re-hold safely "
+                f"(free {target_gpu.get('memory_free_mib', 0)} MiB)",
+            )
+        try:
+            pid, actual_mib = self._spawn_or_promote_holder(idx, alloc_mib)
+        except Exception as exc:
+            return False, 0, str(exc)
+        self._pending_reholds.pop(str(idx), None)
+        self._holders[str(idx)] = {
+            "gpu_index": idx,
+            "pid": pid,
+            "uuid": uuid_key,
+            "pci_bus_id": normalize_pci_bus_id(
+                target_gpu.get("pci_bus_id") or fallback_pci_bus_id or ""
+            ),
+            "numa_node": (
+                _parse_numa_node_value(target_gpu.get("numa_node"))
+                if target_gpu.get("numa_node") is not None
+                else _parse_numa_node_value(fallback_numa_node)
+            ),
+            "mib": actual_mib,
+            "started_at": _utc_now_iso(),
+            "baseline_system_apps": list(baseline_system_apps),
+        }
+        self._save_registry()
+        self.invalidate_cache()
+        return True, actual_mib, ""
 
     def _wait_for_gpu_drain(
         self,
@@ -2308,10 +2375,11 @@ class LocalGPUManager:
             uid_check_apps = self._filter_non_baseline_apps(gpu_apps, baseline_system_apps)
             if _gpu_has_other_user_apps(uid_check_apps, our_uid, pid_uid_fn=self._get_pid_uid):
                 return
-            can_hold_now, _ = self._is_gpu_idle_for_hold(
-                target, gpu_apps, non_ignored_used_mib=non_sentinel_mib
-            )
-            if len(uid_check_apps) == 0 and can_hold_now:
+            # Ignore NVML 1-second rolling utilization decay when all non-baseline apps have exited.
+            if len(uid_check_apps) == 0 and (
+                non_sentinel_mib <= self.idle_mem_threshold_mib
+                or (self.hold_max_existing_mib > 0 and non_sentinel_mib < self.hold_max_existing_mib)
+            ):
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -2373,28 +2441,29 @@ class LocalGPUManager:
         our_uid = self._get_our_uid()
         baseline_apps = _normalize_baseline_system_apps(entry.get("baseline_system_apps"))
         uid_check_apps = self._filter_non_baseline_apps(gpu_apps, baseline_apps)
+        used_mib = max(0, _safe_int(target_gpu.get("memory_used_mib"), 0))
+        alloc_mib = self._compute_safe_hold_mib(target_gpu, hold_mib)
+        all_same_uid = _gpu_apps_all_same_uid(uid_check_apps, our_uid, pid_uid_fn=self._get_pid_uid)
 
-        # 1. Another user's non-baseline process appeared -> fail closed immediately!
-        if _gpu_has_other_user_apps(uid_check_apps, our_uid, pid_uid_fn=self._get_pid_uid):
-            self._pending_reholds.pop(gpu_key, None)
-            self._terminate_standby_holder_locked(idx)
-            self._save_registry()
-            self.invalidate_cache()
-            self._notify_availability_locked()
-            sys.stderr.write(
-                f"[local-gpu] pending_rehold aborted for GPU {idx}: another user's process detected "
-                f"(used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} app(s)); failing closed\n"
-            )
-            return True
+        # Anti-intrusion re-hold: reclaim immediately once either
+        # (a) all non-baseline apps have exited (ignoring NVML 1s trailing utilization_gpu decay)
+        #     and memory has drained or full hold_mib fits safely, OR
+        # (b) a foreign/unknown-UID intruder appeared and safe free VRAM (>= 64 MiB) is available
+        #     so we immediately lock down remaining VRAM instead of surrendering our held GPU.
+        clean_ready = len(uid_check_apps) == 0 and (
+            used_mib <= self.idle_mem_threshold_mib
+            or (self.hold_max_existing_mib > 0 and used_mib < self.hold_max_existing_mib)
+            or alloc_mib >= hold_mib
+        )
+        intruder_reclaim_ready = len(uid_check_apps) > 0 and not all_same_uid and alloc_mib > 0
 
-        # 2. Clean (no non-baseline apps, only verified baseline daemon if any) -> immediately re-hold!
-        can_rehold_now, _ = self._is_gpu_idle_for_hold(target_gpu, gpu_apps)
-        if len(uid_check_apps) == 0 and can_rehold_now:
-            self._pending_reholds.pop(gpu_key, None)
+        if clean_ready or intruder_reclaim_ready:
+            # Exclude this GPU's own pending_rehold entry when checking max_hold_cards cap.
             if (
                 self.max_hold_cards is not None
-                and self._active_managed_count_locked() >= self.max_hold_cards
+                and (self._active_managed_count_locked() - 1) >= self.max_hold_cards
             ):
+                self._pending_reholds.pop(gpu_key, None)
                 self._terminate_standby_holder_locked(idx)
                 self._save_registry()
                 self._notify_availability_locked()
@@ -2402,30 +2471,53 @@ class LocalGPUManager:
                     f"[local-gpu] pending_rehold skipped for GPU {idx}: at max hold limit ({self.max_hold_cards})\n"
                 )
                 return True
-            hold_res = self.hold_gpu(idx, hold_mib=hold_mib)
-            if hold_res.get("ok"):
-                sys.stderr.write(
-                    f"[local-gpu] pending_rehold succeeded for GPU {idx} "
-                    f"(pid={hold_res.get('pid')}, mib={hold_res.get('mib')})\n"
+            if alloc_mib > 0:
+                rehold_ok, actual_mib, rehold_err = self._rehold_gpu_locked(
+                    idx,
+                    target_gpu,
+                    uuid_key,
+                    hold_mib,
+                    baseline_apps,
+                    fallback_pci_bus_id=str(entry.get("pci_bus_id") or ""),
+                    fallback_numa_node=entry.get("numa_node"),
                 )
-            else:
+                if rehold_ok:
+                    if intruder_reclaim_ready:
+                        sys.stderr.write(
+                            f"[local-gpu] pending_rehold reclaimed GPU {idx} with {actual_mib} MiB "
+                            f"despite intruder ({len(uid_check_apps)} non-baseline app(s), "
+                            f"used {used_mib} MiB)\n"
+                        )
+                    else:
+                        sys.stderr.write(
+                            f"[local-gpu] pending_rehold succeeded for GPU {idx} "
+                            f"(pid={self._holders[str(idx)].get('pid')}, mib={actual_mib})\n"
+                        )
+                    self._notify_availability_locked()
+                    return True
+                # Transient allocation race before deadline -> keep waiting to retry!
+                if now_mono < deadline_mono:
+                    sys.stderr.write(
+                        f"[local-gpu] pending_rehold retry for GPU {idx}: {rehold_err}\n"
+                    )
+                    return False
+                self._pending_reholds.pop(gpu_key, None)
                 self._terminate_standby_holder_locked(idx)
                 self._save_registry()
                 self._notify_availability_locked()
                 sys.stderr.write(
-                    f"[local-gpu] pending_rehold failed to hold GPU {idx}: {hold_res.get('error')}\n"
+                    f"[local-gpu] pending_rehold failed to hold GPU {idx}: {rehold_err}\n"
                 )
-            if hold_res.get("ok"):
-                self._notify_availability_locked()
-            return True
+                return True
 
-        # 3. Deadline exceeded -> one last-resort sweep for stuck same-UID compute apps before abandoning
+        # Deadline exceeded -> last-resort same-UID sweep (never signals other users),
+        # or partial elastic reclaim if safe free VRAM is available, before giving up.
         if now_mono >= deadline_mono:
             if (
                 len(uid_check_apps) > 0
                 and sweep_out is not None
                 and not entry.get("last_resort_swept")
-                and _gpu_apps_all_same_uid(uid_check_apps, our_uid, pid_uid_fn=self._get_pid_uid)
+                and all_same_uid
             ):
                 entry["last_resort_swept"] = True
                 entry["deadline_monotonic"] = now_mono + 5.0
@@ -2444,6 +2536,31 @@ class LocalGPUManager:
                 )
                 return False
 
+            if (
+                len(uid_check_apps) == 0
+                and alloc_mib > 0
+                and (
+                    self.max_hold_cards is None
+                    or (self._active_managed_count_locked() - 1) < self.max_hold_cards
+                )
+            ):
+                rehold_ok, actual_mib, _rehold_err = self._rehold_gpu_locked(
+                    idx,
+                    target_gpu,
+                    uuid_key,
+                    hold_mib,
+                    baseline_apps,
+                    fallback_pci_bus_id=str(entry.get("pci_bus_id") or ""),
+                    fallback_numa_node=entry.get("numa_node"),
+                )
+                if rehold_ok:
+                    sys.stderr.write(
+                        f"[local-gpu] pending_rehold elastic fallback held GPU {idx} "
+                        f"with {actual_mib} MiB at deadline (used {used_mib} MiB)\n"
+                    )
+                    self._notify_availability_locked()
+                    return True
+
             self._pending_reholds.pop(gpu_key, None)
             self._terminate_standby_holder_locked(idx)
             self._save_registry()
@@ -2455,7 +2572,7 @@ class LocalGPUManager:
             )
             return True
 
-        # 4. Only same-UID processes / draining memory remain -> keep waiting
+        # Still waiting (same-UID draining, memory draining, or intruder temporarily filling 100% VRAM)
         return False
 
     def _evaluate_idle_leases(
@@ -2593,10 +2710,17 @@ class LocalGPUManager:
             )
             if non_baseline_rearm:
                 continue
-            can_rearm, is_sub1g_rearm = self._is_gpu_idle_for_hold(target_gpu, gpu_apps_for_uuid)
-            if not can_rearm:
+            # Ignore NVML 1-second rolling utilization_gpu decay during 0-app inter-subprocess gaps
+            # so our anti-poach sentinel re-arms within ~50ms instead of leaving a ~1s 0-VRAM window.
+            used_rearm_mib = max(0, _safe_int(target_gpu.get("memory_used_mib"), 0))
+            vram_idle_for_rearm = used_rearm_mib <= self.idle_mem_threshold_mib or (
+                self.hold_max_existing_mib > 0 and used_rearm_mib < self.hold_max_existing_mib
+            )
+            if not vram_idle_for_rearm:
                 continue
-            if not is_sub1g_rearm and _safe_int(target_gpu.get("utilization_gpu"), 0) > 0:
+            sentinel_target = max(64, min(self.handoff_sentinel_mib, max(64, hold_mib)))
+            safe_sentinel_mib = self._compute_safe_hold_mib(target_gpu, sentinel_target)
+            if safe_sentinel_mib <= 0:
                 continue
             with self._lock:
                 lease_ref = self._leases.get(lid)
@@ -2610,10 +2734,9 @@ class LocalGPUManager:
                 if proc is None or proc.poll() is not None:
                     self._ensure_standby_holder_locked(gpu_idx)
                     continue
-                sentinel_target = max(64, min(self.handoff_sentinel_mib, max(64, hold_mib)))
                 ok_h, actual_mib, h_err = self._send_proc_command(
                     proc,
-                    f"HOLD {sentinel_target}",
+                    f"HOLD {safe_sentinel_mib}",
                     timeout_sec=min(self.spawn_timeout_sec, 2.0),
                 )
                 if ok_h and actual_mib > 0 and proc.poll() is None:
@@ -2732,23 +2855,28 @@ class LocalGPUManager:
                             other_apps, baseline_for_sentinel
                         )
                         if non_baseline_other:
-                            has_other_user = _gpu_has_other_user_apps(
-                                non_baseline_other, our_uid, pid_uid_fn=self._get_pid_uid
+                            # Anti-poach sentinel only yields to our own (same-UID or unknown-UID)
+                            # leased workload; NEVER yield our sentinel to a confirmed foreign poacher!
+                            has_our_or_unknown_app = any(
+                                self._get_pid_uid(int(a["pid"])) in (None, our_uid)
+                                for a in non_baseline_other
+                                if isinstance(a.get("pid"), int) and int(a["pid"]) > 0
                             )
-                            with self._lock:
-                                lease_ref = self._leases.get(lid)
-                                if lease_ref and lease_ref.get("handoff_sentinel_pid") == sentinel_pid:
-                                    self._terminate_holder(sentinel_pid)
-                                    lease_ref["handoff_sentinel_pid"] = None
-                                    lease_ref["handoff_sentinel_mib"] = 0
-                                    self._save_registry()
-                                    self.invalidate_cache()
-                                    if want_rehold and not has_other_user:
-                                        self._ensure_standby_holder_locked(gpu_idx)
-                                    sys.stderr.write(
-                                        f"[local-gpu] handoff sentinel PID {sentinel_pid} yielded GPU {gpu_idx} "
-                                        f"to active process(es) {[a['pid'] for a in non_baseline_other]}\n"
-                                    )
+                            if has_our_or_unknown_app:
+                                with self._lock:
+                                    lease_ref = self._leases.get(lid)
+                                    if lease_ref and lease_ref.get("handoff_sentinel_pid") == sentinel_pid:
+                                        self._terminate_holder(sentinel_pid)
+                                        lease_ref["handoff_sentinel_pid"] = None
+                                        lease_ref["handoff_sentinel_mib"] = 0
+                                        self._save_registry()
+                                        self.invalidate_cache()
+                                        if want_rehold:
+                                            self._ensure_standby_holder_locked(gpu_idx)
+                                        sys.stderr.write(
+                                            f"[local-gpu] handoff sentinel PID {sentinel_pid} yielded GPU {gpu_idx} "
+                                            f"to active process(es) {[a['pid'] for a in non_baseline_other]}\n"
+                                        )
 
             for lid, gpu_idx, gpu_uuid, owner_pid in leases_to_check:
                 if self._watchdog_stop.is_set():
@@ -5408,8 +5536,10 @@ class LocalGPUManager:
                     exclude_pids=esc_exclude,
                 )
 
-            # Zero-gap fast path: if the leased job finished while our handoff sentinel is still
-            # alive, either expand it right back to hold_mib (<5ms, 0 MiB gap) or terminate it cleanly.
+            # Zero-gap anti-intrusion fast path: if the leased job finished while our handoff
+            # sentinel is still alive, NEVER kill our own sentinel due to NVML util lag or a
+            # foreign intruder — expand monotonically up to safe free VRAM, or retain the live
+            # sentinel as our active holder so VRAM never drops to 0 MiB.
             if sentinel_pid is not None:
                 with self._lock:
                     if (
@@ -5419,6 +5549,7 @@ class LocalGPUManager:
                         and str(idx) not in self._holders
                         and self._find_lease_by_gpu_locked(idx)[0] is None
                     ):
+                        our_uid_s = self._get_our_uid()
                         ok_q, raw_gpus_q, raw_apps_q, _err_q = self._get_raw_smi(force=True)
                         target_q = next((g for g in raw_gpus_q if g["index"] == idx), None) if ok_q else None
                         uuid_q = (target_q.get("uuid") if target_q else "") or gpu_uuid
@@ -5437,52 +5568,70 @@ class LocalGPUManager:
                             else 0
                         )
                         if sentinel_used_mib <= 0:
-                            sentinel_used_mib = max(0, _safe_int(entry.get("handoff_sentinel_mib"), 0))
-                        non_sentinel_used_mib = (
-                            max(0, int(target_q["memory_used_mib"]) - sentinel_used_mib)
-                            if target_q is not None
-                            else (self.idle_mem_threshold_mib + 1)
-                        )
+                            sentinel_used_mib = max(64, _safe_int(entry.get("handoff_sentinel_mib"), 0))
                         non_baseline_other_q = (
                             self._filter_non_baseline_apps(other_apps_q, baseline_system_apps)
                             if ok_q
                             else []
                         )
-                        can_expand_now, _ = (
-                            self._is_gpu_idle_for_hold(
-                                target_q, other_apps_q, non_ignored_used_mib=non_sentinel_used_mib
-                            )
-                            if (ok_q and target_q is not None and len(non_baseline_other_q) == 0)
-                            else (False, False)
+                        has_same_uid_q = any(
+                            self._get_pid_uid(int(a["pid"])) == our_uid_s
+                            for a in non_baseline_other_q
+                            if isinstance(a.get("pid"), int) and int(a["pid"]) > 0
                         )
-                        if can_expand_now:
-                            ok_exp, actual_exp, exp_err = self._send_holder_command(
-                                sentinel_pid, f"EXPAND {hold_mib}"
+                        has_other_user_q = _gpu_has_other_user_apps(
+                            non_baseline_other_q, our_uid_s, pid_uid_fn=self._get_pid_uid
+                        )
+                        if has_same_uid_q and not has_other_user_q:
+                            # Only our own same-UID apps are still draining: drop sentinel so
+                            # standard drain/pending_rehold can reclaim the full hold_mib cleanly.
+                            self._terminate_holder(sentinel_pid)
+                        else:
+                            target_exp_mib = (
+                                self._compute_safe_rehold_mib(
+                                    target_q, hold_mib, already_held_mib=sentinel_used_mib
+                                )
+                                if (ok_q and target_q is not None)
+                                else sentinel_used_mib
                             )
-                            if ok_exp and actual_exp > 0 and self._is_holder_alive(sentinel_pid):
+                            held_final_mib = sentinel_used_mib
+                            if target_exp_mib > sentinel_used_mib:
+                                ok_exp, actual_exp, exp_err = self._send_holder_command(
+                                    sentinel_pid, f"EXPAND {target_exp_mib}"
+                                )
+                                if ok_exp and actual_exp > 0 and self._is_holder_alive(sentinel_pid):
+                                    held_final_mib = actual_exp
+                                else:
+                                    sys.stderr.write(
+                                        f"[local-gpu] release_lease({lid}): sentinel EXPAND to {target_exp_mib} MiB "
+                                        f"failed for GPU {idx} ({exp_err}); retaining live sentinel if alive\n"
+                                    )
+                            if self._is_holder_alive(sentinel_pid):
                                 self._pending_reholds.pop(str(idx), None)
                                 self._holders[str(idx)] = {
                                     "gpu_index": idx,
                                     "pid": sentinel_pid,
                                     "uuid": uuid_q,
-                                    "pci_bus_id": normalize_pci_bus_id(entry.get("pci_bus_id") or ""),
-                                    "numa_node": _parse_numa_node_value(entry.get("numa_node")),
-                                    "mib": actual_exp,
+                                    "pci_bus_id": normalize_pci_bus_id(
+                                        (target_q.get("pci_bus_id") if target_q else "")
+                                        or entry.get("pci_bus_id")
+                                        or ""
+                                    ),
+                                    "numa_node": (
+                                        _parse_numa_node_value(target_q.get("numa_node"))
+                                        if (target_q and target_q.get("numa_node") is not None)
+                                        else _parse_numa_node_value(entry.get("numa_node"))
+                                    ),
+                                    "mib": held_final_mib,
                                     "started_at": _utc_now_iso(),
-                                    "baseline_system_apps": baseline_system_apps,
+                                    "baseline_system_apps": list(baseline_system_apps),
                                 }
                                 self._terminate_standby_holder_locked(idx)
                                 self._save_registry()
                                 self.invalidate_cache()
                                 reheld = True
                             else:
-                                sys.stderr.write(
-                                    f"[local-gpu] release_lease({lid}): sentinel EXPAND failed for GPU {idx} "
-                                    f"({exp_err}); terminating sentinel for standard re-hold\n"
-                                )
                                 self._terminate_holder(sentinel_pid)
-                        else:
-                            self._terminate_holder(sentinel_pid)
                     else:
                         self._terminate_holder(sentinel_pid)
 
@@ -5510,6 +5659,8 @@ class LocalGPUManager:
                     "deadline_monotonic": now_mono + self.rehold_wait_timeout_sec,
                     "reason": reason_val,
                     "baseline_system_apps": baseline_system_apps,
+                    "pci_bus_id": normalize_pci_bus_id(entry.get("pci_bus_id") or ""),
+                    "numa_node": _parse_numa_node_value(entry.get("numa_node")),
                 }
                 self._save_registry()
                 self.invalidate_cache()
@@ -5576,23 +5727,19 @@ class LocalGPUManager:
                         uid_check_apps = self._filter_non_baseline_apps(
                             gpu_apps, baseline_system_apps
                         )
+                        used_mib = max(0, _safe_int(target_gpu.get("memory_used_mib"), 0))
+                        alloc_mib = self._compute_safe_hold_mib(target_gpu, hold_mib)
+                        all_same_uid = _gpu_apps_all_same_uid(
+                            uid_check_apps, our_uid, pid_uid_fn=self._get_pid_uid
+                        )
 
-                        # Another user's non-baseline process on GPU -> fail closed immediately!
-                        if _gpu_has_other_user_apps(uid_check_apps, our_uid, pid_uid_fn=self._get_pid_uid):
-                            self._terminate_standby_holder_locked(idx)
-                            rehold_error = (
-                                f"GPU {idx} is not idle "
-                                f"(occupied by another user: used {target_gpu['memory_used_mib']} MiB, {len(gpu_apps)} active process(es))"
-                            )
-                            sys.stderr.write(
-                                f"[local-gpu] release_lease({lid}): {rehold_error}; failing closed\n"
-                            )
-                            break
-
-                        # Clean (no non-baseline apps, only verified baseline daemon if any) -> immediately re-hold!
-                        can_rehold_now, _ = self._is_gpu_idle_for_hold(target_gpu, gpu_apps)
-                        if len(uid_check_apps) == 0 and can_rehold_now:
-                            alloc_mib = self._compute_safe_hold_mib(target_gpu, hold_mib)
+                        # 1. Clean exit (no non-baseline apps): re-hold IMMEDIATELY without waiting
+                        #    for NVML's 1-second rolling utilization_gpu counter to decay!
+                        if len(uid_check_apps) == 0 and (
+                            used_mib <= self.idle_mem_threshold_mib
+                            or (self.hold_max_existing_mib > 0 and used_mib < self.hold_max_existing_mib)
+                            or alloc_mib >= hold_mib
+                        ):
                             if alloc_mib <= 0:
                                 self._terminate_standby_holder_locked(idx)
                                 rehold_error = (
@@ -5600,57 +5747,108 @@ class LocalGPUManager:
                                     f"(free {target_gpu.get('memory_free_mib', 0)} MiB)"
                                 )
                                 sys.stderr.write(
-                                    f"[local-gpu] release_lease({lid}): {rehold_error}; failing closed\n"
+                                    f"[local-gpu] release_lease({lid}): {rehold_error}; skipping re-hold\n"
                                 )
                                 break
-                            try:
-                                pid, actual_mib = self._spawn_or_promote_holder(idx, alloc_mib)
-                                self._pending_reholds.pop(str(idx), None)
-                                self._holders[str(idx)] = {
-                                    "gpu_index": idx,
-                                    "pid": pid,
-                                    "uuid": uuid_key,
-                                    "pci_bus_id": normalize_pci_bus_id(
-                                        target_gpu.get("pci_bus_id") or entry.get("pci_bus_id") or ""
-                                    ),
-                                    "numa_node": (
-                                        _parse_numa_node_value(target_gpu.get("numa_node"))
-                                        if target_gpu.get("numa_node") is not None
-                                        else _parse_numa_node_value(entry.get("numa_node"))
-                                    ),
-                                    "mib": actual_mib,
-                                    "started_at": _utc_now_iso(),
-                                    "baseline_system_apps": list(baseline_system_apps),
-                                }
-                                self._save_registry()
-                                self.invalidate_cache()
+                            rehold_ok, _actual_mib, err_msg = self._rehold_gpu_locked(
+                                idx,
+                                target_gpu,
+                                uuid_key,
+                                hold_mib,
+                                baseline_system_apps,
+                                fallback_pci_bus_id=str(entry.get("pci_bus_id") or ""),
+                                fallback_numa_node=entry.get("numa_node"),
+                            )
+                            if rehold_ok:
                                 reheld = True
-                            except Exception as exc:
-                                rehold_error = str(exc)
+                            else:
+                                rehold_error = err_msg
                                 sys.stderr.write(
                                     f"[local-gpu] release_lease({lid}): re-hold GPU {idx} failed: {rehold_error}\n"
                                 )
                             break
 
-                        all_same_uid = _gpu_apps_all_same_uid(
-                            uid_check_apps, our_uid, pid_uid_fn=self._get_pid_uid
-                        )
+                        # 2. Anti-intrusion: foreign / unknown-UID intruder on OUR held GPU ->
+                        #    NEVER surrender! Immediately reclaim available safe free VRAM (>= 64 MiB),
+                        #    or queue pending_rehold(intruder_occupied) if card is temporarily full.
+                        if len(uid_check_apps) > 0 and not all_same_uid:
+                            if alloc_mib > 0:
+                                rehold_ok, actual_mib, err_msg = self._rehold_gpu_locked(
+                                    idx,
+                                    target_gpu,
+                                    uuid_key,
+                                    hold_mib,
+                                    baseline_system_apps,
+                                    fallback_pci_bus_id=str(entry.get("pci_bus_id") or ""),
+                                    fallback_numa_node=entry.get("numa_node"),
+                                )
+                                if rehold_ok:
+                                    reheld = True
+                                    sys.stderr.write(
+                                        f"[local-gpu] release_lease({lid}): intruder detected on held GPU {idx} "
+                                        f"(used {used_mib} MiB, {len(uid_check_apps)} non-baseline app(s)); "
+                                        f"immediately re-held {actual_mib} MiB\n"
+                                    )
+                                    break
+                                rehold_error = err_msg
+                            if (
+                                self._enable_watchdog
+                                and not self._watchdog_stop.is_set()
+                                and self.rehold_wait_timeout_sec > 0
+                            ):
+                                _queue_pending_rehold_locked(
+                                    uuid_key,
+                                    "intruder_occupied",
+                                    f"occupied by intruder with insufficient free VRAM "
+                                    f"(used {used_mib} MiB, free {target_gpu.get('memory_free_mib', 0)} MiB)",
+                                )
+                            else:
+                                self._terminate_standby_holder_locked(idx)
+                                if not rehold_error:
+                                    rehold_error = (
+                                        f"Insufficient free VRAM on GPU {idx} to re-hold safely "
+                                        f"(used {used_mib} MiB, free {target_gpu.get('memory_free_mib', 0)} MiB)"
+                                    )
+                                sys.stderr.write(
+                                    f"[local-gpu] release_lease({lid}): {rehold_error}; skipping re-hold\n"
+                                )
+                            break
+
                         remaining = inline_deadline - time.monotonic()
 
-                        # Hand off immediately on auto_reaped same-UID drains, or once inline wait expires.
+                        # 3. Same-UID apps or residual memory still draining -> wait briefly, then
+                        #    elastic-reclaim (if 0 apps and safe free VRAM > 0) or queue pending_rehold.
                         should_finalize = (
                             (auto_reaped and all_same_uid)
                             or remaining <= 0
                             or self._watchdog_stop.is_set()
                         )
                         if should_finalize:
+                            if len(uid_check_apps) == 0 and alloc_mib > 0:
+                                rehold_ok, actual_mib, err_msg = self._rehold_gpu_locked(
+                                    idx,
+                                    target_gpu,
+                                    uuid_key,
+                                    hold_mib,
+                                    baseline_system_apps,
+                                    fallback_pci_bus_id=str(entry.get("pci_bus_id") or ""),
+                                    fallback_numa_node=entry.get("numa_node"),
+                                )
+                                if rehold_ok:
+                                    reheld = True
+                                    sys.stderr.write(
+                                        f"[local-gpu] release_lease({lid}): GPU {idx} residual VRAM ({used_mib} MiB) "
+                                        f"with 0 apps; immediately elastic re-held {actual_mib} MiB\n"
+                                    )
+                                    break
+                                rehold_error = err_msg
                             if (
                                 all_same_uid
                                 and self._enable_watchdog
                                 and not self._watchdog_stop.is_set()
                                 and self.rehold_wait_timeout_sec > 0
                             ):
-                                reason = "draining_same_uid" if len(gpu_apps) > 0 else "draining_memory"
+                                reason = "draining_same_uid" if len(uid_check_apps) > 0 else "draining_memory"
                                 _queue_pending_rehold_locked(
                                     uuid_key,
                                     reason,
