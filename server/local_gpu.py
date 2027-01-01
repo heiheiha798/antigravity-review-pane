@@ -915,8 +915,12 @@ def _utc_now_iso() -> str:
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
     try:
-        s = str(val or "").strip()
+        s = str(val).strip()
         if not s or s.startswith("["):
             return default
         return int(float(s))
@@ -1852,7 +1856,7 @@ class LocalGPUManager:
             else None
         )
         raw_mib = raw_entry.get("hold_mib", raw_entry.get("mib"))
-        hold_mib = max(64, _safe_int(raw_mib, self.default_hold_mib)) if can_rehold else 0
+        hold_mib = max(64, _safe_int(raw_mib, 0) or self.default_hold_mib) if can_rehold else 0
         acquired_at = str(raw_entry.get("acquired_at") or raw_entry.get("leased_at") or _utc_now_iso())
         raw_workload = str(raw_entry.get("workload_class") or "default").strip() or "default"
         if raw_workload not in VALID_WORKLOAD_CLASSES:
@@ -1934,7 +1938,7 @@ class LocalGPUManager:
                             "uuid": str(v.get("uuid") or ""),
                             "pci_bus_id": normalize_pci_bus_id(v.get("pci_bus_id") or ""),
                             "numa_node": _parse_numa_node_value(v.get("numa_node")),
-                            "mib": max(64, _safe_int(v.get("mib"), self.default_hold_mib)),
+                            "mib": max(64, _safe_int(v.get("mib"), 0) or self.default_hold_mib),
                             "started_at": str(v.get("started_at") or _utc_now_iso()),
                             "baseline_system_apps": _normalize_baseline_system_apps(
                                 v.get("baseline_system_apps")
@@ -1991,7 +1995,7 @@ class LocalGPUManager:
                     loaded_pending[str(idx)] = {
                         "gpu_index": idx,
                         "uuid": str(v.get("uuid") or ""),
-                        "hold_mib": max(64, _safe_int(v.get("hold_mib"), self.default_hold_mib)),
+                        "hold_mib": max(64, _safe_int(v.get("hold_mib"), 0) or self.default_hold_mib),
                         "lease_id": str(v.get("lease_id") or ""),
                         "owner_pid": p_owner,
                         "label": str(v.get("label") or ""),
@@ -2006,6 +2010,8 @@ class LocalGPUManager:
                         "baseline_system_apps": _normalize_baseline_system_apps(
                             v.get("baseline_system_apps")
                         ),
+                        "pci_bus_id": normalize_pci_bus_id(v.get("pci_bus_id") or ""),
+                        "numa_node": _parse_numa_node_value(v.get("numa_node")),
                     }
             else:
                 # Backward-compatible flat registry format: {"0": {...}, ...}
@@ -2034,7 +2040,7 @@ class LocalGPUManager:
                             "uuid": str(v.get("uuid") or ""),
                             "pci_bus_id": normalize_pci_bus_id(v.get("pci_bus_id") or ""),
                             "numa_node": _parse_numa_node_value(v.get("numa_node")),
-                            "mib": max(64, _safe_int(v.get("mib"), self.default_hold_mib)),
+                            "mib": max(64, _safe_int(v.get("mib"), 0) or self.default_hold_mib),
                             "started_at": str(v.get("started_at") or _utc_now_iso()),
                             "baseline_system_apps": _normalize_baseline_system_apps(
                                 v.get("baseline_system_apps")
@@ -2064,7 +2070,7 @@ class LocalGPUManager:
                 pending_to_save[k] = {
                     "gpu_index": int(v["gpu_index"]),
                     "uuid": str(v.get("uuid") or ""),
-                    "hold_mib": max(64, _safe_int(v.get("hold_mib"), self.default_hold_mib)),
+                    "hold_mib": max(64, _safe_int(v.get("hold_mib"), 0) or self.default_hold_mib),
                     "lease_id": str(v.get("lease_id") or ""),
                     "owner_pid": p_owner,
                     "label": str(v.get("label") or ""),
@@ -2075,6 +2081,8 @@ class LocalGPUManager:
                     "baseline_system_apps": _normalize_baseline_system_apps(
                         v.get("baseline_system_apps")
                     ),
+                    "pci_bus_id": normalize_pci_bus_id(v.get("pci_bus_id") or ""),
+                    "numa_node": _parse_numa_node_value(v.get("numa_node")),
                 }
             payload_obj = {
                 "holders": self._holders,
@@ -2402,7 +2410,7 @@ class LocalGPUManager:
 
         idx = int(entry["gpu_index"])
         gpu_uuid = str(entry.get("uuid") or "")
-        hold_mib = max(64, _safe_int(entry.get("hold_mib"), self.default_hold_mib))
+        hold_mib = max(64, _safe_int(entry.get("hold_mib"), 0) or self.default_hold_mib)
         deadline_mono = float(entry.get("deadline_monotonic", 0.0))
 
         # If GPU was manually held or re-leased in the meantime, drop pending entry
@@ -2788,7 +2796,7 @@ class LocalGPUManager:
                             lid,
                             int(lease["gpu_index"]),
                             str(lease.get("uuid") or ""),
-                            _safe_int(lease.get("hold_mib"), self.default_hold_mib),
+                            _safe_int(lease.get("hold_mib"), 0) or self.default_hold_mib,
                         )
                         for lid, lease in self._leases.items()
                         if bool(lease.get("rehold_on_release", False))
@@ -2855,14 +2863,13 @@ class LocalGPUManager:
                             other_apps, baseline_for_sentinel
                         )
                         if non_baseline_other:
-                            # Anti-poach sentinel only yields to our own (same-UID or unknown-UID)
-                            # leased workload; NEVER yield our sentinel to a confirmed foreign poacher!
-                            has_our_or_unknown_app = any(
-                                self._get_pid_uid(int(a["pid"])) in (None, our_uid)
-                                for a in non_baseline_other
-                                if isinstance(a.get("pid"), int) and int(a["pid"]) > 0
+                            # Anti-poach sentinel yields ONLY when every non-baseline app is
+                            # confirmed to belong to our UID (fail-closed against foreign poachers,
+                            # foreign+same-UID coexistence, and unreadable/unknown UIDs).
+                            all_same_uid_yield = _gpu_apps_all_same_uid(
+                                non_baseline_other, our_uid, pid_uid_fn=self._get_pid_uid
                             )
-                            if has_our_or_unknown_app:
+                            if all_same_uid_yield:
                                 with self._lock:
                                     lease_ref = self._leases.get(lid)
                                     if lease_ref and lease_ref.get("handoff_sentinel_pid") == sentinel_pid:
@@ -5358,7 +5365,7 @@ class LocalGPUManager:
             handoff_sentinel_mib = 0
             baseline_system_apps: list[dict[str, Any]] = []
             if was_held and prev_entry is not None:
-                hold_mib = max(64, _safe_int(prev_entry.get("mib"), self.default_hold_mib))
+                hold_mib = max(64, _safe_int(prev_entry.get("mib"), 0) or self.default_hold_mib)
                 started_at = str(prev_entry.get("started_at") or started_at)
                 baseline_system_apps = _normalize_baseline_system_apps(
                     prev_entry.get("baseline_system_apps")
@@ -5478,7 +5485,7 @@ class LocalGPUManager:
             was_held = bool(entry.get("was_held", False))
             claim_idle = bool(entry.get("claim_idle", False))
             rehold = bool(entry.get("rehold_on_release", False)) and (was_held or claim_idle)
-            hold_mib = max(64, _safe_int(entry.get("hold_mib"), self.default_hold_mib))
+            hold_mib = max(64, _safe_int(entry.get("hold_mib"), 0) or self.default_hold_mib)
             label = str(entry.get("label") or "")
             owner_pid_raw = entry.get("owner_pid")
             owner_pid = (
@@ -5537,15 +5544,14 @@ class LocalGPUManager:
                 )
 
             # Zero-gap anti-intrusion fast path: if the leased job finished while our handoff
-            # sentinel is still alive, NEVER kill our own sentinel due to NVML util lag or a
-            # foreign intruder — expand monotonically up to safe free VRAM, or retain the live
-            # sentinel as our active holder so VRAM never drops to 0 MiB.
+            # sentinel is still alive, NEVER kill our own sentinel due to NVML util lag, a
+            # foreign intruder, or post-restart loss of stdin control — expand monotonically
+            # when controllable, or retain the live sentinel as our active holder (0-MiB drop = 0ms).
             if sentinel_pid is not None:
                 with self._lock:
                     if (
                         rehold
                         and self._is_holder_alive(sentinel_pid)
-                        and self._is_holder_controllable(sentinel_pid)
                         and str(idx) not in self._holders
                         and self._find_lease_by_gpu_locked(idx)[0] is None
                     ):
@@ -5574,38 +5580,34 @@ class LocalGPUManager:
                             if ok_q
                             else []
                         )
-                        has_same_uid_q = any(
-                            self._get_pid_uid(int(a["pid"])) == our_uid_s
-                            for a in non_baseline_other_q
-                            if isinstance(a.get("pid"), int) and int(a["pid"]) > 0
-                        )
-                        has_other_user_q = _gpu_has_other_user_apps(
+                        only_same_uid_draining_q = bool(non_baseline_other_q) and _gpu_apps_all_same_uid(
                             non_baseline_other_q, our_uid_s, pid_uid_fn=self._get_pid_uid
                         )
-                        if has_same_uid_q and not has_other_user_q:
-                            # Only our own same-UID apps are still draining: drop sentinel so
+                        if only_same_uid_draining_q:
+                            # Exclusively our own same-UID apps are still draining: drop sentinel so
                             # standard drain/pending_rehold can reclaim the full hold_mib cleanly.
                             self._terminate_holder(sentinel_pid)
                         else:
-                            target_exp_mib = (
-                                self._compute_safe_rehold_mib(
-                                    target_q, hold_mib, already_held_mib=sentinel_used_mib
-                                )
-                                if (ok_q and target_q is not None)
-                                else sentinel_used_mib
-                            )
                             held_final_mib = sentinel_used_mib
-                            if target_exp_mib > sentinel_used_mib:
-                                ok_exp, actual_exp, exp_err = self._send_holder_command(
-                                    sentinel_pid, f"EXPAND {target_exp_mib}"
-                                )
-                                if ok_exp and actual_exp > 0 and self._is_holder_alive(sentinel_pid):
-                                    held_final_mib = actual_exp
-                                else:
-                                    sys.stderr.write(
-                                        f"[local-gpu] release_lease({lid}): sentinel EXPAND to {target_exp_mib} MiB "
-                                        f"failed for GPU {idx} ({exp_err}); retaining live sentinel if alive\n"
+                            if self._is_holder_controllable(sentinel_pid):
+                                target_exp_mib = (
+                                    self._compute_safe_rehold_mib(
+                                        target_q, hold_mib, already_held_mib=sentinel_used_mib
                                     )
+                                    if (ok_q and target_q is not None)
+                                    else sentinel_used_mib
+                                )
+                                if target_exp_mib > sentinel_used_mib:
+                                    ok_exp, actual_exp, exp_err = self._send_holder_command(
+                                        sentinel_pid, f"EXPAND {target_exp_mib}"
+                                    )
+                                    if ok_exp and actual_exp > 0 and self._is_holder_alive(sentinel_pid):
+                                        held_final_mib = actual_exp
+                                    else:
+                                        sys.stderr.write(
+                                            f"[local-gpu] release_lease({lid}): sentinel EXPAND to {target_exp_mib} MiB "
+                                            f"failed for GPU {idx} ({exp_err}); retaining live sentinel if alive\n"
+                                        )
                             if self._is_holder_alive(sentinel_pid):
                                 self._pending_reholds.pop(str(idx), None)
                                 self._holders[str(idx)] = {

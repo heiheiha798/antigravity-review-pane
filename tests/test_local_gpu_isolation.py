@@ -1401,7 +1401,10 @@ class TestLocalGPUSub1GiBHold(unittest.TestCase):
                 self.assertEqual(mgr._leases["rearm-lag"]["handoff_sentinel_pid"], 999444)
                 mgr._leases.pop("rearm-lag", None)
 
-                # 2. Watchdog anti-poach sentinel MUST NOT yield to confirmed foreign-UID poacher PID 888
+                # 2. Watchdog anti-poach sentinel MUST NOT yield to:
+                #    (a) confirmed foreign-UID poacher PID 888,
+                #    (b) foreign-UID poacher coexisting with same-UID PID 777, or
+                #    (c) unknown-UID app PID 999 (fail-closed!).
                 mgr.mock_gpus[0]["utilization_gpu"] = 0  # type: ignore[attr-defined]
                 h = mgr.hold_gpu(0)
                 self.assertTrue(h["ok"], h)
@@ -1410,17 +1413,30 @@ class TestLocalGPUSub1GiBHold(unittest.TestCase):
                 acq = mgr.acquire_lease(lease_id="anti-poach-sent", gpu_index=0, held_only=True)
                 self.assertTrue(acq["ok"], acq)
                 self.assertEqual(acq["handoff_sentinel_pid"], spid)
-                mgr.mock_apps.append(  # type: ignore[attr-defined]
-                    {"gpu_uuid": "GPU-0000", "pid": 888, "process_name": "poacher", "used_memory_mib": 10000}
-                )
-                mgr.mock_gpus[0]["memory_used_mib"] = 14096  # type: ignore[attr-defined]
-                mgr.mock_gpus[0]["memory_free_mib"] = 67824  # type: ignore[attr-defined]
-                time.sleep(0.12)
+                mgr.mock_apps[:] = [  # type: ignore[attr-defined]
+                    {"gpu_uuid": "GPU-0000", "pid": 888, "process_name": "poacher", "used_memory_mib": 10000},
+                    {"gpu_uuid": "GPU-0000", "pid": 777, "process_name": "our_draining", "used_memory_mib": 2000},
+                ]
+                mgr.mock_gpus[0]["memory_used_mib"] = 12000  # type: ignore[attr-defined]
+                mgr.mock_gpus[0]["memory_free_mib"] = 69920  # type: ignore[attr-defined]
+                time.sleep(0.10)
                 self.assertEqual(mgr._leases["anti-poach-sent"]["handoff_sentinel_pid"], spid)
                 self.assertNotIn(spid, mgr.terminated_pids)  # type: ignore[attr-defined]
 
-                # 3. Release lease with tight free VRAM (only 200 MiB free beyond sentinel):
-                #    MUST retain live sentinel as holder instead of killing it!
+                # Unknown-UID app only (PID 999 not in pid_uids -> None) -> MUST also keep sentinel!
+                mgr.mock_apps[:] = [  # type: ignore[attr-defined]
+                    {"gpu_uuid": "GPU-0000", "pid": 999, "process_name": "unknown_uid", "used_memory_mib": 2000},
+                ]
+                time.sleep(0.10)
+                self.assertEqual(mgr._leases["anti-poach-sent"]["handoff_sentinel_pid"], spid)
+                self.assertNotIn(spid, mgr.terminated_pids)  # type: ignore[attr-defined]
+
+                # 3a. Release lease with tight free VRAM (77624 poacher + 4096 sentinel = 81720 used, 200 free;
+                #     85% of (200+4096) = 3651 <= 4096): MUST retain live sentinel at 4096 MiB instead of killing it!
+                mgr.mock_apps[:] = [  # type: ignore[attr-defined]
+                    {"gpu_uuid": "GPU-0000", "pid": 888, "process_name": "poacher", "used_memory_mib": 77624},
+                    {"gpu_uuid": "GPU-0000", "pid": spid, "process_name": "/usr/bin/python3", "used_memory_mib": 4096},
+                ]
                 mgr.mock_gpus[0]["memory_used_mib"] = 81720  # type: ignore[attr-defined]
                 mgr.mock_gpus[0]["memory_free_mib"] = 200  # type: ignore[attr-defined]
                 rel_tight = mgr.release_lease("anti-poach-sent")
@@ -1428,9 +1444,80 @@ class TestLocalGPUSub1GiBHold(unittest.TestCase):
                 self.assertTrue(rel_tight["reheld"])
                 self.assertNotIn(spid, mgr.terminated_pids)  # type: ignore[attr-defined]
                 self.assertEqual(mgr._holders["0"]["pid"], spid)
+                self.assertEqual(mgr._holders["0"]["mib"], 4096)
+                mgr.mock_apps[:] = [a for a in mgr.mock_apps if a["pid"] != spid]  # type: ignore[attr-defined]
+
+                # 3b. Release lease when EXPAND fails transiently (e.g. OOM race) while sentinel stays alive:
+                #     MUST retain live sentinel as holder instead of killing it!
+                mgr._holders.pop("0", None)
+                mgr.mock_gpus[0]["memory_used_mib"] = 10000  # type: ignore[attr-defined]
+                mgr.mock_gpus[0]["memory_free_mib"] = 71920  # type: ignore[attr-defined]
+                mgr._leases["expand-fail-sent"] = {
+                    "lease_id": "expand-fail-sent",
+                    "gpu_index": 0,
+                    "uuid": "GPU-0000",
+                    "was_held": True,
+                    "claim_idle": False,
+                    "hold_mib": 49152,
+                    "rehold_on_release": True,
+                    "owner_pid": None,
+                    "handoff_sentinel_pid": spid,
+                    "handoff_sentinel_mib": 4096,
+                    "label": "",
+                    "worktree": "",
+                    "acquired_at": "2027-01-01T00:00:00Z",
+                    "started_at": "2027-01-01T00:00:00Z",
+                    "workload_class": "default",
+                    "numa_policy": "",
+                    "pci_bus_id": "0000:01:00.0",
+                    "numa_node": 0,
+                    "draining": False,
+                    "baseline_system_apps": [],
+                }
+                with mock.patch.object(mgr, "_send_holder_command", return_value=(False, 0, "OOM race")) as cmd_mock:
+                    rel_exp_fail = mgr.release_lease("expand-fail-sent")
+                cmd_mock.assert_called_once()
+                self.assertTrue(rel_exp_fail["ok"])
+                self.assertTrue(rel_exp_fail["reheld"])
+                self.assertNotIn(spid, mgr.terminated_pids)  # type: ignore[attr-defined]
+                self.assertEqual(mgr._holders["0"]["pid"], spid)
+                self.assertEqual(mgr._holders["0"]["mib"], 4096)
+
+                # 3c. Alive-but-uncontrollable sentinel (post sidecar restart) with intruder present:
+                #     MUST retain live sentinel in _holders without killing it!
+                mgr._holders.pop("0", None)
+                mgr.sentinel_pids.clear()  # type: ignore[attr-defined]
+                mgr._leases["post-restart-sent"] = {
+                    "lease_id": "post-restart-sent",
+                    "gpu_index": 0,
+                    "uuid": "GPU-0000",
+                    "was_held": True,
+                    "claim_idle": False,
+                    "hold_mib": 49152,
+                    "rehold_on_release": True,
+                    "owner_pid": None,
+                    "handoff_sentinel_pid": spid,
+                    "handoff_sentinel_mib": 4096,
+                    "label": "",
+                    "worktree": "",
+                    "acquired_at": "2027-01-01T00:00:00Z",
+                    "started_at": "2027-01-01T00:00:00Z",
+                    "workload_class": "default",
+                    "numa_policy": "",
+                    "pci_bus_id": "0000:01:00.0",
+                    "numa_node": 0,
+                    "draining": False,
+                    "baseline_system_apps": [],
+                }
+                rel_unctrl = mgr.release_lease("post-restart-sent")
+                self.assertTrue(rel_unctrl["ok"])
+                self.assertTrue(rel_unctrl["reheld"])
+                self.assertNotIn(spid, mgr.terminated_pids)  # type: ignore[attr-defined]
+                self.assertEqual(mgr._holders["0"]["pid"], spid)
+                self.assertEqual(mgr._holders["0"]["mib"], 4096)
 
                 # 4. Intruder fills 100% VRAM (0 free) without live sentinel -> queues pending_rehold(intruder_occupied),
-                #    and immediately snaps GPU back when free VRAM opens up!
+                #    persists pci_bus_id & numa_node across registry reload, and immediately snaps GPU back when VRAM opens!
                 mgr._holders.pop("0", None)
                 mgr.mock_gpus[0]["memory_used_mib"] = 81900  # type: ignore[attr-defined]
                 mgr.mock_gpus[0]["memory_free_mib"] = 20  # type: ignore[attr-defined]
@@ -1452,7 +1539,7 @@ class TestLocalGPUSub1GiBHold(unittest.TestCase):
                     "workload_class": "default",
                     "numa_policy": "",
                     "pci_bus_id": "0000:01:00.0",
-                    "numa_node": 0,
+                    "numa_node": 1,
                     "draining": False,
                     "baseline_system_apps": [],
                 }
@@ -1461,6 +1548,14 @@ class TestLocalGPUSub1GiBHold(unittest.TestCase):
                 self.assertFalse(rel_full["reheld"])
                 self.assertTrue(rel_full["pending_rehold"])
                 self.assertEqual(rel_full["state"]["pending_reholds"][0]["reason"], "intruder_occupied")
+
+                # Verify pending_rehold persists pci_bus_id & numa_node in registry and reloads cleanly
+                reg_raw = json.loads((Path(td) / "holders.json").read_text(encoding="utf-8"))
+                self.assertEqual(reg_raw["pending_reholds"]["0"]["pci_bus_id"], "0000:01:00.0")
+                self.assertEqual(reg_raw["pending_reholds"]["0"]["numa_node"], 1)
+                mgr._load_registry()
+                self.assertEqual(mgr._pending_reholds["0"]["pci_bus_id"], "0000:01:00.0")
+                self.assertEqual(mgr._pending_reholds["0"]["numa_node"], 1)
 
                 # Intruder frees half the card -> watchdog immediately reclaims!
                 mgr.mock_gpus[0]["memory_used_mib"] = 30000  # type: ignore[attr-defined]
@@ -1475,6 +1570,7 @@ class TestLocalGPUSub1GiBHold(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertTrue(reclaimed, "pending_rehold did not reclaim GPU when intruder freed VRAM")
                 self.assertEqual(mgr._holders["0"]["mib"], int(51920 * 0.85))
+                self.assertEqual(mgr._holders["0"]["pci_bus_id"], "0000:01:00.0")
             finally:
                 mgr.stop_watchdog()
 
