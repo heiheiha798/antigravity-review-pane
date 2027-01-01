@@ -3,6 +3,24 @@
 All notable changes to **Antigravity Review Pane** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.25] - 2027-01-01
+
+### New Features
+- **Anti-Intrusion Local GPU Re-Hold & Zero-Delay NVML Util-Lag Immunity (`server/local_gpu.py`, `tests/test_local_gpu_isolation.py`, `tests/test_review_pane.py`, #53, #54)**:
+  - Fixed `release_lease()` and `_process_pending_rehold_locked()` so re-holding an **already-held** GPU never surrenders the card when another user pokes ("插针") during release/handoff: immediately reclaims available safe free VRAM (`min(hold_mib, int(free_mib * 0.85))`) via shared `_rehold_gpu_locked()`, or queues `pending_rehold(reason="intruder_occupied")` if temporarily full so the card is snapped back as soon as VRAM opens up.
+  - Preserved live handoff sentinels across foreign intrusion, transient `EXPAND` failures, and post-restart loss of stdin control (`_is_holder_controllable() == False`), expanding monotonically via `_compute_safe_rehold_mib()` instead of terminating our own sentinel.
+  - Hardened `_watchdog_loop` anti-poach sentinel yield and `release_lease` sentinel fast-path to yield exclusively when `_gpu_apps_all_same_uid(...)` holds (never yielding to confirmed foreign poachers, mixed foreign+same-UID apps, or unknown UIDs).
+  - Eliminated the 0.5–1.5s 0-VRAM unguarded window caused by NVML's 1-second rolling `utilization_gpu` decay after job exit across `release_lease()`, `_process_pending_rehold_locked()`, `_wait_for_gpu_drain()`, and `_rearm_idle_lease_sentinels()`, while keeping initial `hold_gpu()` strict on unheld GPUs.
+
+### Major Infrastructure Changes
+- **GPU 0 Registry Reload & Pending-Rehold Topology Persistence (`server/local_gpu.py`)**:
+  - Fixed `_safe_int(0, -1)` returning `-1` (due to `0 or ""`), which previously caused GPU 0 `pending_reholds` and leases to be silently dropped on sidecar restart reload; explicitly preserved `0 -> default_hold_mib` fallback on `hold_mib`/`mib` callers.
+  - Persisted `pci_bus_id` and `numa_node` for `pending_reholds` in `_save_registry()` and restored them in `_load_registry()`.
+  - Reduced `DEFAULT_DRAIN_POLL_SEC` from `0.1s` to `0.03s` to tighten lease-release drain latency.
+
+### Verification
+- Verified `LocalGPUManager` suite (`69/69 OK`), GitHub Actions CI (`Python Tests & UI Build` pass on PR #54), independent `tokencake` R2 `VERDICT: SIGN-OFF`, and `scripts/create_release.py --tag v0.1.25 --check-versions --render-only`.
+
 ## [0.1.24] - 2026-12-31
 
 ### New Features
