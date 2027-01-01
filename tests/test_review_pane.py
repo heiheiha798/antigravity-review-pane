@@ -3474,9 +3474,13 @@ class TestLocalGPUManager(unittest.TestCase):
             new_holder = next(g["holder"] for g in rel["state"]["visible_gpus"] if g["index"] == 3)
             self.assertNotEqual(new_holder["pid"], first_pid)
 
-            # Acquire lease on GPU 3 again, but simulate an external job still occupying it on release
+            # Acquire lease on GPU 3 again, and simulate an external process occupying part of it on release:
+            # Anti-intrusion re-hold MUST immediately reclaim available safe free VRAM instead of surrendering!
             acq2 = mgr.acquire_lease(lease_id="pytest-2", gpu_index=3, rehold_on_release=True)
             self.assertTrue(acq2["ok"])
+            g3_mock = next(g for g in mgr.mock_gpus if g["index"] == 3)
+            g3_mock["memory_used_mib"] = 4096
+            g3_mock["memory_free_mib"] = 77824
             mgr.mock_apps.append(
                 {
                     "gpu_uuid": "GPU-3333",
@@ -3487,8 +3491,8 @@ class TestLocalGPUManager(unittest.TestCase):
             )
             rel2 = mgr.release_lease("pytest-2")
             self.assertTrue(rel2["ok"])
-            self.assertFalse(rel2["reheld"])
-            self.assertIn("not idle", rel2["rehold_error"])
+            self.assertTrue(rel2["reheld"])
+            self.assertEqual(rel2["state"]["held_count"], 1)
             self.assertEqual(rel2["state"]["leased_count"], 0)
 
     def test_http_local_gpu_endpoints_and_snapshot(self) -> None:
@@ -3776,12 +3780,14 @@ class TestLocalGPUManager(unittest.TestCase):
                     child.wait(timeout=2.0)
                 mgr.stop_watchdog()
 
-    def test_release_lease_external_sneak_in_fails_closed(self) -> None:
+    def test_release_lease_external_sneak_in_anti_intrusion_reholds_free_vram(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             mgr = _MockLocalGPUManager(
                 gpus_csv=self.SAMPLE_GPUS_CSV,
                 apps_csv=self.SAMPLE_APPS_CSV,
                 registry_path=Path(td) / "holders.json",
+                inline_rehold_wait_sec=0.05,
+                rehold_wait_timeout_sec=5.0,
             )
             try:
                 h = mgr.hold_gpu(3)
@@ -3792,7 +3798,11 @@ class TestLocalGPUManager(unittest.TestCase):
                 self.assertTrue(acq["ok"])
                 self.assertEqual(acq["gpu_index"], 3)
 
-                # Another tenant sneaks onto GPU 3 before release_lease
+                # Another tenant sneaks onto our held GPU 3 taking 16 GiB (64 GiB still free):
+                # Anti-intrusion re-hold MUST immediately lock down safe free VRAM up to hold_mib!
+                g3_mock = next(g for g in mgr.mock_gpus if g["index"] == 3)
+                g3_mock["memory_used_mib"] = 16384
+                g3_mock["memory_free_mib"] = 65536
                 mgr.mock_apps.append(
                     {
                         "gpu_uuid": "GPU-3333",
@@ -3803,11 +3813,9 @@ class TestLocalGPUManager(unittest.TestCase):
                 )
                 rel = mgr.release_lease("sneak-test")
                 self.assertTrue(rel["ok"])
-                self.assertFalse(rel["reheld"])
-                self.assertIn("not idle", rel["rehold_error"])
-                # Must NOT attempt to spawn a conflicting holder
-                self.assertEqual(len(mgr.spawned_calls), spawns_before)
-                self.assertEqual(rel["state"]["held_count"], 0)
+                self.assertTrue(rel["reheld"])
+                self.assertEqual(len(mgr.spawned_calls), spawns_before + 1)
+                self.assertEqual(rel["state"]["held_count"], 1)
                 self.assertEqual(rel["state"]["leased_count"], 0)
             finally:
                 mgr.stop_watchdog()
@@ -4062,7 +4070,8 @@ class TestLocalGPUManager(unittest.TestCase):
                 pending_rehold_poll_sec=0.03,
             )
             try:
-                # Case A: different-UID tenant present directly during release_lease -> immediate fail-closed
+                # Case A: different-UID intruder takes 16 GiB (64 GiB free) during release_lease ->
+                # anti-intrusion re-hold immediately locks down safe free VRAM instead of surrendering!
                 h1 = mgr.hold_gpu(3)
                 self.assertTrue(h1["ok"])
                 acq1 = mgr.acquire_lease(lease_id="other-uid-direct")
@@ -4081,21 +4090,24 @@ class TestLocalGPUManager(unittest.TestCase):
                 )
                 g3_mock = next(g for g in mgr.mock_gpus if g["index"] == 3)
                 g3_mock["memory_used_mib"] = 16384
+                g3_mock["memory_free_mib"] = 65536
 
                 rel1 = mgr.release_lease("other-uid-direct")
                 self.assertTrue(rel1["ok"])
-                self.assertFalse(rel1["reheld"])
+                self.assertTrue(rel1["reheld"])
                 self.assertFalse(rel1["pending_rehold"])
-                self.assertIn("another user", rel1["rehold_error"])
-                self.assertEqual(len(mgr.spawned_calls), spawns_before)
+                self.assertEqual(len(mgr.spawned_calls), spawns_before + 1)
                 self.assertEqual(rel1["state"]["pending_rehold_count"], 0)
-                self.assertEqual(rel1["state"]["held_count"], 0)
+                self.assertEqual(rel1["state"]["held_count"], 1)
 
                 # Clear GPU 3 for Case B
+                mgr.release_gpu(3)
                 mgr.mock_apps[:] = [a for a in mgr.mock_apps if a["pid"] != other_pid_1]
                 g3_mock["memory_used_mib"] = 0
+                g3_mock["memory_free_mib"] = 81920
 
-                # Case B: GPU enters pending_rehold for same-UID orphan, then another-UID tenant appears
+                # Case B: GPU enters pending_rehold for same-UID orphan, then another-UID intruder appears
+                # with 56 GiB still free -> watchdog MUST immediately reclaim safe free VRAM!
                 h2 = mgr.hold_gpu(3)
                 self.assertTrue(h2["ok"])
                 acq2 = mgr.acquire_lease(lease_id="other-uid-during-pending")
@@ -4113,6 +4125,7 @@ class TestLocalGPUManager(unittest.TestCase):
                     }
                 )
                 g3_mock["memory_used_mib"] = 4096
+                g3_mock["memory_free_mib"] = 77824
 
                 rel2 = mgr.release_lease("other-uid-during-pending")
                 self.assertTrue(rel2["ok"])
@@ -4120,7 +4133,7 @@ class TestLocalGPUManager(unittest.TestCase):
                 self.assertTrue(rel2["pending_rehold"])
                 self.assertEqual(rel2["state"]["pending_rehold_count"], 1)
 
-                # Another tenant now appears on GPU 3 -> watchdog must immediately abort fail-closed!
+                # Another tenant now appears on GPU 3 (24 GiB used, 56 GiB free) -> watchdog immediately reclaims!
                 other_pid_2 = 700003
                 mgr.pid_uids[other_pid_2] = other_uid
                 mgr.mock_apps[:] = [
@@ -4134,21 +4147,22 @@ class TestLocalGPUManager(unittest.TestCase):
                     }
                 ]
                 g3_mock["memory_used_mib"] = 24576
+                g3_mock["memory_free_mib"] = 57344
 
                 deadline = time.monotonic() + 2.0
-                aborted = False
+                reclaimed = False
                 st_after: dict = {}
                 while time.monotonic() < deadline:
                     st_after = mgr.get_state(force=True)
-                    if st_after["pending_rehold_count"] == 0:
-                        aborted = True
+                    if st_after["pending_rehold_count"] == 0 and st_after["held_count"] == 1:
+                        reclaimed = True
                         break
                     time.sleep(0.02)
-                self.assertTrue(aborted, f"pending_rehold did not abort on other-UID tenant: {st_after}")
-                self.assertEqual(st_after["held_count"], 0)
-                self.assertEqual(len(mgr.spawned_calls), spawns_before_b)
+                self.assertTrue(reclaimed, f"pending_rehold did not reclaim on other-UID intruder with free VRAM: {st_after}")
+                self.assertEqual(st_after["held_count"], 1)
+                self.assertEqual(len(mgr.spawned_calls), spawns_before_b + 1)
                 g3_after = next(g for g in st_after["gpus"] if g["index"] == 3)
-                self.assertEqual(g3_after["status"], "other_busy")
+                self.assertEqual(g3_after["status"], "held")
             finally:
                 mgr.stop_watchdog()
 
@@ -4524,10 +4538,12 @@ class TestLocalGPUManager(unittest.TestCase):
                     dummy.kill()
                     dummy.wait(timeout=2.0)
 
-                # 2. Non-sentinel VRAM (e.g. graphics memory > idle_mem_threshold_mib) must block EXPAND fast path
+                # 2. Non-sentinel VRAM (e.g. 1476 MiB graphics memory on 80 GiB card) must NEVER kill
+                #    our live anti-poach sentinel: instead monotonically EXPAND it to safe free VRAM!
                 mgr.hold_gpu(3)
                 g3 = next(g for g in mgr.mock_gpus if g["index"] == 3)
-                g3["memory_used_mib"] = 2500  # 1024 sentinel + 1476 non-sentinel > 500 MiB threshold
+                g3["memory_used_mib"] = 2500  # 1024 sentinel + 1476 non-sentinel, 79420 free
+                g3["memory_free_mib"] = 79420
                 mgr._leases["non-sentinel-vram"] = {
                     "lease_id": "non-sentinel-vram",
                     "gpu_index": 3,
@@ -4545,10 +4561,16 @@ class TestLocalGPUManager(unittest.TestCase):
                     "started_at": "2026-12-18T00:00:00Z",
                 }
                 mgr._holders.pop("3", None)
-                rel = mgr.release_lease("non-sentinel-vram")
+                with (
+                    mock.patch.object(mgr, "_is_holder_controllable", side_effect=lambda p: p == 800001),
+                    mock.patch.object(mgr, "_send_holder_command", return_value=(True, 49152, "")),
+                ):
+                    rel = mgr.release_lease("non-sentinel-vram")
                 self.assertTrue(rel["ok"])
-                self.assertFalse(rel["reheld"])
-                self.assertIn(800001, mgr.terminated_pids)
+                self.assertTrue(rel["reheld"])
+                self.assertNotIn(800001, mgr.terminated_pids)
+                self.assertEqual(mgr._holders["3"]["pid"], 800001)
+                self.assertEqual(mgr._holders["3"]["mib"], 49152)
             finally:
                 mgr.stop_watchdog()
 
@@ -5734,12 +5756,13 @@ class TestLocalGPUManager(unittest.TestCase):
             try:
                 gpu2 = next(g for g in mgr.mock_gpus if g["index"] == 2)
 
-                # Case 1: fail-closed abort on another user's process.
+                # Case 1: intruder present with free VRAM -> immediately reclaims + notifies waiters.
                 mgr._pending_reholds["2"] = _pending_entry(2, "GPU-2222")
                 other_pid = 888001
                 mgr.pid_uids[other_pid] = os.getuid() + 1000
                 raw_gpu2 = dict(gpu2)
                 raw_gpu2["memory_used_mib"] = 4096
+                raw_gpu2["memory_free_mib"] = 77824
                 raw_apps = [
                     {
                         "gpu_uuid": "GPU-2222",
@@ -5755,6 +5778,25 @@ class TestLocalGPUManager(unittest.TestCase):
                     )
                 self.assertTrue(done)
                 self.assertNotIn("2", mgr._pending_reholds)
+                self.assertIn("2", mgr._holders)
+                self.assertGreater(mgr.notify_count, before)
+                mgr._holders.pop("2", None)
+
+                # Case 1b: intruder fills 100% VRAM past deadline -> times out cleanly + notifies waiters.
+                mgr._pending_reholds["2"] = _pending_entry(
+                    2, "GPU-2222", deadline=time.monotonic() - 1.0
+                )
+                full_gpu2 = dict(gpu2)
+                full_gpu2["memory_used_mib"] = 81920
+                full_gpu2["memory_free_mib"] = 0
+                before = mgr.notify_count
+                with mgr._lock:
+                    done = mgr._process_pending_rehold_locked(
+                        "2", True, [full_gpu2], raw_apps, ""
+                    )
+                self.assertTrue(done)
+                self.assertNotIn("2", mgr._pending_reholds)
+                self.assertNotIn("2", mgr._holders)
                 self.assertGreater(mgr.notify_count, before)
 
                 # Case 2: GPU not found abort.
